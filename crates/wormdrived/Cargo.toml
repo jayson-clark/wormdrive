@@ -7,3 +7,17 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+wormdrive-chunk.workspace = true
+wormdrive-core.workspace = true
+wormdrive-ignore.workspace = true
+wormdrive-index.workspace = true
+wormdrive-net.workspace = true
+wormdrive-scan.workspace = true
+wormdrive-sync.workspace = true
+wormdrive-watch.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -33,6 +33,10 @@ impl LiveScanner {
         &self.index
     }
 
+    pub fn index_mut(&mut self) -> &mut Index {
+        &mut self.index
+    }
+
     /// Scan `paths` (with the time each first changed) and rescan `subtrees`, then
     /// commit in one transaction. Files still changing and dirty for less than
     /// [`ACCEPT_UNSTABLE_AFTER`] come back in `report.deferred`.

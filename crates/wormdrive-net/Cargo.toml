@@ -1,9 +1,21 @@
 [package]
 name = "wormdrive-net"
-description = "iroh endpoint, wire protocol and peer sessions (M2)."
+description = "iroh endpoint, wire protocol framing and peer sessions."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+getrandom.workspace = true
+iroh.workspace = true
+iroh-mdns-address-lookup.workspace = true
+postcard.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+wormdrive-chunk.workspace = true
+wormdrive-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

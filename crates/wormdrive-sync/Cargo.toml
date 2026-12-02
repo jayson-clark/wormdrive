@@ -1,9 +1,19 @@
 [package]
 name = "wormdrive-sync"
-description = "Sync engine: log exchange, reconciliation, conflicts and the applier (M2)."
+description = "Sync engine: log exchange, reconciliation, conflicts and the applier."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+blake3.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+wormdrive-chunk.workspace = true
+wormdrive-core.workspace = true
+wormdrive-ignore.workspace = true
+wormdrive-index.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

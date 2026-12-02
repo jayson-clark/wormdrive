@@ -1,0 +1,221 @@
+//! Records and envelopes (docs/04-sync-model.md, "Records").
+
+use std::cmp::Ordering;
+
+use serde::{Deserialize, Serialize};
+use wormdrive_chunk::{ChunkId, ContentHash};
+
+use crate::{DeviceId, FileKind, FolderId, ShortId, VersionVector};
+
+/// One change to one path: its new content and metadata, or its deletion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    /// Normalized (NFC) folder-relative path.
+    pub path: String,
+    pub version: VersionVector,
+    pub kind: FileKind,
+    pub exec: bool,
+    /// Preserved on apply, and the first conflict tiebreaker.
+    pub mtime_ns: i64,
+    pub size: u64,
+    /// Plain BLAKE3 of the whole content (files only).
+    pub content_hash: Option<ContentHash>,
+    /// Chunk ids and lengths, in order (files only).
+    pub chunks: Vec<(ChunkId, u32)>,
+    /// Raw target bytes (symlinks only). Never followed.
+    pub symlink_target: Option<Vec<u8>>,
+    /// The device whose local edit produced this content. Usually the envelope's
+    /// origin; a conflict resolution re-publishes content under its own origin but
+    /// keeps the author, so every device picks the same winner and names conflict
+    /// copies the same way.
+    pub author: ShortId,
+    /// When the author committed the change (wall clock, ns), for latency stats.
+    pub committed_ns: i64,
+    /// Records that belong to one burst share a batch id (docs/04, "Batches").
+    pub batch: Option<u64>,
+}
+
+impl Record {
+    /// Same content, as far as the working tree is concerned: kind, bytes, exec bit,
+    /// symlink target. mtime doesn't count. Two concurrent records that agree here
+    /// aren't a conflict.
+    pub fn same_content(&self, other: &Record) -> bool {
+        if self.kind != other.kind {
+            return false;
+        }
+        match self.kind {
+            FileKind::File => self.content_hash == other.content_hash && self.exec == other.exec,
+            FileKind::Symlink => self.symlink_target == other.symlink_target,
+            FileKind::Dir | FileKind::Tombstone => true,
+        }
+    }
+
+    /// Deterministic order for picking the winner of a conflict
+    /// (docs/04-sync-model.md, "Conflicts"): anything beats a deletion (the edit
+    /// wins), a directory beats a file (its children depend on it), then the later
+    /// mtime, then the larger author, then the content itself. Every input is part
+    /// of the record, so every device picks the same winner.
+    pub fn conflict_order(&self, other: &Record) -> Ordering {
+        fn kind_rank(k: FileKind) -> u8 {
+            match k {
+                FileKind::Tombstone => 0,
+                FileKind::File | FileKind::Symlink => 1,
+                FileKind::Dir => 2,
+            }
+        }
+        kind_rank(self.kind)
+            .cmp(&kind_rank(other.kind))
+            .then(self.mtime_ns.cmp(&other.mtime_ns))
+            .then(self.author.cmp(&other.author))
+            .then(self.content_hash.cmp(&other.content_hash))
+            .then(self.symlink_target.cmp(&other.symlink_target))
+            .then(self.exec.cmp(&other.exec))
+            .then((self.kind as u8).cmp(&(other.kind as u8)))
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("serializing a record can't fail")
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, postcard::Error> {
+        postcard::from_bytes(b)
+    }
+}
+
+/// A record as it travels and is stored (docs/04, "Records").
+///
+/// M2 carries the record as plaintext and leaves the signature empty; M4 encrypts
+/// `payload` with the folder's record key and signs the envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Envelope {
+    pub folder: FolderId,
+    /// The device that wrote it (M4: signed with its key).
+    pub origin: DeviceId,
+    /// The log it belongs to: the origin's replica id, random per index, so a
+    /// device whose index was reset starts a new log instead of reusing seqs.
+    /// Logs, frontiers and version vectors are keyed by it.
+    pub replica: crate::ShortId,
+    /// Per-replica, strictly increasing from 1.
+    pub seq: u64,
+    pub payload: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+impl Envelope {
+    pub fn seal(folder: FolderId, origin: DeviceId, replica: crate::ShortId, seq: u64, record: &Record) -> Envelope {
+        Envelope { folder, origin, replica, seq, payload: record.to_bytes(), signature: Vec::new() }
+    }
+
+    pub fn open(&self) -> Result<Record, postcard::Error> {
+        Record::from_bytes(&self.payload)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("serializing an envelope can't fail")
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, postcard::Error> {
+        postcard::from_bytes(b)
+    }
+}
+
+/// Where the loser of a conflict is kept:
+/// `<path>.conflict-<device>-<YYYYMMDD-HHMM>-<fingerprint>`, named after the loser's
+/// author and mtime (UTC) plus a short fingerprint of its content, so every device
+/// that resolves the same conflict writes the same copy, and two different losing
+/// contents never share a copy path (which would lose one of them). The extension
+/// is broken on purpose, so build tools and globs like `*.rs` skip it.
+pub fn conflict_copy_path(path: &str, device_name: &str, loser: &Record) -> String {
+    let name: String =
+        device_name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
+    let name = if name.is_empty() { "device".to_string() } else { name };
+    let mut h = blake3::Hasher::new_derive_key("wormdrive 2026-12-01 conflict-copy v1");
+    h.update(&[loser.kind as u8, loser.exec as u8]);
+    h.update(loser.content_hash.as_ref().map(|c| &c.0[..]).unwrap_or(&[]));
+    h.update(loser.symlink_target.as_deref().unwrap_or(&[]));
+    let fp = crate::ids::hex(&h.finalize().as_bytes()[..3]);
+    format!("{path}.conflict-{name}-{}-{fp}", utc_minute(loser.mtime_ns))
+}
+
+/// Is this path a conflict copy?
+pub fn is_conflict_copy(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.contains(".conflict-")
+}
+
+/// `YYYYMMDD-HHMM` in UTC.
+pub fn utc_minute(ns: i64) -> String {
+    let secs = ns.div_euclid(1_000_000_000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}{m:02}{d:02}-{:02}{:02}", rem / 3600, (rem % 3600) / 60)
+}
+
+/// Days since 1970-01-01 → (year, month, day). Howard Hinnant's algorithm.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_names() {
+        // 2026-12-01 22:04:30 UTC
+        let ns = 1_796_162_670_000_000_000;
+        assert_eq!(utc_minute(ns), "20261201-2204");
+        let mut r = sample();
+        r.mtime_ns = ns;
+        let p = conflict_copy_path("src/main.rs", "laptop", &r);
+        assert!(p.starts_with("src/main.rs.conflict-laptop-20261201-2204-"), "{p}");
+        assert_eq!(p.len(), "src/main.rs.conflict-laptop-20261201-2204-".len() + 6);
+        assert!(is_conflict_copy(&p));
+        assert!(!is_conflict_copy("src/main.rs"));
+        // Same author and minute, different content: different copy.
+        let mut other = r.clone();
+        other.content_hash = Some(ContentHash([9; 32]));
+        assert_ne!(conflict_copy_path("src/main.rs", "laptop", &other), p);
+        other.content_hash = r.content_hash;
+        other.exec = !r.exec;
+        assert_ne!(conflict_copy_path("src/main.rs", "laptop", &other), p);
+        r.mtime_ns = 0;
+        assert!(conflict_copy_path("a", "my mac", &r).starts_with("a.conflict-my-mac-19700101-0000-"));
+    }
+
+    fn sample() -> Record {
+        Record {
+            path: "a/b".into(),
+            version: [(ShortId(1), 2)].into_iter().collect(),
+            kind: FileKind::File,
+            exec: true,
+            mtime_ns: 5,
+            size: 3,
+            content_hash: Some(ContentHash([1; 32])),
+            chunks: vec![(ChunkId([2; 32]), 3)],
+            symlink_target: None,
+            author: ShortId(1),
+            committed_ns: 6,
+            batch: Some(9),
+        }
+    }
+
+    #[test]
+    fn envelope_roundtrip() {
+        let r = sample();
+        let e = Envelope::seal(FolderId([3; 16]), DeviceId([4; 32]), ShortId(9), 7, &r);
+        let back = Envelope::from_bytes(&e.to_bytes()).unwrap();
+        assert_eq!(back, e);
+        assert_eq!(back.open().unwrap(), r);
+    }
+}

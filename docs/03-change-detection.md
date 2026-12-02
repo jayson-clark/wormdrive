@@ -64,7 +64,7 @@ lstat(path)
 ├─ symlink ─────────────▶ read link target; commit if changed
 ├─ directory ───────────▶ ensure tracked; if new, walk its children (with ignore pruning)
 └─ regular file
-     ├─ (size, mtime_ns, inode, mode) == index ─▶ no-op   ← the common case for echo events
+     ├─ (size, mtime_ns, ctime_ns, inode, mode) == index ─▶ no-op   ← the common case for echo events
      └─ else ─▶ hash + chunk (one pass, see below) ─▶ if content hash == index: metadata-only update
                                                     └▶ else: commit new content
 ```
@@ -82,6 +82,8 @@ Files smaller than the minimum chunk size are a single chunk. Hashing runs on a 
 ### mtime granularity and "racy" writes
 
 A file modified twice within the filesystem's timestamp resolution, with the same size, looks unchanged to a stat comparison. That's the same problem git calls "racy git". Mitigation: if a file's mtime is within 2 s of the time we last scanned it, the index marks it **racy**, and the next scan re-hashes it even if its stat matches.
+
+mtime alone isn't enough, because it can be set: the applier sets each file's mtime to the author's, and tools like `touch -d` or `rsync -t` do the same. An edit that keeps the size and lands on the same mtime (e.g. clocks that happen to line up, or a coarse-timestamp filesystem) would look unchanged. So the index also records **ctime**, which only the kernel sets and which every write, chmod or rename moves, and a stat match requires it too (as git does by default). The cost: a chmod or an xattr change makes the next scan re-hash the file. The simulation found this case before it was added.
 
 ## The local index
 
@@ -128,4 +130,4 @@ CREATE TABLE log (
 
 ## Echo suppression
 
-When the applier writes a file received from a peer, the OS reports that write as a change. Before the atomic rename, the applier records the expected `(size, mtime_ns, inode)` in the index. When the event arrives, the scan sees a stat match and does nothing. No special "ignore next event" bookkeeping, which would be racy.
+When the applier writes a file received from a peer, the OS reports that write as a change. After the atomic rename, the applier records the file's `(size, mtime_ns, ctime_ns, inode)` in the index, in the same step that commits the record. When the event arrives, the scan sees a stat match and does nothing. No special "ignore next event" bookkeeping, which would be racy.

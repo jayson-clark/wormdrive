@@ -16,6 +16,7 @@ use wormdrive_ignore::{DirCtx, DirListing, IgnoreEngine, marker_matches};
 pub struct Stat {
     pub size: u64,
     pub mtime_ns: i64,
+    pub ctime_ns: i64,
     pub inode: u64,
     pub mode: u32,
 }
@@ -25,6 +26,7 @@ impl Stat {
         Stat {
             size: md.size(),
             mtime_ns: md.mtime().saturating_mul(1_000_000_000).saturating_add(md.mtime_nsec()),
+            ctime_ns: md.ctime().saturating_mul(1_000_000_000).saturating_add(md.ctime_nsec()),
             inode: md.ino(),
             mode: md.mode(),
         }
@@ -36,7 +38,10 @@ impl Stat {
 
     /// Content is unchanged as far as stat can tell (mode is compared separately).
     pub fn same_content_stat(&self, other: &Stat) -> bool {
-        self.size == other.size && self.mtime_ns == other.mtime_ns && self.inode == other.inode
+        self.size == other.size
+            && self.mtime_ns == other.mtime_ns
+            && self.ctime_ns == other.ctime_ns
+            && self.inode == other.inode
     }
 }
 

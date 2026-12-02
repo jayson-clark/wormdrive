@@ -31,8 +31,9 @@ On the wire and in storage, a record is wrapped in an **envelope**:
 ```rust
 struct Envelope {
     folder: FolderId,
-    origin: DeviceId,           // plaintext: needed for routing and log sync
-    seq: u64,                   // plaintext: per-origin, strictly increasing
+    origin: DeviceId,           // plaintext: the writing device (signs the envelope)
+    replica: ShortId,           // plaintext: the log it belongs to (see below)
+    seq: u64,                   // plaintext: per-replica, strictly increasing
     ciphertext: Vec<u8>,        // AEAD(record_key, postcard(Record)), AAD = (folder, origin, seq)
     signature: [u8; 64],        // Ed25519 by origin over everything above
 }
@@ -42,9 +43,9 @@ Blind peers can verify signatures (they know the devices' public keys) but can't
 
 ## Version vectors
 
-Each device in a folder has a short id (`u32`, assigned at pairing). A version vector maps short ids to counters: `{laptop: 7, desktop: 3}`.
+Logs and version vectors are keyed by **replica**: a random `u32` short id that a device picks when it creates its index for a folder, and keeps in that index. A device has one replica per folder, unless it loses its index (reinstall, corruption, `rm -rf` of the data dir). It then comes back as a **new replica** with the same `DeviceId`. Its old log stays valid history under the old id, and it never reuses a seq that peers have already seen. (Keying by `DeviceId` instead would make a reset device restart at seq 1, and peers would drop its new entries as duplicates.) A replica belongs to exactly one device: an entry whose replica is already known for a different device is rejected (M4: by signature). Names shown to the user come from the device, so `{laptop: 7, desktop: 3}` stands for two replica ids.
 
-- **Local change** to a path: `vv = current_vv(path); vv[me] += 1`, then write a record.
+- **Local change** to a path: `vv = current_vv(path)`, then `vv[my replica] = max(vv[my replica] + 1, seq)`, where `seq` is the new log entry's seq. The counter is the entry's seq (a *dot*), so it's unique per replica and always grows.
 - **Received record `R`** for a path whose current version is `L`:
   - `R.vv > L` (dominates) → **apply** R.
   - `R.vv ≤ L` → already have it or something newer, so **ignore**.
@@ -64,6 +65,8 @@ B → A:  entries from each origin with seq > A's frontier, oldest first
 - When a device commits new records, it **pushes** them immediately to every connected peer (no polling). The frontier exchange only runs at connect time and as an occasional consistency check.
 - Peers forward logs from *every* origin, not just their own, so changes travel transitively and through blind peers.
 - Gaps are fine: a device stores out-of-order entries but advances its frontier only over contiguous ranges, and asks again for missing ones.
+- Per connection, each side tracks what the peer is known to hold, so nothing is sent twice. That too advances only over contiguous runs, including when replying to a frontier: a relay may itself have a gap and send what lies past it, and the gap's entries must still be pushed when they arrive.
+- A record can point at content that no reachable device has any more (its author lost the file before anyone fetched it). It stays pending, with retries, rather than being dropped or turned into a deletion. `worm status` shows the count.
 
 ### Log compaction
 
@@ -105,10 +108,10 @@ Records that share a `BatchId` (a burst from `git checkout`, or a `.git` update,
 
 When a received record is concurrent with the local version:
 
-1. **Pick a winner deterministically**, so every device computes the same result without coordinating: the later `mtime_ns` wins, and ties go to the larger `DeviceId`.
+1. **Pick a winner deterministically**, so every device computes the same result without coordinating: directories beat files and symlinks, which beat deletions (so an edit beats a delete, and a directory with content beats either). Within a kind, the later `mtime_ns` wins, then the larger author replica id, then the larger content hash.
 2. The winner keeps the original path.
-3. The loser's content is written to a **conflict copy**: `<name>.<ext>.conflict-<device-name>-<YYYYMMDD-HHMM>`, e.g. `main.rs.conflict-laptop-20261201-2204`. The extension is deliberately broken, so compilers, test runners and globs like `*.rs` don't pick the copy up and break the build. It's named after the loser's origin device and its mtime. Any device that resolves the conflict produces the **same path with the same content**, so duplicate resolutions converge rather than multiplying.
-4. The resolving device writes a record with `vv = merge(L, R)` plus an increment of its own counter, and a record for the new conflict-copy file.
+3. The loser's content is written to a **conflict copy**: `<name>.<ext>.conflict-<device-name>-<YYYYMMDD-HHMM>-<fingerprint>`, e.g. `main.rs.conflict-laptop-20261201-2204-3fa91c`. The extension is deliberately broken, so compilers, test runners and globs like `*.rs` don't pick the copy up and break the build. It's named after the loser's **author** (the device whose edit it is, which a record keeps when another device re-publishes it) and its mtime (UTC). The fingerprint is 6 hex digits of a hash of the loser's kind, exec bit and content: two different losing versions by the same device in the same minute get different copies instead of overwriting each other. Any device that resolves the conflict produces the **same path with the same content**, so duplicate resolutions converge rather than multiplying.
+4. The resolving device writes a record with `vv = merge(L, R)` plus its own dot, keeping the winner's author, and a record for each new conflict-copy file. Deletions and directories lose without a copy.
 5. `worm status` lists outstanding conflict copies, and the user resolves them by deleting the copy.
 
 Edit-vs-delete conflicts: **the edit wins**, and the file comes back. Losing an edit is worse than having to delete a file again.
@@ -116,6 +119,8 @@ Edit-vs-delete conflicts: **the edit wins**, and the file comes back. Losing an 
 ### Case collisions
 
 If `README.md` and `readme.md` both exist remotely and this device's filesystem is case-insensitive, the second one gets marked `conflict` in the index and isn't written. A notification asks the user to rename one of them. The other devices are unaffected.
+
+*M2:* the applier detects the collision, logs a warning and skips the record (it isn't marked in the index yet, and is retried only when a newer record for that path arrives).
 
 ## What's synced per entry
 

@@ -10,7 +10,8 @@ use rayon::prelude::*;
 use std::sync::Arc;
 use std::time::Instant;
 use wormdrive_chunk::ChunkKey;
-use wormdrive_core::RelPath;
+use wormdrive_core::config::{self, Config, FolderConfig, PeerEntry};
+use wormdrive_core::{DeviceId, FolderId, RelPath};
 
 use wormdrive_ignore::{Check, Decision, GitMode, IgnoreConfig, IgnoreEngine, IgnoreTree};
 use wormdrive_index::Index;
@@ -76,6 +77,49 @@ enum Cmd {
         #[command(flatten)]
         rules: RuleArgs,
     },
+    /// Show this device's id (its iroh EndpointId), creating its key if needed.
+    Id,
+    /// Manage synced folders.
+    #[command(subcommand)]
+    Folder(FolderCmd),
+    /// Manage peers (M2: configured by hand; pairing comes in M4).
+    #[command(subcommand)]
+    Peer(PeerCmd),
+    /// Show sync state of each folder (reads the index; the daemon may be running).
+    Status {
+        /// List every pending path and conflict copy.
+        #[arg(short, long)]
+        verbose: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum FolderCmd {
+    /// Start syncing a directory as a new folder. Prints the command that adds it on
+    /// another device.
+    Create { dir: PathBuf },
+    /// Add a folder created on another device (`worm folder create` prints the token).
+    Join { dir: PathBuf, token: String },
+    /// List folders.
+    List,
+    /// Stop syncing a folder on this device (files are left alone).
+    Remove { dir: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum PeerCmd {
+    /// Add (or update) a peer by its device id.
+    Add {
+        name: String,
+        id: String,
+        /// Extra address to try, `host:port` (repeatable): LAN IP, tailnet name, ...
+        #[arg(long = "addr")]
+        addrs: Vec<String>,
+    },
+    /// List peers.
+    List,
+    /// Remove a peer.
+    Remove { name: String },
 }
 
 #[derive(Args, Clone)]
@@ -126,6 +170,10 @@ fn main() {
         Cmd::CheckIgnore { paths, rules } => cmd_check_ignore(&paths, &rules),
         Cmd::LsIgnored { dir, rules } => cmd_ls_ignored(dir.as_deref(), &rules),
         Cmd::LsRescued { rules } => cmd_ls_rescued(&rules),
+        Cmd::Id => cmd_id(),
+        Cmd::Folder(c) => cmd_folder(c),
+        Cmd::Peer(c) => cmd_peer(c),
+        Cmd::Status { verbose } => cmd_status(verbose),
     };
     if let Err(e) = res {
         eprintln!("worm: {e:#}");
@@ -133,24 +181,30 @@ fn main() {
     }
 }
 
-/// The folder's index: `explicit`, or the per-folder default.
-fn open_index(root: &Path, explicit: Option<PathBuf>) -> Result<(Index, PathBuf)> {
-    let index_path = match explicit {
-        Some(p) => p,
-        None => {
-            let d = folder_state_dir(root)?;
-            std::fs::create_dir_all(&d).with_context(|| format!("creating {}", d.display()))?;
-            d.join("index.db")
-        }
+/// The folder's index and chunk key: `explicit`, or the registered folder's, or a
+/// per-path default for folders that aren't registered.
+fn open_index(root: &Path, explicit: Option<PathBuf>) -> Result<(Index, PathBuf, ChunkKey)> {
+    let cfg = Config::load(&config::config_path()?)?;
+    let registered = cfg.folder_for(root);
+    let index_path = match (&explicit, registered) {
+        (Some(p), _) => p.clone(),
+        (None, Some(f)) => config::folder_dir(&f.folder_id()?)?.join("index.db"),
+        (None, None) => folder_state_dir(root)?.join("index.db"),
     };
+    if let Some(d) = index_path.parent() {
+        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
+    }
     let index = Index::open(&index_path).with_context(|| format!("opening index {}", index_path.display()))?;
-    Ok((index, index_path))
+    let key = match registered.filter(|_| explicit.is_none()) {
+        Some(f) => ChunkKey::derive(&f.folder_key()?),
+        None => ChunkKey::derive(&index.dev_folder_key()?),
+    };
+    Ok((index, index_path, key))
 }
 
 fn cmd_watch(dir: &Path, index_path: Option<PathBuf>, verbose: bool, rules: &RuleArgs) -> Result<()> {
     let root = canonical_dir(rules.root.as_deref().unwrap_or(dir))?;
-    let (index, index_path) = open_index(&root, index_path)?;
-    let key = ChunkKey::derive(&index.dev_folder_key()?);
+    let (index, index_path, key) = open_index(&root, index_path)?;
     let tree = Arc::new(IgnoreTree::new(Arc::new(IgnoreEngine::new(&root, rules.config()))));
     let start = Instant::now();
     let stamp = move |at: Instant| format!("[{:>9.3}s]", at.saturating_duration_since(start).as_secs_f64());
@@ -246,9 +300,8 @@ fn change_label(k: ChangeKind) -> &'static str {
 
 fn cmd_scan(dir: &Path, index_path: Option<PathBuf>, verbose: bool, rules: &RuleArgs) -> Result<()> {
     let root = canonical_dir(rules.root.as_deref().unwrap_or(dir))?;
-    let (mut index, index_path) = open_index(&root, index_path)?;
+    let (mut index, index_path, key) = open_index(&root, index_path)?;
     let engine = IgnoreEngine::new(&root, rules.config());
-    let key = ChunkKey::derive(&index.dev_folder_key()?);
     let r = Scanner::new(&engine, key).scan(&mut index)?;
     let c = &r.counts;
     let t = &r.timings;
@@ -509,25 +562,173 @@ fn lexical_normalize(p: &Path) -> PathBuf {
     out
 }
 
-/// Per-folder state directory. Until folders are registered by id (M2/M4), it's
-/// keyed by the folder's canonical path.
+/// State directory for a folder that isn't registered: keyed by its canonical path.
 fn folder_state_dir(root: &Path) -> Result<PathBuf> {
     let hash = blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex();
-    Ok(data_dir()?.join("folders").join(format!("path-{}", &hash[..16])))
+    Ok(config::data_dir()?.join("folders").join(format!("path-{}", &hash[..16])))
 }
 
-/// `$WORMDRIVE_DATA_DIR`, else the platform data dir (docs/01-architecture.md, "Where state lives").
-fn data_dir() -> Result<PathBuf> {
-    if let Some(d) = std::env::var_os("WORMDRIVE_DATA_DIR").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(d));
+fn device_id() -> Result<DeviceId> {
+    let secret = config::device_secret()?;
+    let pk = wormdrive_net::iroh::SecretKey::from_bytes(&secret).public();
+    Ok(DeviceId(*pk.as_bytes()))
+}
+
+fn cmd_id() -> Result<()> {
+    let cfg = Config::load(&config::config_path()?)?;
+    let id = device_id()?;
+    println!("{id}");
+    eprintln!(
+        "\nThis is {}. On another device: worm peer add {} {id} [--addr <this host>:{}]",
+        cfg.device.name, cfg.device.name, cfg.device.port
+    );
+    Ok(())
+}
+
+fn cmd_folder(c: FolderCmd) -> Result<()> {
+    let path = config::config_path()?;
+    let mut cfg = Config::load(&path)?;
+    match c {
+        FolderCmd::Create { dir } => {
+            let root = canonical_dir(&dir)?;
+            if cfg.folder_for(&root).is_some() {
+                bail!("{} is already a folder", tilde(&root));
+            }
+            let id = FolderId::random();
+            let mut key = [0u8; 32];
+            wormdrive_core::ids::getrandom_fill(&mut key);
+            let key = wormdrive_core::ids::hex(&key);
+            cfg.folders.push(FolderConfig { id: id.to_hex(), key: key.clone(), path: root.clone() });
+            cfg.save(&path)?;
+            println!("Syncing {} as folder {}.", tilde(&root), &id.to_hex()[..8]);
+            println!("\nTo add it on another device (the token holds the folder key: keep it private):");
+            println!("  worm folder join <dir> {}:{key}", id.to_hex());
+            println!("\nThen restart wormdrived on both.");
+        }
+        FolderCmd::Join { dir, token } => {
+            let (id, key) = token.split_once(':').context("token should look like <folder id>:<key>")?;
+            let fid: FolderId = id.parse().map_err(|_| anyhow::anyhow!("bad folder id in token"))?;
+            wormdrive_core::ids::parse_hex::<32>(key).map_err(|_| anyhow::anyhow!("bad key in token"))?;
+            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+            let root = canonical_dir(&dir)?;
+            if cfg.folders.iter().any(|f| f.id == fid.to_hex()) {
+                bail!("folder {} is already set up here", &fid.to_hex()[..8]);
+            }
+            cfg.folders.push(FolderConfig { id: fid.to_hex(), key: key.to_string(), path: root.clone() });
+            cfg.save(&path)?;
+            println!("Syncing {} as folder {}. Restart wormdrived to start.", tilde(&root), &fid.to_hex()[..8]);
+        }
+        FolderCmd::List => {
+            for f in &cfg.folders {
+                println!("{}  {}", &f.id[..8], tilde(&f.path));
+            }
+            if cfg.folders.is_empty() {
+                println!("No folders. Add one with `worm folder create <dir>`.");
+            }
+        }
+        FolderCmd::Remove { dir } => {
+            let root = canonical_dir(&dir)?;
+            let before = cfg.folders.len();
+            cfg.folders.retain(|f| f.path != root);
+            if cfg.folders.len() == before {
+                bail!("{} is not a folder", tilde(&root));
+            }
+            cfg.save(&path)?;
+            println!("Stopped syncing {} (files untouched).", tilde(&root));
+        }
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).context("HOME is not set")?;
-    if cfg!(target_os = "macos") {
-        return Ok(home.join("Library/Application Support/wormdrive"));
+    Ok(())
+}
+
+fn cmd_peer(c: PeerCmd) -> Result<()> {
+    let path = config::config_path()?;
+    let mut cfg = Config::load(&path)?;
+    match c {
+        PeerCmd::Add { name, id, addrs } => {
+            let pk: wormdrive_net::iroh::PublicKey =
+                id.parse().map_err(|_| anyhow::anyhow!("not a device id: {id}"))?;
+            let id = DeviceId(*pk.as_bytes());
+            if id == device_id()? {
+                bail!("that's this device");
+            }
+            cfg.peers.retain(|p| p.name != name && p.id != id.to_hex());
+            cfg.peers.push(PeerEntry { name: name.clone(), id: id.to_hex(), addrs });
+            cfg.save(&path)?;
+            println!("Added peer {name}. Restart wormdrived to connect.");
+        }
+        PeerCmd::List => {
+            for p in &cfg.peers {
+                println!("{:<16} {}  {}", p.name, p.id, p.addrs.join(", "));
+            }
+            if cfg.peers.is_empty() {
+                println!("No peers. Add one with `worm peer add <name> <id>`.");
+            }
+        }
+        PeerCmd::Remove { name } => {
+            let before = cfg.peers.len();
+            cfg.peers.retain(|p| p.name != name);
+            if cfg.peers.len() == before {
+                bail!("no peer named {name}");
+            }
+            cfg.save(&path)?;
+            println!("Removed peer {name}.");
+        }
     }
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".local/share"));
-    Ok(base.join("wormdrive"))
+    Ok(())
+}
+
+fn cmd_status(verbose: bool) -> Result<()> {
+    let cfg = Config::load(&config::config_path()?)?;
+    println!("device {} ({})", cfg.device.name, device_id()?);
+    for f in &cfg.folders {
+        let id = f.folder_id()?;
+        let index_path = config::folder_dir(&id)?.join("index.db");
+        println!("\n{}  {}", &f.id[..8], tilde(&f.path));
+        if !index_path.exists() {
+            println!("  not scanned yet (start wormdrived)");
+            continue;
+        }
+        let idx = Index::open_readonly(&index_path)?;
+        let s = idx.stats()?;
+        println!(
+            "  tracked   {} files, {} dirs, {} symlinks ({})",
+            num(s.files),
+            num(s.dirs),
+            num(s.symlinks),
+            bytes(s.bytes)
+        );
+        let names: std::collections::HashMap<_, _> =
+            idx.devices()?.into_iter().map(|(s, _, n)| (s, n.unwrap_or_else(|| s.to_string()))).collect();
+        let frontier = idx.frontier()?;
+        let mut logs: Vec<String> = frontier
+            .iter()
+            .map(|(o, seq)| format!("{} {}", names.get(o).cloned().unwrap_or_else(|| o.to_string()), num(*seq)))
+            .collect();
+        logs.sort();
+        println!("  logs      {} records: {}", num(idx.log_len()?), logs.join(", "));
+        let pending = idx.pending_count()?;
+        println!("  pending   {} paths waiting to be applied", num(pending));
+        if verbose && pending > 0 {
+            for p in idx.pending_paths(None, 50)? {
+                println!("              {p}");
+            }
+        }
+        let files = idx.load_files()?;
+        let mut copies: Vec<&String> = files
+            .iter()
+            .filter(|(p, r)| r.kind != wormdrive_core::FileKind::Tombstone && wormdrive_core::is_conflict_copy(p))
+            .map(|(p, _)| p)
+            .collect();
+        copies.sort();
+        if !copies.is_empty() {
+            println!("  conflicts {} conflict copies (delete each once resolved):", copies.len());
+            for c in copies.iter().take(if verbose { usize::MAX } else { 10 }) {
+                println!("              {c}");
+            }
+        }
+    }
+    if cfg.folders.is_empty() {
+        println!("\nNo folders. Add one with `worm folder create <dir>`.");
+    }
+    Ok(())
 }

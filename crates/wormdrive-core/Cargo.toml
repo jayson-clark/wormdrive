@@ -1,11 +1,18 @@
 [package]
 name = "wormdrive-core"
-description = "Core data model: normalized paths, file kinds, folder identity."
+description = "Core data model: paths, ids, version vectors, records, envelopes and wire messages."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+blake3.workspace = true
+getrandom.workspace = true
+libc.workspace = true
+postcard.workspace = true
+serde.workspace = true
+wormdrive-chunk.workspace = true
 thiserror.workspace = true
+toml.workspace = true
 unicode-normalization.workspace = true

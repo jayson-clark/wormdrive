@@ -383,8 +383,11 @@ fn is_tracked(p: &FileRow) -> bool {
     p.kind != FileKind::Tombstone && p.local_state != LocalState::Ignored
 }
 
+/// Content unchanged as far as stat can tell. ctime is compared when the row has
+/// it: mtimes can be set (and the applier sets them to the author's), so an edit
+/// can keep size and mtime, but it always moves ctime.
 fn same_stat(p: &FileRow, s: &Stat) -> bool {
-    p.size == s.size && p.mtime_ns == s.mtime_ns && p.inode == s.inode
+    p.size == s.size && p.mtime_ns == s.mtime_ns && p.inode == s.inode && (p.ctime_ns == 0 || p.ctime_ns == s.ctime_ns)
 }
 
 fn exec_bit(mode: u32) -> bool {
@@ -398,6 +401,7 @@ fn row(e: &Entry, digest: Option<&FileDigest>, local_state: LocalState, racy: bo
         kind: e.kind,
         size: e.stat.size,
         mtime_ns: e.stat.mtime_ns,
+        ctime_ns: e.stat.ctime_ns,
         inode: e.stat.inode,
         mode: e.stat.mode,
         content_hash: digest.map(|d| d.content_hash),

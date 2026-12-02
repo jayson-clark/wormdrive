@@ -1,0 +1,1038 @@
+//! Simulation harness (docs/08-roadmap.md, M2): N devices, each with a model
+//! filesystem and a real (in-memory SQLite) index and [`Folder`], connected by an
+//! in-memory network. Random edits, scans, partitions, message deliveries and job
+//! completions interleave; at the end every link heals and the devices must converge
+//! to identical trees.
+//!
+//! The model filesystem stands in for the disk, the scanner and the applier; the
+//! sync logic (records, logs, frontier exchange, folding, conflicts) is the real code.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
+
+use wormdrive_chunk::{ChunkKey, ChunkRef, digest_bytes};
+use wormdrive_core::wire::FolderMsg;
+use wormdrive_core::{DeviceId, FileKind, FolderId, Record, ShortId};
+use wormdrive_index::{FileRow, Index, LocalState};
+
+use crate::replica::{Job, Outcome, Replica, Written};
+use crate::session::Folder;
+
+/// SplitMix64: small, fast, good enough for test schedules.
+#[derive(Clone)]
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng(seed ^ 0x9e37_79b9_7f4a_7c15)
+    }
+
+    #[allow(clippy::should_implement_trait)] // an endless stream, not an iterator
+    pub fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    pub fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+
+    pub fn chance(&mut self, percent: u64) -> bool {
+        self.next() % 100 < percent
+    }
+
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
+        if items.is_empty() { None } else { Some(&items[self.below(items.len())]) }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NodeKind {
+    File(Vec<u8>),
+    Dir,
+    Symlink(Vec<u8>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Node {
+    kind: NodeKind,
+    exec: bool,
+    mtime: i64,
+    /// Changes on every write, chmod and install; can't be set (see `FileRow::ctime_ns`).
+    ctime: i64,
+    ino: u64,
+}
+
+/// The model's ctime clock: every value unique, so only equality matters.
+fn ctime() -> i64 {
+    static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl Node {
+    fn file_kind(&self) -> FileKind {
+        match self.kind {
+            NodeKind::File(_) => FileKind::File,
+            NodeKind::Dir => FileKind::Dir,
+            NodeKind::Symlink(_) => FileKind::Symlink,
+        }
+    }
+
+    fn mode(&self) -> u32 {
+        match self.kind {
+            NodeKind::File(_) if self.exec => 0o100755,
+            NodeKind::File(_) => 0o100644,
+            NodeKind::Dir => 0o40755,
+            NodeKind::Symlink(_) => 0o120777,
+        }
+    }
+}
+
+struct Dev {
+    name: String,
+    id: DeviceId,
+    idx: Index,
+    folder: Folder,
+    disk: BTreeMap<String, Node>,
+    next_ino: u64,
+    clock: i64,
+    inflight: Vec<Job>,
+    busy: HashSet<String>,
+}
+
+#[derive(Default)]
+struct Link {
+    up: bool,
+    /// [a → b, b → a] for the link (a, b), a < b.
+    q: [VecDeque<FolderMsg>; 2],
+}
+
+#[derive(Debug, Clone)]
+pub struct SimConfig {
+    pub devices: usize,
+    pub steps: usize,
+    /// Allow multi-chunk files (slower).
+    pub big_files: bool,
+    /// Devices occasionally lose their index (and maybe their files) and rejoin
+    /// with the same device id, as after a reinstall or a corrupt index.
+    pub resets: bool,
+}
+
+impl Default for SimConfig {
+    fn default() -> Self {
+        SimConfig { devices: 3, steps: 600, big_files: false, resets: false }
+    }
+}
+
+/// What a run did, for reporting.
+#[derive(Debug, Default, Clone)]
+pub struct SimStats {
+    pub edits: u64,
+    pub messages: u64,
+    pub jobs: u64,
+    pub stale: u64,
+    pub unavailable: u64,
+    pub conflict_copies: u64,
+    pub settle_rounds: u64,
+    pub final_paths: usize,
+    /// Paths left waiting for content a reset destroyed.
+    pub lost_paths: u64,
+}
+
+pub struct Sim {
+    rng: Rng,
+    key: ChunkKey,
+    devs: Vec<Dev>,
+    links: BTreeMap<(usize, usize), Link>,
+    trace: VecDeque<String>,
+    pub stats: SimStats,
+    cfg: SimConfig,
+    /// Trace every event touching this path (`WD_SIM_PATH`).
+    watch: Option<String>,
+}
+
+const DIRS: &[&str] = &["a", "b", "c"];
+const FILES: &[&str] = &["x", "y", "z", "w"];
+const VOCAB: &[&[u8]] = &[b"alpha", b"beta", b"gamma", b""];
+
+impl Sim {
+    pub fn new(seed: u64, cfg: SimConfig) -> Sim {
+        let mut rng = Rng::new(seed);
+        let folder = FolderId([7; 16]);
+        let key = ChunkKey::derive(&[42; 32]);
+        let mut devs = Vec::new();
+        for i in 0..cfg.devices {
+            let mut id = [0u8; 32];
+            for b in id.iter_mut() {
+                *b = rng.next() as u8;
+            }
+            let id = DeviceId(id);
+            let name = format!("d{i}");
+            let mut idx = Index::open_in_memory().expect("in-memory index");
+            let replica =
+                Replica::open_seeded(&mut idx, folder, id, &name, ShortId(rng.next() as u32)).expect("replica");
+            devs.push(Dev {
+                name,
+                id,
+                idx,
+                folder: Folder::new(replica),
+                disk: BTreeMap::new(),
+                next_ino: 1,
+                clock: 1_000_000_000_000 + rng.below(5) as i64,
+                inflight: Vec::new(),
+                busy: HashSet::new(),
+            });
+        }
+        // Everyone knows everyone's name (Hello does this in the daemon).
+        let all: Vec<(DeviceId, String)> = devs.iter().map(|d| (d.id, d.name.clone())).collect();
+        for d in devs.iter_mut() {
+            for (id, name) in &all {
+                d.folder.replica.set_name(&mut d.idx, id, name).expect("set name");
+            }
+        }
+        let mut links = BTreeMap::new();
+        for a in 0..cfg.devices {
+            for b in a + 1..cfg.devices {
+                links.insert((a, b), Link::default());
+            }
+        }
+        let watch = std::env::var("WD_SIM_PATH").ok();
+        let mut sim = Sim { rng, key, devs, links, trace: VecDeque::new(), stats: SimStats::default(), cfg, watch };
+        // Start with some links up.
+        let keys: Vec<_> = sim.links.keys().copied().collect();
+        for (a, b) in keys {
+            if sim.rng.chance(60) {
+                sim.link_up(a, b);
+            }
+        }
+        sim
+    }
+
+    fn note(&mut self, s: String) {
+        if self.trace.len() > 20_000 {
+            self.trace.pop_front();
+        }
+        self.trace.push_back(s);
+    }
+
+    /// The last events, for failure reports.
+    pub fn trace(&self) -> String {
+        let mut s = String::new();
+        for t in &self.trace {
+            let _ = writeln!(s, "  {t}");
+        }
+        s
+    }
+
+    /// Run the random phase, then heal and settle. Err describes a divergence.
+    pub fn run(&mut self) -> Result<(), String> {
+        for _ in 0..self.cfg.steps {
+            self.step()?;
+        }
+        self.settle()
+    }
+
+    fn step(&mut self) -> Result<(), String> {
+        let n = self.devs.len();
+        let d = self.rng.below(n);
+        match self.rng.below(100) {
+            0..=24 => self.edit(d),
+            25..=37 => self.scan(d)?,
+            38..=69 => _ = self.deliver_one()?,
+            70..=79 => self.start_jobs(d)?,
+            80..=91 => self.finish_one(d)?,
+            92 if self.cfg.resets => self.reset(d),
+            _ => {
+                let keys: Vec<_> = self.links.keys().copied().collect();
+                let &(a, b) = self.rng.pick(&keys).expect("links");
+                if self.links[&(a, b)].up { self.link_down(a, b) } else { self.link_up(a, b) }
+            }
+        }
+        Ok(())
+    }
+
+    // ---- network ----
+
+    fn link_up(&mut self, a: usize, b: usize) {
+        if self.links[&(a, b)].up {
+            return;
+        }
+        self.note(format!("link {a}-{b} up"));
+        self.links.get_mut(&(a, b)).expect("link").up = true;
+        let (ia, ib) = (self.devs[a].id, self.devs[b].id);
+        let out_a = self.devs[a].folder.connected(ib);
+        let out_b = self.devs[b].folder.connected(ia);
+        self.enqueue(a, out_a);
+        self.enqueue(b, out_b);
+    }
+
+    /// Device `d` loses its index (and half the time its files), restarts with the
+    /// same device id, and reconnects to the peers it was connected to.
+    fn reset(&mut self, d: usize) {
+        let wipe = self.rng.chance(50);
+        self.note(format!("d{d} reset{}", if wipe { ", files wiped" } else { "" }));
+        let was_up: Vec<(usize, usize)> =
+            self.links.iter().filter(|((a, b), l)| l.up && (*a == d || *b == d)).map(|(k, _)| *k).collect();
+        for &(a, b) in &was_up {
+            self.link_down(a, b);
+        }
+        let fresh = ShortId(self.rng.next() as u32);
+        let all: Vec<(DeviceId, String)> = self.devs.iter().map(|x| (x.id, x.name.clone())).collect();
+        let dev = &mut self.devs[d];
+        let mut idx = Index::open_in_memory().expect("in-memory index");
+        let mut replica = Replica::open_seeded(&mut idx, FolderId([7; 16]), dev.id, &dev.name, fresh).expect("replica");
+        for (id, name) in &all {
+            replica.set_name(&mut idx, id, name).expect("set name");
+        }
+        dev.idx = idx;
+        dev.folder = Folder::new(replica);
+        dev.inflight.clear();
+        dev.busy.clear();
+        if wipe {
+            dev.disk.clear();
+        }
+        for (a, b) in was_up {
+            self.link_up(a, b);
+        }
+    }
+
+    fn link_down(&mut self, a: usize, b: usize) {
+        self.note(format!("link {a}-{b} down"));
+        let l = self.links.get_mut(&(a, b)).expect("link");
+        l.up = false;
+        l.q[0].clear();
+        l.q[1].clear();
+        let (ia, ib) = (self.devs[a].id, self.devs[b].id);
+        self.devs[a].folder.disconnected(&ib);
+        self.devs[b].folder.disconnected(&ia);
+    }
+
+    fn enqueue(&mut self, from: usize, out: Vec<(DeviceId, FolderMsg)>) {
+        for (to_id, msg) in out {
+            let Some(to) = self.devs.iter().position(|d| d.id == to_id) else { continue };
+            let key = (from.min(to), from.max(to));
+            let dir = usize::from(from > to);
+            let l = self.links.get_mut(&key).expect("link");
+            if l.up {
+                l.q[dir].push_back(msg);
+            }
+        }
+    }
+
+    fn deliver_one(&mut self) -> Result<bool, String> {
+        let ready: Vec<((usize, usize), usize)> = self
+            .links
+            .iter()
+            .filter(|(_, l)| l.up)
+            .flat_map(|(k, l)| (0..2).filter(|i| !l.q[*i].is_empty()).map(move |i| (*k, i)))
+            .collect();
+        let Some(&((a, b), dir)) = self.rng.pick(&ready) else { return Ok(false) };
+        let msg = self.links.get_mut(&(a, b)).expect("link").q[dir].pop_front().expect("non-empty");
+        let (from, to) = if dir == 0 { (a, b) } else { (b, a) };
+        self.deliver(from, to, msg)?;
+        Ok(true)
+    }
+
+    fn deliver(&mut self, from: usize, to: usize, msg: FolderMsg) -> Result<(), String> {
+        self.stats.messages += 1;
+        let desc = match &msg {
+            FolderMsg::Frontier(f) => format!("frontier {f:?}"),
+            FolderMsg::Entries(e) => format!(
+                "{} entries [{}]",
+                e.len(),
+                e.iter()
+                    .take(6)
+                    .map(|e| e.open().map(|r| format!("{}@{:?}", r.path, r.version)).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        self.note(format!("deliver {from}->{to}: {desc}"));
+        if let (Some(w), FolderMsg::Entries(es)) = (&self.watch, &msg) {
+            let hits: Vec<String> = es
+                .iter()
+                .filter_map(|e| {
+                    e.open().ok().filter(|r| &r.path == w).map(|r| format!("{:?}{:?}/{}", r.kind, r.version, e.seq))
+                })
+                .collect();
+            if !hits.is_empty() {
+                let before = self.devs[to].idx.pending_for(w).unwrap_or_default();
+                self.note(format!("    WATCH d{to} receives {} (pending before {before:?})", hits.join(" ")));
+            }
+        }
+        let from_id = self.devs[from].id;
+        let dev = &mut self.devs[to];
+        let (out, _new, _) = dev.folder.on_msg(&mut dev.idx, from_id, msg).map_err(|e| e.to_string())?;
+        self.enqueue(to, out);
+        Ok(())
+    }
+
+    // ---- edits ----
+
+    /// Advance a device's clock. Strictly increasing per device (the real scanner's
+    /// racy-file check covers same-tick rewrites; the model scanner doesn't), but
+    /// devices tie with each other often, to exercise the tiebreakers.
+    fn tick(&mut self, d: usize) -> i64 {
+        let step = 1 + self.rng.below(2) as i64;
+        let dev = &mut self.devs[d];
+        dev.clock += step;
+        dev.clock
+    }
+
+    fn ino(&mut self, d: usize) -> u64 {
+        let dev = &mut self.devs[d];
+        dev.next_ino += 1;
+        dev.next_ino
+    }
+
+    fn content(&mut self) -> Vec<u8> {
+        if self.cfg.big_files && self.rng.chance(5) {
+            let len = 20_000 + self.rng.below(60_000);
+            let seed = self.rng.next();
+            let mut r = Rng::new(seed);
+            return (0..len).map(|_| r.next() as u8).collect();
+        }
+        if self.rng.chance(60) {
+            return self.rng.pick(VOCAB).expect("vocab").to_vec();
+        }
+        format!("v{}", self.rng.below(1000)).into_bytes()
+    }
+
+    fn dirs_of(&self, d: usize) -> Vec<String> {
+        let mut v: Vec<String> = vec![String::new()];
+        v.extend(self.devs[d].disk.iter().filter(|(_, n)| n.kind == NodeKind::Dir).map(|(p, _)| p.clone()));
+        v
+    }
+
+    fn join(dir: &str, name: &str) -> String {
+        if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
+    }
+
+    fn edit(&mut self, d: usize) {
+        self.stats.edits += 1;
+        let dirs = self.dirs_of(d);
+        let nondirs: Vec<String> =
+            self.devs[d].disk.iter().filter(|(_, n)| n.kind != NodeKind::Dir).map(|(p, _)| p.clone()).collect();
+        let action = self.rng.below(100);
+        let mtime = self.tick(d);
+        match action {
+            // Write a file (new or existing).
+            0..=44 => {
+                let parent = self.rng.pick(&dirs).expect("root").clone();
+                let path = if self.rng.chance(50) && !nondirs.is_empty() {
+                    self.rng.pick(&nondirs).expect("some").clone()
+                } else {
+                    Self::join(&parent, self.rng.pick(FILES).expect("names"))
+                };
+                if self.devs[d].disk.get(&path).is_some_and(|n| n.kind == NodeKind::Dir) {
+                    return;
+                }
+                let data = self.content();
+                let atomic = self.rng.chance(50);
+                let ino = match self.devs[d].disk.get(&path) {
+                    Some(n) if !atomic => n.ino,
+                    _ => self.ino(d),
+                };
+                let exec = self.devs[d].disk.get(&path).is_some_and(|n| n.exec);
+                self.note(format!("d{d} write {path} {:?}", String::from_utf8_lossy(&data[..data.len().min(8)])));
+                self.devs[d].disk.insert(path, Node { kind: NodeKind::File(data), exec, mtime, ctime: ctime(), ino });
+            }
+            // Delete a file or symlink.
+            45..=59 => {
+                if let Some(p) = self.rng.pick(&nondirs).cloned() {
+                    self.note(format!("d{d} rm {p}"));
+                    self.devs[d].disk.remove(&p);
+                }
+            }
+            // Make a directory.
+            60..=71 => {
+                let parent = self.rng.pick(&dirs).expect("root").clone();
+                if parent.matches('/').count() >= 2 {
+                    return;
+                }
+                let path = Self::join(&parent, self.rng.pick(DIRS).expect("names"));
+                if self.devs[d].disk.contains_key(&path) {
+                    return;
+                }
+                self.note(format!("d{d} mkdir {path}"));
+                let ino = self.ino(d);
+                self.devs[d].disk.insert(path, Node { kind: NodeKind::Dir, exec: true, mtime, ctime: ctime(), ino });
+            }
+            // Remove a directory tree.
+            72..=79 => {
+                let real: Vec<&String> = dirs.iter().filter(|p| !p.is_empty()).collect();
+                if let Some(p) = self.rng.pick(&real).map(|p| (*p).clone()) {
+                    self.note(format!("d{d} rm -r {p}"));
+                    let prefix = format!("{p}/");
+                    self.devs[d].disk.retain(|k, _| k != &p && !k.starts_with(&prefix));
+                }
+            }
+            // Rename a file into some directory.
+            80..=89 => {
+                let Some(src) = self.rng.pick(&nondirs).cloned() else { return };
+                let parent = self.rng.pick(&dirs).expect("root").clone();
+                let dst = Self::join(&parent, self.rng.pick(FILES).expect("names"));
+                if dst == src || self.devs[d].disk.get(&dst).is_some_and(|n| n.kind == NodeKind::Dir) {
+                    return;
+                }
+                self.note(format!("d{d} mv {src} {dst}"));
+                let node = self.devs[d].disk.remove(&src).expect("exists");
+                self.devs[d].disk.insert(dst, node);
+            }
+            // Flip the exec bit.
+            90..=94 => {
+                if let Some(p) = self.rng.pick(&nondirs).cloned()
+                    && let Some(n) = self.devs[d].disk.get_mut(&p)
+                    && matches!(n.kind, NodeKind::File(_))
+                {
+                    n.exec = !n.exec;
+                    n.ctime = ctime();
+                    self.trace.push_back(format!("d{d} chmod {p}"));
+                }
+            }
+            // Make a symlink.
+            _ => {
+                let parent = self.rng.pick(&dirs).expect("root").clone();
+                let path = Self::join(&parent, self.rng.pick(FILES).expect("names"));
+                if self.devs[d].disk.get(&path).is_some_and(|n| n.kind == NodeKind::Dir) {
+                    return;
+                }
+                let target = format!("../t{}", self.rng.below(3)).into_bytes();
+                self.note(format!("d{d} ln -s {path}"));
+                let ino = self.ino(d);
+                self.devs[d]
+                    .disk
+                    .insert(path, Node { kind: NodeKind::Symlink(target), exec: true, mtime, ctime: ctime(), ino });
+            }
+        }
+    }
+
+    // ---- scanner ----
+
+    fn row_for(path: &str, n: &Node, key: &ChunkKey, state: LocalState) -> (FileRow, Vec<ChunkRef>) {
+        let (size, hash, chunks, target) = match &n.kind {
+            NodeKind::File(data) => {
+                let dg = digest_bytes(data, key);
+                (data.len() as u64, Some(dg.content_hash), dg.chunks, None)
+            }
+            NodeKind::Dir => (0, None, Vec::new(), None),
+            NodeKind::Symlink(t) => (t.len() as u64, None, Vec::new(), Some(t.clone())),
+        };
+        let row = FileRow {
+            path: path.to_string(),
+            disk_name: None,
+            kind: n.file_kind(),
+            size,
+            mtime_ns: n.mtime,
+            ctime_ns: n.ctime,
+            inode: n.ino,
+            mode: n.mode(),
+            content_hash: hash,
+            symlink_target: target,
+            local_state: state,
+            racy: false,
+        };
+        (row, chunks)
+    }
+
+    /// Compare the model disk against the index and commit changes, like
+    /// `wormdrive-scan`'s reconcile; then publish them.
+    fn scan(&mut self, d: usize) -> Result<(), String> {
+        let key = self.key.clone();
+        let dev = &mut self.devs[d];
+        let rows = dev.idx.load_files().map_err(|e| e.to_string())?;
+        let mut writes: Vec<(FileRow, Option<Vec<ChunkRef>>)> = Vec::new();
+        for (path, n) in &dev.disk {
+            let row = rows.get(path).filter(|r| r.kind != FileKind::Tombstone && r.local_state != LocalState::Ignored);
+            let same_stat = row.is_some_and(|r| {
+                r.kind == n.file_kind()
+                    && r.mode == n.mode()
+                    && match &n.kind {
+                        NodeKind::File(data) => {
+                            r.size == data.len() as u64
+                                && r.mtime_ns == n.mtime
+                                && r.ctime_ns == n.ctime
+                                && r.inode == n.ino
+                        }
+                        NodeKind::Dir => true,
+                        NodeKind::Symlink(t) => r.symlink_target.as_deref() == Some(&t[..]),
+                    }
+            });
+            if same_stat {
+                continue;
+            }
+            let (new, chunks) = Self::row_for(path, n, &key, LocalState::LocalNewer);
+            let content_same = row.is_some_and(|r| {
+                r.kind == new.kind
+                    && r.content_hash == new.content_hash
+                    && (r.mode & 0o111 != 0) == (new.mode & 0o111 != 0)
+                    && r.symlink_target == new.symlink_target
+            });
+            if content_same {
+                let state = row.expect("some").local_state;
+                writes.push((FileRow { local_state: state, ..new }, None));
+            } else {
+                writes.push((new, Some(chunks)));
+            }
+        }
+        for (path, r) in &rows {
+            if r.kind != FileKind::Tombstone && r.local_state != LocalState::Ignored && !dev.disk.contains_key(path) {
+                let t = FileRow {
+                    kind: FileKind::Tombstone,
+                    size: 0,
+                    content_hash: None,
+                    symlink_target: None,
+                    local_state: LocalState::LocalNewer,
+                    ..r.clone()
+                };
+                writes.push((t, Some(Vec::new())));
+            }
+        }
+        if !writes.is_empty() {
+            dev.idx
+                .write(|w| {
+                    for (r, chunks) in &writes {
+                        w.upsert_file(r)?;
+                        if let Some(c) = chunks {
+                            w.set_chunks(&r.path, c)?;
+                        }
+                    }
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
+        }
+        let envs = dev.folder.replica.author_local(&mut dev.idx, false).map_err(|e| e.to_string())?;
+        if !envs.is_empty() {
+            let desc: Vec<String> =
+                envs.iter().filter_map(|e| e.open().ok()).map(|r| format!("{}@{:?}", r.path, r.version)).collect();
+            let out = dev.folder.push(&envs, None);
+            self.note(format!("d{d} scan: published {}", desc.join(", ")));
+            self.enqueue(d, out);
+        }
+        Ok(())
+    }
+
+    // ---- applier ----
+
+    fn start_jobs(&mut self, d: usize) -> Result<(), String> {
+        let dev = &mut self.devs[d];
+        let jobs = dev.folder.replica.plan(&mut dev.idx, &dev.busy, 16).map_err(|e| e.to_string())?;
+        for j in jobs {
+            if self.watch.as_ref() == Some(&j.path) {
+                let pend = dev.idx.pending_for(&j.path).unwrap_or_default();
+                self.trace.push_back(format!(
+                    "    WATCH d{d} plans {:?}{:?} write={} base {:?} pending {pend:?}",
+                    j.target.kind, j.target.version, j.write, j.base.version
+                ));
+            }
+            dev.busy.insert(j.path.clone());
+            dev.inflight.push(j);
+        }
+        Ok(())
+    }
+
+    fn finish_one(&mut self, d: usize) -> Result<(), String> {
+        if self.devs[d].inflight.is_empty() {
+            return Ok(());
+        }
+        let i = self.rng.below(self.devs[d].inflight.len());
+        let job = self.devs[d].inflight.remove(i);
+        self.devs[d].busy.remove(&job.path);
+        self.finish(d, job).map(|_| ())
+    }
+
+    /// Execute and commit a job. False if it couldn't make progress (unavailable).
+    fn finish(&mut self, d: usize, job: Job) -> Result<bool, String> {
+        self.stats.jobs += 1;
+        let outcome = self.execute(d, job);
+        let what = match &outcome {
+            Outcome::Done { job, .. } => {
+                self.stats.conflict_copies += job.copies.len() as u64;
+                format!(
+                    "done {} -> {:?}@{:?}{}{}",
+                    job.path,
+                    job.target.kind,
+                    job.target.version,
+                    if job.publish { " (resolved)" } else { "" },
+                    job.copies.iter().map(|c| format!(" +copy {}", c.record.path)).collect::<String>()
+                )
+            }
+            Outcome::Stale { job } => {
+                self.stats.stale += 1;
+                format!("stale {}", job.path)
+            }
+            Outcome::Unavailable { job } => {
+                self.stats.unavailable += 1;
+                format!("unavailable {}", job.path)
+            }
+            Outcome::Ignored { job } => format!("ignored {}", job.path),
+        };
+        self.note(format!("d{d} {what}"));
+        let stale = matches!(outcome, Outcome::Stale { .. });
+        let moved = !matches!(outcome, Outcome::Unavailable { .. });
+        let dev = &mut self.devs[d];
+        let envs = dev.folder.replica.commit(&mut dev.idx, vec![outcome]).map_err(|e| e.to_string())?;
+        let mut out = dev.folder.push(&envs, None);
+        // Parent directories created on the way are local changes.
+        let more = dev.folder.replica.author_local(&mut dev.idx, false).map_err(|e| e.to_string())?;
+        out.extend(dev.folder.push(&more, None));
+        self.enqueue(d, out);
+        if stale {
+            self.scan(d)?;
+        }
+        Ok(moved)
+    }
+
+    /// Does the model disk at `path` match what the index row says?
+    fn disk_matches(disk: &BTreeMap<String, Node>, path: &str, row: Option<&FileRow>) -> bool {
+        let n = disk.get(path);
+        match row.filter(|r| r.kind != FileKind::Tombstone && r.local_state != LocalState::Ignored) {
+            None => n.is_none(),
+            Some(r) => n.is_some_and(|n| {
+                n.file_kind() == r.kind
+                    && n.mode() == r.mode
+                    && match &n.kind {
+                        NodeKind::File(data) => {
+                            data.len() as u64 == r.size
+                                && n.mtime == r.mtime_ns
+                                && n.ctime == r.ctime_ns
+                                && n.ino == r.inode
+                        }
+                        NodeKind::Dir => true,
+                        NodeKind::Symlink(t) => r.symlink_target.as_deref() == Some(&t[..]),
+                    }
+            }),
+        }
+    }
+
+    /// Assemble a record's content from chunks found on this device or any device
+    /// it's connected to (verifying each chunk id, as the chunk server does).
+    fn fetch(&self, d: usize, r: &Record) -> Option<Vec<u8>> {
+        let mut sources = vec![d];
+        for ((a, b), l) in &self.links {
+            if l.up && (*a == d || *b == d) {
+                sources.push(if *a == d { *b } else { *a });
+            }
+        }
+        let mut out = Vec::with_capacity(r.size as usize);
+        'chunks: for (id, len) in &r.chunks {
+            for &s in &sources {
+                let dev = &self.devs[s];
+                for (path, off, l) in dev.idx.chunk_locations(id).ok()? {
+                    if l != *len {
+                        continue;
+                    }
+                    if let Some(Node { kind: NodeKind::File(data), .. }) = dev.disk.get(&path) {
+                        let (o, e) = (off as usize, off as usize + l as usize);
+                        if e <= data.len() && self.key.id(&data[o..e]) == *id {
+                            out.extend_from_slice(&data[o..e]);
+                            continue 'chunks;
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        let hash = digest_bytes(&out, &self.key).content_hash;
+        (Some(hash) == r.content_hash).then_some(out)
+    }
+
+    fn execute(&mut self, d: usize, job: Job) -> Outcome {
+        // The index must still say what it said when the job was planned, and the
+        // disk must match the index (no unscanned local edits).
+        let dev = &self.devs[d];
+        let check = |path: &str, base: &crate::replica::Base| {
+            let now = dev.idx.get_synced(path).ok().flatten();
+            let same_index = match (&now, &base.row) {
+                (Some((r, s)), Some(b)) => r == b && s.version == base.version,
+                (None, None) => true,
+                _ => false,
+            };
+            same_index && Self::disk_matches(&dev.disk, path, base.row.as_ref())
+        };
+        if !check(&job.path, &job.base) || job.copies.iter().any(|c| !check(&c.record.path, &c.base)) {
+            return Outcome::Stale { job };
+        }
+
+        // Gather content first so nothing is half-written.
+        let mut contents: HashMap<String, Vec<u8>> = HashMap::new();
+        let needs = |r: &Record| r.kind == FileKind::File;
+        if job.write && needs(&job.target) {
+            match self.fetch(d, &job.target) {
+                Some(c) => _ = contents.insert(job.path.clone(), c),
+                None => return Outcome::Unavailable { job },
+            }
+        }
+        for c in &job.copies {
+            if needs(&c.record) {
+                match self.fetch(d, &c.record) {
+                    Some(data) => _ = contents.insert(c.record.path.clone(), data),
+                    None => return Outcome::Unavailable { job },
+                }
+            }
+        }
+
+        let mut written = Vec::new();
+        let mut targets: Vec<(&Record, bool)> = Vec::new();
+        if job.write {
+            targets.push((&job.target, true));
+        }
+        for c in &job.copies {
+            targets.push((&c.record, false));
+        }
+        // Check everything can be done before changing anything.
+        for (r, _) in &targets {
+            if !self.can_place(d, r) {
+                return Outcome::Stale { job };
+            }
+        }
+        let targets: Vec<Record> = targets.into_iter().map(|(r, _)| r.clone()).collect();
+        for r in &targets {
+            self.place(d, r, contents.remove(&r.path), &mut written);
+        }
+        Outcome::Done { job, written }
+    }
+
+    /// Would writing `r` work? Directories must be emptied by their children's
+    /// records first, and parents must not be files.
+    fn can_place(&self, d: usize, r: &Record) -> bool {
+        let disk = &self.devs[d].disk;
+        let prefix = format!("{}/", r.path);
+        let has_children = disk.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix));
+        if r.kind != FileKind::Dir && disk.get(&r.path).is_some_and(|n| n.kind == NodeKind::Dir) && has_children {
+            return false;
+        }
+        if r.kind == FileKind::Tombstone {
+            return true;
+        }
+        let mut cur = r.path.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if disk.get(parent).is_some_and(|n| n.kind != NodeKind::Dir) {
+                return false;
+            }
+            cur = parent;
+        }
+        true
+    }
+
+    fn place(&mut self, d: usize, r: &Record, content: Option<Vec<u8>>, written: &mut Vec<Written>) {
+        let key = self.key.clone();
+        if r.kind == FileKind::Tombstone {
+            self.devs[d].disk.remove(&r.path);
+            return;
+        }
+        // Parents.
+        let parts: Vec<&str> = r.path.split('/').collect();
+        for i in 1..parts.len() {
+            let parent = parts[..i].join("/");
+            if !self.devs[d].disk.contains_key(&parent) {
+                let ino = self.ino(d);
+                let mtime = self.devs[d].clock;
+                let n = Node { kind: NodeKind::Dir, exec: true, mtime, ctime: ctime(), ino };
+                let (row, chunks) = Self::row_for(&parent, &n, &key, LocalState::LocalNewer);
+                self.devs[d].disk.insert(parent, n);
+                written.push(Written { row, chunks });
+            }
+        }
+        let ino = self.ino(d);
+        let kind = match r.kind {
+            FileKind::File => NodeKind::File(content.unwrap_or_default()),
+            FileKind::Dir => NodeKind::Dir,
+            FileKind::Symlink => NodeKind::Symlink(r.symlink_target.clone().unwrap_or_default()),
+            FileKind::Tombstone => unreachable!(),
+        };
+        let exec = match r.kind {
+            FileKind::File => r.exec,
+            _ => true,
+        };
+        // A directory that's already there stays (same inode); anything else is replaced.
+        if r.kind == FileKind::Dir && self.devs[d].disk.get(&r.path).is_some_and(|n| n.kind == NodeKind::Dir) {
+            let n = self.devs[d].disk[&r.path].clone();
+            let (row, chunks) = Self::row_for(&r.path, &n, &key, LocalState::InSync);
+            written.push(Written { row, chunks });
+            return;
+        }
+        let n = Node { kind, exec, mtime: r.mtime_ns, ctime: ctime(), ino };
+        let (row, chunks) = Self::row_for(&r.path, &n, &key, LocalState::InSync);
+        self.devs[d].disk.insert(r.path.clone(), n);
+        written.push(Written { row, chunks });
+    }
+
+    // ---- settling ----
+
+    /// Heal every link and run until nothing changes; then compare all trees.
+    pub fn settle(&mut self) -> Result<(), String> {
+        self.note("---- settle ----".into());
+        let keys: Vec<_> = self.links.keys().copied().collect();
+        for (a, b) in keys {
+            self.link_up(a, b);
+        }
+        for round in 0..200 {
+            self.stats.settle_rounds = round + 1;
+            let mut progress = false;
+            for d in 0..self.devs.len() {
+                let before = self.devs[d].folder.replica.frontier().clone();
+                self.scan(d)?;
+                progress |= self.devs[d].folder.replica.frontier() != &before;
+            }
+            while self.deliver_one()? {
+                progress = true;
+            }
+            for d in 0..self.devs.len() {
+                // Like the daemon's pump: paths tried this round are skipped, so
+                // jobs stuck on missing content can't starve the rest.
+                for j in std::mem::take(&mut self.devs[d].inflight) {
+                    self.devs[d].busy.remove(&j.path);
+                    progress |= self.finish(d, j)?;
+                }
+                let mut tried: HashSet<String> = HashSet::new();
+                loop {
+                    let jobs = {
+                        let dev = &mut self.devs[d];
+                        let mut skip = dev.busy.clone();
+                        skip.extend(tried.iter().cloned());
+                        dev.folder.replica.plan(&mut dev.idx, &skip, 16).map_err(|e| e.to_string())?
+                    };
+                    if jobs.is_empty() {
+                        break;
+                    }
+                    for j in jobs {
+                        tried.insert(j.path.clone());
+                        progress |= self.finish(d, j)?;
+                    }
+                }
+            }
+            let quiet = self.links.values().all(|l| l.q[0].is_empty() && l.q[1].is_empty());
+            if !progress && quiet {
+                return self.check();
+            }
+        }
+        Err(format!("didn't settle after 200 rounds\n{}", self.describe()))
+    }
+
+    fn check(&mut self) -> Result<(), String> {
+        // Content that a reset wiped before anyone fetched it is gone for good:
+        // records pointing at it stay pending (we never invent a deletion), and
+        // those paths can differ. Everything else must converge.
+        let mut on_disk: HashSet<wormdrive_chunk::ContentHash> = HashSet::new();
+        for dev in &self.devs {
+            for n in dev.disk.values() {
+                if let NodeKind::File(data) = &n.kind {
+                    on_disk.insert(digest_bytes(data, &self.key).content_hash);
+                }
+            }
+        }
+        let mut lost: BTreeSet<String> = BTreeSet::new();
+        let mut waiting: Vec<(usize, String)> = Vec::new();
+        for (i, dev) in self.devs.iter().enumerate() {
+            let paths = dev.idx.pending_paths(None, usize::MAX).map_err(|e| e.to_string())?;
+            for path in paths {
+                let mut is_lost = false;
+                for (o, seq) in dev.idx.pending_for(&path).map_err(|e| e.to_string())? {
+                    let r = dev.idx.log_get(o, seq).ok().flatten().and_then(|e| e.open().ok());
+                    if let Some(r) = r
+                        && r.kind == FileKind::File
+                        && r.content_hash.is_some_and(|h| !on_disk.contains(&h))
+                    {
+                        is_lost = true;
+                    }
+                }
+                if is_lost {
+                    lost.insert(path);
+                } else {
+                    waiting.push((i, path));
+                }
+            }
+            if dev.idx.has_local_newer().map_err(|e| e.to_string())? {
+                return Err(format!("d{i} has unpublished changes\n{}", self.describe()));
+            }
+        }
+        // A directory's tombstone waits for its children: fine if one is lost.
+        for (i, path) in waiting {
+            let prefix = format!("{path}/");
+            if !lost.iter().any(|l| l.starts_with(&prefix)) {
+                return Err(format!("d{i} still has pending path {path}\n{}", self.describe()));
+            }
+            lost.insert(path);
+        }
+        self.stats.lost_paths = lost.len() as u64;
+        let affected = |p: &str| {
+            lost.iter().any(|l| {
+                p == l || p.strip_prefix(l.as_str()).is_some_and(|r| r.starts_with('/') || r.starts_with(".conflict-"))
+            })
+        };
+        let view = |dev: &Dev| -> BTreeMap<String, (NodeKind, bool)> {
+            dev.disk.iter().filter(|(p, _)| !affected(p)).map(|(p, n)| (p.clone(), (n.kind.clone(), n.exec))).collect()
+        };
+        let first = view(&self.devs[0]);
+        for (i, dev) in self.devs.iter().enumerate().skip(1) {
+            if view(dev) != first {
+                return Err(format!("d0 and d{i} diverged\n{}", self.describe()));
+            }
+        }
+        self.stats.final_paths = first.len();
+        Ok(())
+    }
+
+    /// Everything each device knows about one path: row, version, pending, log.
+    pub fn explain(&self, path: &str) -> String {
+        let mut s = String::new();
+        for (i, dev) in self.devs.iter().enumerate() {
+            let _ = writeln!(
+                s,
+                "d{i} {:?}: disk {:?}",
+                dev.folder.replica.short(),
+                dev.disk.get(path).map(|n| (&n.kind, n.exec))
+            );
+            if let Ok(Some((row, sync))) = dev.idx.get_synced(path) {
+                let _ = writeln!(
+                    s,
+                    "    row {:?} state {:?} {:?} author {:?} origin {:?}",
+                    row.kind, row.local_state, sync.version, sync.author, sync.origin
+                );
+            }
+            let _ = writeln!(s, "    pending {:?}", dev.idx.pending_for(path).unwrap_or_default());
+            let heads = dev.idx.log_heads().unwrap_or_default();
+            for (o, _) in heads {
+                for e in dev.idx.log_after(o, 0, 100_000).unwrap_or_default() {
+                    if let Ok(r) = e.open()
+                        && r.path == path
+                    {
+                        let _ =
+                            writeln!(s, "    log {:?}/{} {:?} {:?} author {:?}", o, e.seq, r.kind, r.version, r.author);
+                    }
+                }
+            }
+        }
+        s
+    }
+
+    fn describe(&self) -> String {
+        let mut s = String::new();
+        for (i, dev) in self.devs.iter().enumerate() {
+            let _ = writeln!(s, "d{i} ({}, replica {:?}):", dev.name, dev.folder.replica.short());
+            let _ = writeln!(s, "    frontier {:?}", dev.folder.replica.frontier());
+            let _ = writeln!(s, "    log heads {:?}", dev.idx.log_heads().unwrap_or_default());
+            for (p, n) in &dev.disk {
+                let k = match &n.kind {
+                    NodeKind::File(data) => format!("file {:?}", String::from_utf8_lossy(&data[..data.len().min(12)])),
+                    NodeKind::Dir => "dir".into(),
+                    NodeKind::Symlink(t) => format!("link -> {}", String::from_utf8_lossy(t)),
+                };
+                let sync = dev.idx.get_synced(p).ok().flatten().map(|(_, s)| format!("{:?}", s.version));
+                let _ = writeln!(s, "    {p:<40} {k}{} {}", if n.exec { " +x" } else { "" }, sync.unwrap_or_default());
+            }
+            if let Ok(paths) = dev.idx.pending_paths(None, 50) {
+                for p in paths {
+                    let keys = dev.idx.pending_for(&p).unwrap_or_default();
+                    let _ = writeln!(s, "    pending {p}: {keys:?}");
+                }
+            }
+        }
+        let _ = writeln!(s, "last events:\n{}", self.trace());
+        s
+    }
+}

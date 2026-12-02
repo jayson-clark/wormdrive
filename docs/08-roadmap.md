@@ -25,6 +25,13 @@ Each milestone ends with something runnable and measurable.
 - Peers configured by NodeId by hand (no pairing yet)
 - Simulation test harness: N in-memory devices, random edits and partitions → assert convergence
 - **Exit:** save on machine A → file on machine B in ≤ 50 ms p50 on a LAN. 10k-file initial sync works. Convergence fuzzing stays green overnight.
+- **Status (2026-12-02): done.** Daemon (`wormdrived`) plus `worm id`, `worm folder create/join/list/remove`, `worm peer add/list/remove` and `worm status`; peers by `DeviceId` with static addresses, plaintext records inside the QUIC session.
+  - Mac (Apple Silicon, Wi-Fi) ↔ Linux box (x86_64, Wi-Fi), same LAN, over the tailnet path, which runs directly over the LAN (raw ping 12–25 ms round trip): save → file on the other machine **19 ms p50 one way** (round trip through the synced folder: 38 ms p50, 110 ms p90 over 200 rounds; the tail is Wi-Fi). Watcher event → record committed: 5 ms p50.
+  - 10,000 files / 82 MB: dropped into a live folder, on the other machine in 6.6 s. Cold initial sync onto an empty device (all 20,905 log entries, 78 MiB): 9.6 s from daemon start, content verified by checksum. Both are bounded by the Wi-Fi link (~100 Mbit/s). Two devices that already hold the same 10k files merge them in about 1 s, with no transfers and no conflict copies.
+  - A device that loses its index (with or without its files) rejoins as a new replica ([04](04-sync-model.md#version-vectors)). A restarted peer reconnects at once: its `Hello` carries a per-process instance id, so the stale connection is replaced instead of blocking for the QUIC idle timeout.
+  - Simulation (`wormdrive-sync/tests/sim.rs`, `--example fuzz`): 2–5 devices, random edits (write, rm, mkdir, rm -r, mv, chmod, symlink), partitions, concurrent jobs, and index resets with or without wiping files. Records whose content was wiped before anyone fetched it stay pending; the check excludes only those paths. Fuzzing found and fixed: a log-exchange gap that was never repaired, a merge that lost the version of an agreed deletion, conflict-copy name collisions, seq reuse after an index reset, an edit that kept size and mtime and went unseen (now caught by comparing ctime), and two concurrent deletions of a directory that still had a child here, which skipped the live-children check and retried forever. Each is replayed by `fuzz_regressions`. Overnight run on the Linux box (x86_64, 12 threads): 6.5 h, ~490k runs / 416M steps, 0 failures.
+  - The LAN address itself wasn't used: the daemon's sends from the Mac to the Linux box's LAN address failed with `EHOSTUNREACH`, though plain UDP between the same hosts worked from other programs. Most likely macOS Local Network privacy, which a binary started from a terminal may not be granted; not confirmed. The Linux box's firewall also only admits the tailnet and a few TCP ports, so new UDP flows from the LAN would have been dropped there too (the test didn't change its config). The test used the tailnet addresses instead. To look at with the signed app (M7); mDNS discovery is wired up but untested for the same reason.
+  - Not done yet: big-directory guard (from M1), marking case collisions in the index (skipped with a warning for now), `worm restore` from trash.
 
 ### M3 — Efficient transfer
 - Local chunk dedup (renames/moves free), parallel multi-peer fetching, prioritization, inline small changes
@@ -81,7 +88,9 @@ Latency is measured continuously: every record carries the commit timestamp in i
 | Topic | Decision |
 | --- | --- |
 | Rescue list (`.env*` etc.) | On by default, with a one-time notice listing rescued files ([02](02-ignore-rules.md#5-rescue-list)) |
-| Conflict copy naming | `main.rs.conflict-laptop-20261201-2204`: extension broken on purpose so builds ignore it ([04](04-sync-model.md#conflicts)) |
+| Conflict copy naming | `main.rs.conflict-laptop-20261201-2204-3fa91c`: extension broken on purpose so builds ignore it, named after the loser's author; the fingerprint keeps different losing versions apart ([04](04-sync-model.md#conflicts)) |
+| Log and version-vector keys | Random replica id per index, not per device: a device that loses its index starts a new log instead of reusing seqs ([04](04-sync-model.md#version-vectors)). A version counter is the entry's seq. |
+| Stat match | `(size, mtime, ctime, inode, mode)`: ctime because mtimes are set by the applier and by tools ([03](03-change-detection.md#mtime-granularity-and-racy-writes)) |
 | Generic build-dir defaults | Marker-conditioned (`target/` only next to `Cargo.toml`, etc.) ([02](02-ignore-rules.md#7-built-in-defaults)) |
 | `.git` default | `git = "sync"` on by default ([07](07-git.md#modes)) |
 | Default relays | iroh's public relays for the MVP. Self-hosted relays configurable. Revisit running our own later. |

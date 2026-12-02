@@ -4,10 +4,27 @@ Fast, end-to-end encrypted, peer-to-peer file sync built for developers.
 
 Work in a synced directory on any of your machines and the changes show up on the others in well under a second. Build output, dependency folders and other regenerable junk never sync. Things git deliberately leaves out but you still want everywhere (`.env`, local config, uncommitted work, even your `.git` state) do.
 
-> Status: milestones M0 (foundations) and M1 (watcher pipeline) done: ignore engine, scanner, local index, live watching. No syncing yet. See [`docs/`](docs/README.md) and the [roadmap](docs/08-roadmap.md).
+> Status: milestones M0–M2 done: ignore engine, scanner, local index, live watching, and two-device sync over iroh (plaintext, peers added by hand, no pairing or encryption yet: that's M4). See [`docs/`](docs/README.md) and the [roadmap](docs/08-roadmap.md).
+
+Sync a folder between two machines (M2: peers are added by hand; the folder token holds the folder key, so keep it private):
 
 ```sh
 cargo build --release
+# machine A
+worm id                                      # prints A's device id
+worm folder create ~/code                    # prints `worm folder join <dir> <token>`
+worm peer add b <B's id> --addr <B's host>:7464
+wormdrived                                   # runs in the foreground, logs every change
+# machine B
+worm folder join ~/code <token>
+worm peer add a <A's id> --addr <A's host>:7464
+wormdrived
+worm status                                  # logs, pending paths, conflict copies
+```
+
+Other tools:
+
+```sh
 ./target/release/worm scan <dir>            # index a folder, print counts and timings
 ./target/release/worm watch <dir>           # keep the index live; logs each change with latency
 ./target/release/worm check-ignore <path>... # verdict + deciding rule

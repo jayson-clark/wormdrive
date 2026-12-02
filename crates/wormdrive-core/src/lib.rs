@@ -1,11 +1,20 @@
-//! Core data model shared by every wormdrive crate.
+//! Core data model shared by every wormdrive crate: paths, ids, version vectors,
+//! records, envelopes and wire messages.
 
+pub mod config;
+pub mod ids;
 pub mod path;
+pub mod record;
+pub mod vv;
+pub mod wire;
 
+pub use ids::{DeviceId, FolderId, ShortId};
 pub use path::{RelPath, RelPathError};
+pub use record::{Envelope, Record, conflict_copy_path, is_conflict_copy};
+pub use vv::{Causal, VersionVector};
 
 /// What a path is on disk (or was, for tombstones).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 pub enum FileKind {
     File = 0,
@@ -25,4 +34,9 @@ impl FileKind {
             _ => return None,
         })
     }
+}
+
+/// Wall clock in nanoseconds since the Unix epoch.
+pub fn now_ns() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0)
 }
