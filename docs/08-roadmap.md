@@ -10,6 +10,7 @@ Each milestone ends with something runnable and measurable.
 - `worm check-ignore`, `worm ls-ignored`
 - Scanner + SQLite index: initial walk, stat comparison, hash + chunk in one pass
 - **Exit:** `worm scan <dir>` on a real monorepo prints tracked/ignored counts and timings. Rescan of an unchanged 100k-file tree in ≤ 1 s.
+- **Status (2026-12-01): done.** Unchanged 100k-file rescan ≈ 145 ms (warm cache, Apple Silicon); initial scan of the same tree 1.7 s. A JS monorepo with 338k files on disk tracks 742 and rescans in 2 ms, `node_modules` pruned. Hash + chunk ≈ 1.1 GiB/s on a 1 GiB file. Placeholder until M4: chunk ids use a random per-folder key stored in the index. Until folders are registered by id, the index lives at `<data dir>/folders/path-<hash of canonical path>/index.db`.
 
 ### M1 — Watcher pipeline
 - FSEvents backend, custom inotify backend (ignore-pruned). Windows backend deferred to post-v1.

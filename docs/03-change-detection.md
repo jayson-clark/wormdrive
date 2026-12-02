@@ -69,13 +69,13 @@ lstat(path)
 
 ### Hash + chunk in one pass
 
-The file is read once (mmap for files > 1 MB, buffered read otherwise). In that single pass:
+The file is read once: whole into memory up to 32 MiB, streamed in batches above that. (No mmap: a file truncated by another process while mapped raises SIGBUS, which would take down the daemon.) In that single pass:
 
 - **FastCDC** finds chunk boundaries (min 16 KiB, avg 64 KiB, max 256 KiB).
 - Each chunk gets a **keyed BLAKE3 hash** → `ChunkId` (key derived from the folder key, see [06](06-security.md)).
 - The whole file is hashed with plain BLAKE3 → `ContentHash` (stored only inside encrypted records).
 
-Files smaller than the minimum chunk size are a single chunk. Hashing runs on a dedicated `rayon` pool so big files don't block the async runtime. Large files use `blake3`'s multithreaded hashing.
+Files smaller than the minimum chunk size are a single chunk. Hashing runs on a dedicated `rayon` pool so big files don't block the async runtime. Large files hash chunk ids in parallel and use `blake3`'s multithreaded hashing for the content hash.
 
 ### mtime granularity and "racy" writes
 

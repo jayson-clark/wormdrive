@@ -1,0 +1,21 @@
+[package]
+name = "worm"
+description = "The wormdrive command-line tool."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+clap.workspace = true
+rayon.workspace = true
+wormdrive-chunk.workspace = true
+wormdrive-core.workspace = true
+wormdrive-ignore.workspace = true
+wormdrive-index.workspace = true
+wormdrive-scan.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

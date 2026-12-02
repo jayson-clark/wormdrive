@@ -1,0 +1,9 @@
+[package]
+name = "wormdrive-crypto"
+description = "Key hierarchy, AEAD envelopes, signatures and SPAKE2 pairing (M4)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

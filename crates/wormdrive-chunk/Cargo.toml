@@ -1,0 +1,15 @@
+[package]
+name = "wormdrive-chunk"
+description = "Content-defined chunking (FastCDC) and BLAKE3 hashing in one pass."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+blake3.workspace = true
+fastcdc.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

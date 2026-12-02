@@ -1,0 +1,9 @@
+[package]
+name = "wormdrive-sync"
+description = "Sync engine: log exchange, reconciliation, conflicts and the applier (M2)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

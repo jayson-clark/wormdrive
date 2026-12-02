@@ -1,0 +1,18 @@
+[package]
+name = "wormdrive-scan"
+description = "Folder walker and scanner: stat comparison against the index, hash + chunk of changed files."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rayon.workspace = true
+thiserror.workspace = true
+wormdrive-chunk.workspace = true
+wormdrive-core.workspace = true
+wormdrive-ignore.workspace = true
+wormdrive-index.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

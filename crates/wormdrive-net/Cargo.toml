@@ -1,0 +1,9 @@
+[package]
+name = "wormdrive-net"
+description = "iroh endpoint, wire protocol and peer sessions (M2)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

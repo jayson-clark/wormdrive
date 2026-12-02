@@ -63,6 +63,7 @@ crates/
   wormdrive-ignore/   # layered ignore engine (wraps the `ignore` crate)
   wormdrive-watch/    # platform watchers + debounce/settle pipeline
   wormdrive-index/    # SQLite-backed local index + log storage
+  wormdrive-scan/     # ignore-pruned parallel walk; stat compare, hash + chunk, index commit
   wormdrive-chunk/    # FastCDC chunking + BLAKE3 hashing
   wormdrive-crypto/   # key hierarchy, AEAD, signing, pairing (SPAKE2)
   wormdrive-net/      # iroh endpoint, wire protocol, peer sessions

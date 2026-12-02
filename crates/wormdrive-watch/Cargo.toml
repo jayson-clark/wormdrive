@@ -1,0 +1,9 @@
+[package]
+name = "wormdrive-watch"
+description = "Platform filesystem watchers and the settle pipeline (M1)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
