@@ -1,5 +1,6 @@
 //! `worm`: the wormdrive command-line tool.
 
+mod device;
 mod fmt;
 mod pair;
 
@@ -99,20 +100,31 @@ enum Cmd {
         /// TCP port to wait on (default: the device's port, 7464).
         #[arg(long)]
         port: Option<u16>,
+        /// Wait only on the tailnet address (the default in tailnet-only mode).
+        /// `worm join <code>` on another tailnet machine finds this one by itself.
+        #[arg(long)]
+        tailnet: bool,
     },
     /// Join the folders of another device, with the code `worm pair` shows there.
     Join {
         /// `7-word-word-word`, or a `wd1:` token.
         code: String,
         /// The other device: `host`, `host:port` or an IP (LAN, tailnet, …). Not
-        /// needed with a token.
+        /// needed with a token, or when both are on a tailnet.
         #[arg(long)]
         from: Option<String>,
         /// Where to put the folder (default: the same path as on the other device,
         /// relative to the home directory).
         #[arg(long)]
         to: Option<PathBuf>,
+        /// Join as a blind peer: store and forward the folders' sealed data
+        /// without their keys (a VPS, a NAS). Run `wormdrived --blind` after.
+        #[arg(long)]
+        blind: bool,
     },
+    /// Devices in your folders: list them, or remove one (lost, sold, retired).
+    #[command(subcommand)]
+    Device(DeviceCmd),
     /// Write a recovery kit: every folder key, encrypted under a new 24-word phrase.
     RecoveryKit {
         /// Where to write the kit (default: `wormdrive-recovery-<date>.kit` here).
@@ -167,6 +179,21 @@ enum FolderCmd {
     List,
     /// Stop syncing a folder on this device (files are left alone).
     Remove { dir: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum DeviceCmd {
+    /// Each folder's members and removed devices.
+    List,
+    /// Remove a device from your folders and rotate the keys it held. Run it on
+    /// any other trusted device.
+    Remove {
+        /// Its name (see `worm device list`) or id (at least 8 hex digits).
+        device: String,
+        /// Only from this folder.
+        #[arg(long)]
+        folder: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -236,8 +263,10 @@ fn main() {
         Cmd::Id => cmd_id(),
         Cmd::Folder(c) => cmd_folder(c),
         Cmd::Peer(c) => cmd_peer(c),
-        Cmd::Pair { folders, token, qr, port } => pair::pair(&folders, token, qr, port),
-        Cmd::Join { code, from, to } => pair::join(&code, from.as_deref(), to.as_deref()),
+        Cmd::Pair { folders, token, qr, port, tailnet } => pair::pair(&folders, token, qr, port, tailnet),
+        Cmd::Join { code, from, to, blind } => pair::join(&code, from.as_deref(), to.as_deref(), blind),
+        Cmd::Device(DeviceCmd::List) => device::list(),
+        Cmd::Device(DeviceCmd::Remove { device, folder }) => device::remove(&device, folder.as_deref()),
         Cmd::RecoveryKit { out } => pair::recovery_kit(out.as_deref()),
         Cmd::Recover { kit } => pair::recover(&kit),
         Cmd::Status { verbose } => cmd_status(verbose),
@@ -831,6 +860,10 @@ fn cmd_folder(c: FolderCmd) -> Result<()> {
         }
         FolderCmd::List => {
             for f in &cfg.folders {
+                if f.blind {
+                    println!("{}  blind peer (sealed data in {})", &f.id[..8], tilde(&f.path));
+                    continue;
+                }
                 let git = if f.git_sync().unwrap_or(true) { "" } else { "  (.git not synced)" };
                 println!("{}  {}{git}", &f.id[..8], tilde(&f.path));
             }
@@ -839,6 +872,14 @@ fn cmd_folder(c: FolderCmd) -> Result<()> {
             }
         }
         FolderCmd::Remove { dir } => {
+            // A blind folder by its id (it has no directory of its own).
+            let s = dir.to_string_lossy().to_lowercase();
+            if !dir.exists() && s.len() >= 8 && cfg.folders.iter().any(|f| f.blind && f.id.starts_with(&s)) {
+                cfg.folders.retain(|f| !(f.blind && f.id.starts_with(&s)));
+                cfg.save(&path)?;
+                println!("Stopped being a blind peer for {s} (its sealed data stays in the data dir).");
+                return Ok(());
+            }
             let root = canonical_dir(&dir)?;
             let before = cfg.folders.len();
             cfg.folders.retain(|f| f.path != root);
@@ -895,12 +936,35 @@ fn cmd_status(verbose: bool) -> Result<()> {
     for f in &cfg.folders {
         let id = f.folder_id()?;
         let index_path = config::folder_dir(&id)?.join("index.db");
-        println!("\n{}  {}", &f.id[..8], tilde(&f.path));
+        if f.blind {
+            println!("\n{}  blind peer (no keys; sealed data in {})", &f.id[..8], tilde(&f.path));
+        } else {
+            println!("\n{}  {}", &f.id[..8], tilde(&f.path));
+        }
         if !index_path.exists() {
             println!("  not scanned yet (start wormdrived)");
             continue;
         }
         let idx = Index::open_readonly(&index_path)?;
+        if f.blind {
+            let m = pair::membership(f)?;
+            let mut names: Vec<String> = m.entries().map(|e| e.name.clone()).collect();
+            names.sort();
+            println!("  members   {}", names.join(", "));
+            println!("  logs      {} sealed records", num(idx.log_len()?));
+            if let Ok((n, b)) = idx.sealed_stats() {
+                println!("  content   {} sealed chunks ({})", num(n), bytes(b));
+            }
+            match idx.liveset_at().ok().flatten() {
+                Some(at) => println!(
+                    "  live set  from {}, {} chunk(s) missing here",
+                    wormdrive_core::record::utc_minute(at),
+                    num(idx.liveset_missing().map(|m| m.len() as u64).unwrap_or(0))
+                ),
+                None => println!("  live set  none yet (a trusted device sends one when it connects)"),
+            }
+            continue;
+        }
         let s = idx.stats()?;
         println!(
             "  tracked   {} files, {} dirs, {} symlinks ({})",
@@ -912,13 +976,30 @@ fn cmd_status(verbose: bool) -> Result<()> {
         if let Ok(root) = f.root_device() {
             let mut m = wormdrive_crypto::Membership::new(id, root);
             m.add(idx.members().unwrap_or_default());
+            m.add_removals(idx.removals().unwrap_or_default());
             let me = device_id()?;
             let mut names: Vec<String> = m
                 .entries()
-                .map(|e| if e.device == me { format!("{} (this device)", e.name) } else { e.name.clone() })
+                .map(|e| {
+                    let what = match (e.device == me, e.role) {
+                        (true, _) => " (this device)",
+                        (false, wormdrive_core::wire::Role::Blind) => " (blind)",
+                        _ => "",
+                    };
+                    format!("{}{what}", e.name)
+                })
                 .collect();
             names.sort();
             println!("  members   {}", names.join(", "));
+            if !m.is_trusted(&me) {
+                println!("  removed   this device was removed from the folder; it no longer syncs");
+            }
+            if let Ok(k) = config::load_folder_keys(&id)
+                && let Some((e, _)) = k.last()
+                && *e > 0
+            {
+                println!("  key       epoch {e} (rotated)");
+            }
         } else {
             println!("  set up before pairing existed (M4): `worm folder remove` it and set it up again");
         }

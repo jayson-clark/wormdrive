@@ -7,16 +7,20 @@
 //! Besides the scanner's view of disk (`files`, `chunks`), the index holds the sync
 //! state (docs/04-sync-model.md): each path's version vector and author, every
 //! device's log, the frontier, remote records waiting to be applied, and device names.
+//!
+//! On a blind peer (docs/05, "Blind peers") the same database holds the sealed log
+//! (no records: it can't decrypt them), the membership list, and the index of its
+//! sealed-chunk packs and the latest live set.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use wormdrive_chunk::{ChunkRef, ContentHash};
+use wormdrive_chunk::{ChunkId, ChunkRef, ContentHash};
 use wormdrive_core::wire::Frontier;
-use wormdrive_core::{DeviceId, Envelope, FileKind, MemberEntry, Record, ShortId, VersionVector};
+use wormdrive_core::{DeviceId, Envelope, FileKind, KeyGrant, MemberEntry, Record, Removal, ShortId, VersionVector};
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -229,6 +233,56 @@ CREATE TABLE IF NOT EXISTS members (
 ) WITHOUT ROWID;
 "#;
 
+/// Added in schema 5 (M5): every membership entry (not just one per device: removals
+/// can make another one count), removals, key grants; on blind peers, the sealed
+/// chunk packs and the live set.
+const SCHEMA_V5: &str = r#"
+CREATE TABLE IF NOT EXISTS member_entries (
+  signature BLOB PRIMARY KEY,
+  entry     BLOB NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS removals (
+  signature BLOB PRIMARY KEY,
+  entry     BLOB NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS key_grants (
+  signature BLOB PRIMARY KEY,
+  entry     BLOB NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sealed (
+  chunk_id  BLOB PRIMARY KEY,
+  pack      INTEGER NOT NULL,
+  offset    INTEGER NOT NULL,
+  len       INTEGER NOT NULL,
+  stored_ns INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS sealed_by_pack ON sealed(pack);
+CREATE TABLE IF NOT EXISTS packs (
+  pack  INTEGER PRIMARY KEY,
+  bytes INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS liveset (
+  chunk_id BLOB PRIMARY KEY
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS liveset_parts (
+  at_ns  INTEGER NOT NULL,
+  device BLOB NOT NULL,
+  part   INTEGER NOT NULL,
+  last   INTEGER NOT NULL,
+  ids    BLOB NOT NULL,
+  PRIMARY KEY (at_ns, device, part)
+) WITHOUT ROWID;
+"#;
+
+/// Where a sealed chunk is on a blind peer: pack file, offset, length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealedLoc {
+    pub pack: u64,
+    pub offset: u64,
+    pub len: u32,
+    pub stored_ns: i64,
+}
+
 /// A version of a file kept in the folder's trash (docs/04, "Trash and version
 /// history").
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,11 +391,11 @@ impl Index {
         conn.execute_batch(SCHEMA)?;
         let idx = Index { conn };
         match idx.meta_i64("schema_version")? {
-            None | Some(1) | Some(2) | Some(3) => {
+            None | Some(1) | Some(2) | Some(3) | Some(4) => {
                 // Schema 1 (M0/M1) only lacks the sync tables; `author` is new too.
-                // Schema 2 (M2) lacks the M3 tables, 3 the M4 ones. All of it is
-                // additive. (Folders from before M4 are set up again anyway: their
-                // logs hold unsigned entries no peer would accept.)
+                // Schema 2 (M2) lacks the M3 tables, 3 the M4 ones, 4 the M5 ones.
+                // All of it is additive. (Folders from before M4 are set up again
+                // anyway: their logs hold unsigned entries no peer would accept.)
                 idx.conn.execute_batch(SCHEMA_V2)?;
                 idx.ensure_column("author", "INTEGER")?;
                 idx.conn.execute_batch(SCHEMA_V3)?;
@@ -352,6 +406,7 @@ impl Index {
         }
         idx.ensure_column("ctime_ns", "INTEGER NOT NULL DEFAULT 0")?;
         idx.conn.execute_batch(SCHEMA_V4)?;
+        idx.conn.execute_batch(SCHEMA_V5)?;
         let has_record: bool =
             idx.conn.prepare("SELECT 1 FROM pragma_table_info('log') WHERE name = 'record'")?.exists([])?;
         if !has_record {
@@ -380,6 +435,11 @@ impl Index {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    /// When the current live set was made (blind peers).
+    pub fn liveset_at(&self) -> Result<Option<i64>> {
+        self.meta_i64("liveset_at")
     }
 
     fn meta_i64(&self, key: &str) -> Result<Option<i64>> {
@@ -582,15 +642,178 @@ impl Index {
         Ok(b.flatten().and_then(|b| Record::from_bytes(&b).ok()))
     }
 
-    /// The folder's membership entries.
+    /// The folder's membership entries (schema 5's, and the one-per-device ones of
+    /// schema 4).
     pub fn members(&self) -> Result<Vec<MemberEntry>> {
-        let mut stmt = self.conn.prepare_cached("SELECT entry FROM members ORDER BY device_id")?;
+        let mut out: Vec<MemberEntry> = self.blobs("SELECT entry FROM member_entries", MemberEntry::from_bytes)?;
+        for e in self.blobs("SELECT entry FROM members ORDER BY device_id", MemberEntry::from_bytes)? {
+            if !out.iter().any(|o| o.signature == e.signature) {
+                out.push(e);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn removals(&self) -> Result<Vec<Removal>> {
+        self.blobs("SELECT entry FROM removals", Removal::from_bytes)
+    }
+
+    pub fn grants(&self) -> Result<Vec<KeyGrant>> {
+        self.blobs("SELECT entry FROM key_grants", KeyGrant::from_bytes)
+    }
+
+    fn blobs<T, E>(&self, sql: &str, parse: impl Fn(&[u8]) -> std::result::Result<T, E>) -> Result<Vec<T>> {
+        let mut stmt = self.conn.prepare_cached(sql)?;
         let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
         let mut out = Vec::new();
         for b in rows {
-            if let Ok(e) = MemberEntry::from_bytes(&b?) {
+            if let Ok(e) = parse(&b?) {
                 out.push(e);
             }
+        }
+        Ok(out)
+    }
+
+    /// Every chunk the folder's state still references (docs/05, "Garbage
+    /// collection on blind peers"): tracked files, trash, and records waiting to be
+    /// applied. Sorted.
+    pub fn live_chunks(&self) -> Result<Vec<ChunkId>> {
+        let mut ids: std::collections::BTreeSet<ChunkId> = std::collections::BTreeSet::new();
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT DISTINCT chunk_id FROM chunks UNION SELECT DISTINCT chunk_id FROM trash_chunks")?;
+        for id in stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
+            if let Some(id) = ChunkId::from_slice(&id?) {
+                ids.insert(id);
+            }
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT log.record FROM pending JOIN log ON log.origin_dev = pending.origin_dev AND log.seq = pending.seq",
+        )?;
+        for b in stmt.query_map([], |r| r.get::<_, Option<Vec<u8>>>(0))? {
+            if let Some(r) = b?.and_then(|b| Record::from_bytes(&b).ok()) {
+                ids.extend(r.chunks.iter().map(|(id, _)| *id));
+            }
+        }
+        Ok(ids.into_iter().collect())
+    }
+
+    // ---- blind peers ----
+
+    pub fn sealed_get(&self, id: &ChunkId) -> Result<Option<SealedLoc>> {
+        let mut stmt =
+            self.conn.prepare_cached("SELECT pack, offset, len, stored_ns FROM sealed WHERE chunk_id = ?1")?;
+        Ok(stmt
+            .query_row([&id.0[..]], |r| {
+                Ok(SealedLoc {
+                    pack: r.get::<_, i64>(0)? as u64,
+                    offset: r.get::<_, i64>(1)? as u64,
+                    len: r.get::<_, i64>(2)? as u32,
+                    stored_ns: r.get(3)?,
+                })
+            })
+            .optional()?)
+    }
+
+    /// Sealed chunks in a pack: `(id, loc)`, by offset.
+    pub fn sealed_in_pack(&self, pack: u64) -> Result<Vec<(ChunkId, SealedLoc)>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT chunk_id, offset, len, stored_ns FROM sealed WHERE pack = ?1 ORDER BY offset")?;
+        let rows = stmt.query_map([pack as i64], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                SealedLoc {
+                    pack,
+                    offset: r.get::<_, i64>(1)? as u64,
+                    len: r.get::<_, i64>(2)? as u32,
+                    stored_ns: r.get(3)?,
+                },
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, loc) = row?;
+            if let Some(id) = ChunkId::from_slice(&id) {
+                out.push((id, loc));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every pack: `(pack, bytes written, bytes still referenced)`.
+    pub fn packs(&self) -> Result<Vec<(u64, u64, u64)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT p.pack, p.bytes, COALESCE((SELECT sum(len) FROM sealed s WHERE s.pack = p.pack), 0)
+             FROM packs p ORDER BY p.pack",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// `(count, bytes)` of sealed chunks held.
+    pub fn sealed_stats(&self) -> Result<(u64, u64)> {
+        Ok(self.conn.query_row("SELECT count(*), COALESCE(sum(len), 0) FROM sealed", [], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
+        })?)
+    }
+
+    /// Sealed chunks not in the live set and stored before `before_ns`: garbage.
+    pub fn sealed_garbage(&self, before_ns: i64) -> Result<Vec<(ChunkId, SealedLoc)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT chunk_id, pack, offset, len, stored_ns FROM sealed
+             WHERE stored_ns < ?1 AND chunk_id NOT IN (SELECT chunk_id FROM liveset)",
+        )?;
+        let rows = stmt.query_map([before_ns], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                SealedLoc {
+                    pack: r.get::<_, i64>(1)? as u64,
+                    offset: r.get::<_, i64>(2)? as u64,
+                    len: r.get::<_, i64>(3)? as u32,
+                    stored_ns: r.get(4)?,
+                },
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, loc) = row?;
+            if let Some(id) = ChunkId::from_slice(&id) {
+                out.push((id, loc));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Chunks in the live set that aren't stored.
+    pub fn liveset_missing(&self) -> Result<Vec<ChunkId>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT chunk_id FROM liveset WHERE chunk_id NOT IN (SELECT chunk_id FROM sealed) ORDER BY chunk_id",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for id in rows {
+            if let Some(id) = ChunkId::from_slice(&id?) {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The parts received so far of the live set `(at_ns, device)`: `(part, last, ids)`.
+    pub fn liveset_parts(&self, at_ns: i64, device: &DeviceId) -> Result<Vec<(u32, bool, Vec<ChunkId>)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT part, last, ids FROM liveset_parts WHERE at_ns = ?1 AND device = ?2 ORDER BY part",
+        )?;
+        let rows = stmt.query_map(params![at_ns, &device.0[..]], |r| {
+            Ok((r.get::<_, i64>(0)? as u32, r.get::<_, i64>(1)? != 0, r.get::<_, Vec<u8>>(2)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (part, last, ids) = row?;
+            out.push((part, last, ids.as_chunks::<32>().0.iter().map(|c| ChunkId(*c)).collect()));
         }
         Ok(out)
     }
@@ -858,14 +1081,101 @@ impl Writer<'_> {
         Ok(n > 0)
     }
 
-    /// Store a membership entry (replacing the device's previous one).
+    /// Store a membership entry.
     pub fn member_put(&mut self, e: &MemberEntry) -> Result<()> {
         self.tx
+            .prepare_cached("INSERT OR IGNORE INTO member_entries (signature, entry) VALUES (?1, ?2)")?
+            .execute(params![e.signature, e.to_bytes()])?;
+        Ok(())
+    }
+
+    pub fn removal_put(&mut self, r: &Removal) -> Result<()> {
+        self.tx
+            .prepare_cached("INSERT OR IGNORE INTO removals (signature, entry) VALUES (?1, ?2)")?
+            .execute(params![r.signature, r.to_bytes()])?;
+        Ok(())
+    }
+
+    pub fn grant_put(&mut self, g: &KeyGrant) -> Result<()> {
+        self.tx
+            .prepare_cached("INSERT OR IGNORE INTO key_grants (signature, entry) VALUES (?1, ?2)")?
+            .execute(params![g.signature, g.to_bytes()])?;
+        Ok(())
+    }
+
+    /// Store a log entry we can't decrypt (blind peers). False if it was there.
+    pub fn log_insert_sealed(&mut self, origin: ShortId, seq: u64, env: &Envelope) -> Result<bool> {
+        let n = self
+            .tx
+            .prepare_cached("INSERT OR IGNORE INTO log (origin_dev, seq, envelope) VALUES (?1, ?2, ?3)")?
+            .execute(params![origin.0 as i64, seq as i64, env.to_bytes()])?;
+        Ok(n > 0)
+    }
+
+    pub fn sealed_put(&mut self, id: &ChunkId, loc: &SealedLoc) -> Result<()> {
+        self.tx
             .prepare_cached(
-                "INSERT INTO members (device_id, entry) VALUES (?1, ?2)
-                 ON CONFLICT(device_id) DO UPDATE SET entry = excluded.entry",
+                "INSERT INTO sealed (chunk_id, pack, offset, len, stored_ns) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(chunk_id) DO UPDATE SET pack = excluded.pack, offset = excluded.offset,
+                   len = excluded.len",
             )?
-            .execute(params![&e.device.0[..], e.to_bytes()])?;
+            .execute(params![&id.0[..], loc.pack as i64, loc.offset as i64, loc.len as i64, loc.stored_ns])?;
+        Ok(())
+    }
+
+    pub fn sealed_remove(&mut self, id: &ChunkId) -> Result<()> {
+        self.tx.prepare_cached("DELETE FROM sealed WHERE chunk_id = ?1")?.execute([&id.0[..]])?;
+        Ok(())
+    }
+
+    /// Record a pack's size (bytes written to it).
+    pub fn pack_put(&mut self, pack: u64, bytes: u64) -> Result<()> {
+        self.tx
+            .prepare_cached(
+                "INSERT INTO packs (pack, bytes) VALUES (?1, ?2) ON CONFLICT(pack) DO UPDATE SET bytes = excluded.bytes",
+            )?
+            .execute(params![pack as i64, bytes as i64])?;
+        Ok(())
+    }
+
+    pub fn pack_remove(&mut self, pack: u64) -> Result<()> {
+        self.tx.prepare_cached("DELETE FROM packs WHERE pack = ?1")?.execute([pack as i64])?;
+        Ok(())
+    }
+
+    pub fn liveset_part_put(
+        &mut self,
+        at_ns: i64,
+        device: &DeviceId,
+        part: u32,
+        last: bool,
+        ids: &[ChunkId],
+    ) -> Result<()> {
+        let blob: Vec<u8> = ids.iter().flat_map(|i| i.0).collect();
+        self.tx
+            .prepare_cached(
+                "INSERT OR REPLACE INTO liveset_parts (at_ns, device, part, last, ids) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute(params![at_ns, &device.0[..], part as i64, last as i64, blob])?;
+        Ok(())
+    }
+
+    /// Make `ids` the live set, and drop staged parts of live sets up to `at_ns`.
+    pub fn liveset_replace(&mut self, at_ns: i64, ids: &[ChunkId]) -> Result<()> {
+        self.tx.execute("DELETE FROM liveset", [])?;
+        {
+            let mut stmt = self.tx.prepare_cached("INSERT OR IGNORE INTO liveset (chunk_id) VALUES (?1)")?;
+            for id in ids {
+                stmt.execute([&id.0[..]])?;
+            }
+        }
+        self.tx.prepare_cached("DELETE FROM liveset_parts WHERE at_ns <= ?1")?.execute([at_ns])?;
+        self.tx
+            .prepare_cached(
+                "INSERT INTO meta (key, value) VALUES ('liveset_at', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?
+            .execute([&at_ns.to_le_bytes()[..]])?;
         Ok(())
     }
 
@@ -1049,6 +1359,42 @@ mod tests {
         assert_eq!(got, vec!["a", "a/b", "a/b/c"]);
         assert_eq!(idx.files_under("").unwrap().len(), 7);
         assert!(idx.files_under("zzz").unwrap().is_empty());
+    }
+
+    #[test]
+    fn live_chunks_and_liveset() {
+        let mut idx = Index::open_in_memory().unwrap();
+        idx.write(|w| {
+            w.upsert_file(&row("a"))?;
+            w.set_chunks("a", &[ChunkRef { id: ChunkId([3; 32]), offset: 0, len: 3 }])
+        })
+        .unwrap();
+        assert_eq!(idx.live_chunks().unwrap(), vec![ChunkId([3; 32])]);
+        let dev = DeviceId([1; 32]);
+        idx.write(|w| {
+            w.liveset_part_put(5, &dev, 1, true, &[ChunkId([2; 32])])?;
+            w.liveset_part_put(5, &dev, 0, false, &[ChunkId([1; 32])])
+        })
+        .unwrap();
+        let parts = idx.liveset_parts(5, &dev).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1], (1, true, vec![ChunkId([2; 32])]));
+        let loc = SealedLoc { pack: 1, offset: 0, len: 10, stored_ns: 0 };
+        idx.write(|w| {
+            w.sealed_put(&ChunkId([1; 32]), &loc)?;
+            w.sealed_put(&ChunkId([9; 32]), &SealedLoc { offset: 10, ..loc })?;
+            w.pack_put(1, 20)?;
+            w.liveset_replace(5, &[ChunkId([1; 32]), ChunkId([2; 32])])
+        })
+        .unwrap();
+        assert!(idx.liveset_parts(5, &dev).unwrap().is_empty());
+        assert_eq!(idx.liveset_at().unwrap(), Some(5));
+        assert_eq!(idx.liveset_missing().unwrap(), vec![ChunkId([2; 32])]);
+        let garbage = idx.sealed_garbage(1).unwrap();
+        assert_eq!(garbage.len(), 1);
+        assert_eq!(garbage[0].0, ChunkId([9; 32]));
+        assert_eq!(idx.packs().unwrap(), vec![(1, 20, 20)]);
+        assert_eq!(idx.sealed_stats().unwrap(), (2, 20));
     }
 
     #[test]

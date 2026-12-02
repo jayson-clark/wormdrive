@@ -9,12 +9,13 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use wormdrive_chunk::ChunkId;
 
-use crate::{DeviceId, Envelope, FolderId, MemberEntry, ShortId};
+use crate::{DeviceId, Envelope, FolderId, KeyGrant, MemberEntry, Removal, ShortId};
 
 pub const ALPN: &[u8] = b"wormdrive/1";
 /// 2 (M3): `FolderMsg::Inline`. 3 (M4): sealed and signed envelopes, membership.
-/// Peers must speak the same version until v1.0.
-pub const PROTOCOL: u16 = 3;
+/// 4 (M5): advertised addresses, blind peers (live sets, sealed chunks), removals
+/// and key rotation. Peers must speak the same version until v1.0.
+pub const PROTOCOL: u16 = 4;
 
 /// Files up to this size travel inline with the change that announces them
 /// (docs/05, "Small-change fast path").
@@ -51,6 +52,10 @@ pub enum Control {
         /// peer restarted, so it replaces whatever we still hold for it.
         instance: u64,
         folders: Vec<FolderHello>,
+        /// `host:port` addresses the sender can be reached at besides what iroh
+        /// finds (tailnet addresses and MagicDNS name, LAN addresses). Dial hints
+        /// only: the connection is still authenticated by the device id.
+        addrs: Vec<String>,
     },
     Folder {
         folder: FolderId,
@@ -86,12 +91,51 @@ pub enum FolderMsg {
     /// The folder's membership list, or entries new to it (docs/06, "Membership").
     /// Sent at connect, before `Frontier`, and whenever a member is added.
     Members(Vec<MemberEntry>),
+    /// Devices removed from the folder (sent with `Members`, and when one is added).
+    Removals(Vec<Removal>),
+    /// Folder keys of new epochs, each wrapped to one trusted member (docs/06,
+    /// "Revocation and key rotation"). Everyone stores and forwards them, blind
+    /// peers included, so a device that was offline still gets its key.
+    Keys(Vec<KeyGrant>),
+    /// Trusted → blind: one part of the chunks the folder still needs (docs/05,
+    /// "Garbage collection on blind peers").
+    LiveSet(LiveSet),
+    /// Blind → trusted: the live set's chunks it doesn't hold. The trusted device
+    /// pushes what it has.
+    Missing(Vec<ChunkId>),
 }
+
+/// Part of a live set: every chunk id the sender's state still references (files,
+/// pending records, trash), sorted, split into parts that fit a frame. Signed by
+/// the sender's device key; a blind peer acts on a live set only once it has every
+/// part, and only on the newest one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveSet {
+    pub folder: FolderId,
+    pub device: DeviceId,
+    /// Identifies the live set (and orders them): when it was made.
+    pub at_ns: i64,
+    pub part: u32,
+    pub last: bool,
+    pub ids: Vec<ChunkId>,
+    pub signature: Vec<u8>,
+}
+
+/// Chunk ids per live-set part (32 bytes each: 2 MiB a part).
+pub const LIVESET_PART: usize = 65_536;
 
 /// First message on a chunk stream (one per request batch, opened by the requester).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChunkReq {
-    Get { folder: FolderId, ids: Vec<ChunkId> },
+    Get {
+        folder: FolderId,
+        ids: Vec<ChunkId>,
+    },
+    /// Trusted → blind: store these sealed chunks. Answered with `Stored`.
+    Put {
+        folder: FolderId,
+        chunks: Vec<(ChunkId, Vec<u8>)>,
+    },
 }
 
 /// Replies on a chunk stream: one per requested id, in request order.
@@ -104,6 +148,15 @@ pub enum ChunkResp {
     },
     Missing {
         id: ChunkId,
+    },
+    /// Sealed chunk (from a blind peer, or to one).
+    Sealed {
+        id: ChunkId,
+        bytes: Vec<u8>,
+    },
+    /// Reply to `Put`: how many were stored.
+    Stored {
+        count: u32,
     },
 }
 

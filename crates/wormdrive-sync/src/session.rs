@@ -4,15 +4,111 @@
 //! missing. After that, new entries (ours, or received and new to us) are pushed to
 //! every connected peer straight away. We track what each peer is known to hold, so
 //! nothing is sent twice on one connection.
+//!
+//! Membership entries, removals and key grants travel the same way: everything
+//! known at connect, then whatever is new, passed on to the other peers.
+//!
+//! The same code runs on trusted devices (over a [`Replica`]) and blind peers (over
+//! a [`BlindLog`]): see [`Log`].
 
 use std::collections::HashMap;
 
 use wormdrive_core::wire::{FolderMsg, Frontier};
-use wormdrive_core::{DeviceId, Envelope, MemberEntry};
+use wormdrive_core::{DeviceId, Envelope, FolderId, KeyGrant, MemberEntry, Removal};
+use wormdrive_crypto::Membership;
 use wormdrive_index::Index;
 
 use crate::Error;
+use crate::blind::BlindLog;
 use crate::replica::{Received, Replica};
+
+/// What log exchange needs from a folder's log: a trusted [`Replica`] (which also
+/// decrypts and applies) or a blind peer's [`BlindLog`].
+pub trait Log {
+    fn folder(&self) -> FolderId;
+    fn members(&self) -> &Membership;
+    fn frontier(&self) -> &Frontier;
+    fn grants(&self) -> &[KeyGrant];
+    fn add_members(&mut self, idx: &mut Index, entries: Vec<MemberEntry>) -> Result<Vec<MemberEntry>, Error>;
+    fn add_removals(&mut self, idx: &mut Index, removals: Vec<Removal>) -> Result<Vec<Removal>, Error>;
+    /// New grants, and the keys among them made out to us.
+    #[allow(clippy::type_complexity)]
+    fn add_grants(
+        &mut self,
+        idx: &mut Index,
+        grants: Vec<KeyGrant>,
+    ) -> Result<(Vec<KeyGrant>, Vec<(u32, [u8; 32])>), Error>;
+    fn receive(&mut self, idx: &mut Index, envs: Vec<Envelope>) -> Result<(Vec<Envelope>, Received), Error>;
+    fn entries_after(&self, idx: &Index, theirs: &Frontier, limit: usize) -> Result<Vec<Envelope>, Error>;
+}
+
+impl Log for Replica {
+    fn folder(&self) -> FolderId {
+        Replica::folder(self)
+    }
+    fn members(&self) -> &Membership {
+        Replica::members(self)
+    }
+    fn frontier(&self) -> &Frontier {
+        Replica::frontier(self)
+    }
+    fn grants(&self) -> &[KeyGrant] {
+        Replica::grants(self)
+    }
+    fn add_members(&mut self, idx: &mut Index, entries: Vec<MemberEntry>) -> Result<Vec<MemberEntry>, Error> {
+        Replica::add_members(self, idx, entries)
+    }
+    fn add_removals(&mut self, idx: &mut Index, removals: Vec<Removal>) -> Result<Vec<Removal>, Error> {
+        Replica::add_removals(self, idx, removals)
+    }
+    fn add_grants(
+        &mut self,
+        idx: &mut Index,
+        grants: Vec<KeyGrant>,
+    ) -> Result<(Vec<KeyGrant>, Vec<(u32, [u8; 32])>), Error> {
+        Replica::add_grants(self, idx, grants)
+    }
+    fn receive(&mut self, idx: &mut Index, envs: Vec<Envelope>) -> Result<(Vec<Envelope>, Received), Error> {
+        Replica::receive(self, idx, envs)
+    }
+    fn entries_after(&self, idx: &Index, theirs: &Frontier, limit: usize) -> Result<Vec<Envelope>, Error> {
+        Replica::entries_after(self, idx, theirs, limit)
+    }
+}
+
+impl Log for BlindLog {
+    fn folder(&self) -> FolderId {
+        BlindLog::folder(self)
+    }
+    fn members(&self) -> &Membership {
+        BlindLog::members(self)
+    }
+    fn frontier(&self) -> &Frontier {
+        BlindLog::frontier(self)
+    }
+    fn grants(&self) -> &[KeyGrant] {
+        BlindLog::grants(self)
+    }
+    fn add_members(&mut self, idx: &mut Index, entries: Vec<MemberEntry>) -> Result<Vec<MemberEntry>, Error> {
+        BlindLog::add_members(self, idx, entries)
+    }
+    fn add_removals(&mut self, idx: &mut Index, removals: Vec<Removal>) -> Result<Vec<Removal>, Error> {
+        BlindLog::add_removals(self, idx, removals)
+    }
+    fn add_grants(
+        &mut self,
+        idx: &mut Index,
+        grants: Vec<KeyGrant>,
+    ) -> Result<(Vec<KeyGrant>, Vec<(u32, [u8; 32])>), Error> {
+        Ok((BlindLog::add_grants(self, idx, grants)?, Vec::new()))
+    }
+    fn receive(&mut self, idx: &mut Index, envs: Vec<Envelope>) -> Result<(Vec<Envelope>, Received), Error> {
+        BlindLog::receive(self, idx, envs)
+    }
+    fn entries_after(&self, idx: &Index, theirs: &Frontier, limit: usize) -> Result<Vec<Envelope>, Error> {
+        BlindLog::entries_after(self, idx, theirs, limit)
+    }
+}
 
 /// Entries per `Entries` message.
 pub const ENTRIES_PER_MSG: usize = 1024;
@@ -27,14 +123,15 @@ struct Peer {
     known: Frontier,
 }
 
-/// The sync side of one folder: a [`Replica`] plus its connected peers.
-pub struct Folder {
-    pub replica: Replica,
+/// The sync side of one folder: its log (a [`Replica`], or a [`BlindLog`] on a
+/// blind peer) plus its connected peers.
+pub struct Folder<L: Log = Replica> {
+    pub replica: L,
     peers: HashMap<DeviceId, Peer>,
 }
 
-impl Folder {
-    pub fn new(replica: Replica) -> Folder {
+impl<L: Log> Folder<L> {
+    pub fn new(replica: L) -> Folder<L> {
         Folder { replica, peers: HashMap::new() }
     }
 
@@ -47,11 +144,22 @@ impl Folder {
     }
 
     /// A peer that shares this folder connected: tell it who's a member and what
-    /// we hold. Members first, so it can accept our entries from new devices.
+    /// we hold. Members first, so it can accept our entries from new devices; then
+    /// removals and key grants, so it has the keys our newer entries need.
     pub fn connected(&mut self, peer: DeviceId) -> Outbox {
         self.peers.insert(peer, Peer::default());
-        let members: Vec<MemberEntry> = self.replica.members().entries().cloned().collect();
-        vec![(peer, FolderMsg::Members(members)), (peer, FolderMsg::Frontier(self.replica.frontier().clone()))]
+        let m = self.replica.members();
+        let members: Vec<MemberEntry> = m.all().cloned().collect();
+        let removals: Vec<Removal> = m.all_removals().cloned().collect();
+        let mut out = vec![(peer, FolderMsg::Members(members))];
+        if !removals.is_empty() {
+            out.push((peer, FolderMsg::Removals(removals)));
+        }
+        if !self.replica.grants().is_empty() {
+            out.push((peer, FolderMsg::Keys(self.replica.grants().to_vec())));
+        }
+        out.push((peer, FolderMsg::Frontier(self.replica.frontier().clone())));
+        out
     }
 
     /// Membership entries from `from` (a peer), or from this device (`None`: `worm
@@ -75,6 +183,43 @@ impl Folder {
             out.extend(self.resync());
         }
         Ok((out, changed))
+    }
+
+    /// Removals from `from` (or from this device: `worm device remove`). New ones
+    /// are stored and passed on.
+    pub fn add_removals(
+        &mut self,
+        idx: &mut Index,
+        removals: Vec<Removal>,
+        from: Option<DeviceId>,
+    ) -> Result<(Outbox, Vec<Removal>), Error> {
+        let changed = self.replica.add_removals(idx, removals)?;
+        let out = self.forward(from, || FolderMsg::Removals(changed.clone()), !changed.is_empty());
+        Ok((out, changed))
+    }
+
+    /// Key grants from `from` (or from this device). New ones are stored and passed
+    /// on; if one gave us a key, we ask everyone for entries again (some were sealed
+    /// with it and refused). Returns the new keys.
+    pub fn add_grants(
+        &mut self,
+        idx: &mut Index,
+        grants: Vec<KeyGrant>,
+        from: Option<DeviceId>,
+    ) -> Result<(Outbox, crate::replica::NewKeys), Error> {
+        let (fresh, keys) = self.replica.add_grants(idx, grants)?;
+        let mut out = self.forward(from, || FolderMsg::Keys(fresh.clone()), !fresh.is_empty());
+        if !keys.is_empty() {
+            out.extend(self.resync());
+        }
+        Ok((out, keys))
+    }
+
+    fn forward(&self, from: Option<DeviceId>, msg: impl Fn() -> FolderMsg, any: bool) -> Outbox {
+        if !any {
+            return Vec::new();
+        }
+        self.peers.keys().filter(|p| Some(**p) != from).map(|p| (*p, msg())).collect()
     }
 
     pub fn disconnected(&mut self, peer: &DeviceId) {
@@ -151,8 +296,18 @@ impl Folder {
                 let (out, changed) = self.add_members(idx, entries, Some(peer))?;
                 Ok((out, Vec::new(), Received { members: changed.len(), ..Received::default() }))
             }
-            // Content, not log: the driver keeps it for staging.
-            FolderMsg::Inline(_) => Ok((Vec::new(), Vec::new(), Received::default())),
+            FolderMsg::Removals(removals) => {
+                let (out, changed) = self.add_removals(idx, removals, Some(peer))?;
+                Ok((out, Vec::new(), Received { removals: changed.len(), ..Received::default() }))
+            }
+            FolderMsg::Keys(grants) => {
+                let (out, keys) = self.add_grants(idx, grants, Some(peer))?;
+                Ok((out, Vec::new(), Received { new_keys: keys, ..Received::default() }))
+            }
+            // Content and blind-peer housekeeping, not log: the driver handles them.
+            FolderMsg::Inline(_) | FolderMsg::LiveSet(_) | FolderMsg::Missing(_) => {
+                Ok((Vec::new(), Vec::new(), Received::default()))
+            }
         }
     }
 
@@ -193,8 +348,9 @@ mod tests {
 
     use wormdrive_core::wire::Role;
     use wormdrive_core::{FileKind, FolderId, Record, ShortId, VersionVector};
-    use wormdrive_crypto::{DeviceKey, FolderKeys, sign_member};
+    use wormdrive_crypto::{DeviceKey, FolderKeys, grant_key, sign_member, sign_removal};
 
+    use crate::blind::BlindLog;
     use crate::replica::Crypto;
 
     const FOLDER: FolderId = FolderId([1; 16]);
@@ -324,5 +480,106 @@ mod tests {
         let (_, new, _) = f.on_msg(&mut idx, peer, FolderMsg::Entries(vec![e])).unwrap();
         assert_eq!(new.len(), 1);
         assert_eq!(f.replica.name_of(ShortId(60)), "new");
+    }
+
+    fn received_seqs(new: &[Envelope]) -> Vec<u64> {
+        new.iter().map(|e| e.seq).collect()
+    }
+
+    /// 1 removes 3 and rotates: 2 gets the removal and its key from 1, then takes
+    /// 1's entries under the new key; 3's entries past what the removal kept are
+    /// refused, those within it accepted.
+    #[test]
+    fn removal_and_rotation() {
+        let (mut f2, mut idx2) = folder(2, 2);
+        let (one, three) = (dev(1).id(), dev(3).id());
+        f2.connected(one);
+        f2.connected(three);
+        // 3 wrote two entries before it was removed.
+        let (_, new, _) = f2
+            .on_msg(&mut idx2, three, FolderMsg::Entries(vec![entry(3, ShortId(30), 1), entry(3, ShortId(30), 2)]))
+            .unwrap();
+        assert_eq!(new.len(), 2);
+        let removal = sign_removal(&dev(1), FOLDER, three, vec![(ShortId(30), 2)], 50);
+        let k1 = [42u8; 32];
+        let grants: Vec<_> =
+            [one, dev(2).id()].iter().map(|to| grant_key(&dev(1), FOLDER, 1, &k1, to, 50).unwrap()).collect();
+        let new_keys = keys().with_key(1, k1);
+        // An entry under the new key before the key: waits.
+        let e_new = new_keys.seal_record(&dev(1), ShortId(10), 1, &rec(ShortId(10), 1));
+        let (_, new, st) = f2.on_msg(&mut idx2, one, FolderMsg::Entries(vec![e_new.clone()])).unwrap();
+        assert!(new.is_empty());
+        assert_eq!((st.unknown, st.invalid), (1, 0));
+        let (out, _, st) = f2.on_msg(&mut idx2, one, FolderMsg::Removals(vec![removal])).unwrap();
+        assert_eq!(st.removals, 1);
+        assert!(out.iter().any(|(p, m)| *p == three && matches!(m, FolderMsg::Removals(_))), "passed on");
+        assert!(!f2.replica.members().is_trusted(&three));
+        let (out, _, st) = f2.on_msg(&mut idx2, one, FolderMsg::Keys(grants)).unwrap();
+        assert_eq!(st.new_keys, vec![(1, k1)]);
+        assert_eq!(f2.replica.keys().current_epoch(), 1);
+        assert!(out.iter().any(|(p, m)| *p == one && matches!(m, FolderMsg::Frontier(_))), "asks again");
+        let (_, new, _) = f2.on_msg(&mut idx2, one, FolderMsg::Entries(vec![e_new])).unwrap();
+        assert_eq!(received_seqs(&new), vec![1]);
+        // 3 keeps writing with the old key: refused past seq 2.
+        let (_, new, st) = f2.on_msg(&mut idx2, three, FolderMsg::Entries(vec![entry(3, ShortId(30), 3)])).unwrap();
+        assert!(new.is_empty());
+        assert_eq!(st.unknown, 1);
+        // Our own entries now use the new epoch.
+        let env = f2.replica.keys().seal_record(&dev(2), ShortId(2), 1, &rec(ShortId(2), 1));
+        assert_eq!(env.epoch, 1);
+    }
+
+    /// Trusted 1 → blind 5 → trusted 2: the blind peer stores what it can't read
+    /// and passes it on; 2 gets everything, members and grants included.
+    #[test]
+    fn blind_peer_stores_and_forwards() {
+        let mut bidx = Index::open_in_memory().unwrap();
+        let blind_dev = DeviceKey::from_secret(&[50; 32]);
+        let mut entries = members();
+        entries.push(sign_member(&dev(1), FOLDER, blind_dev.id(), "nas", Role::Blind, 60));
+        let log = BlindLog::open(&mut bidx, FOLDER, dev(1).id(), blind_dev.id()).unwrap();
+        let mut blind = Folder::new(log);
+        let (one, two) = (dev(1).id(), dev(2).id());
+        blind.connected(one);
+        blind.on_msg(&mut bidx, one, FolderMsg::Members(entries.clone())).unwrap();
+        assert_eq!(blind.replica.members().role(&blind_dev.id()), Some(Role::Blind));
+        let grant = grant_key(&dev(1), FOLDER, 1, &[1; 32], &two, 1).unwrap();
+        blind.on_msg(&mut bidx, one, FolderMsg::Keys(vec![grant])).unwrap();
+        let (_, new, st) = blind
+            .on_msg(&mut bidx, one, FolderMsg::Entries(vec![entry(1, ShortId(11), 1), entry(1, ShortId(11), 2)]))
+            .unwrap();
+        assert_eq!((new.len(), st.invalid), (2, 0));
+        // A tampered entry is refused even without the key.
+        let mut bad = entry(1, ShortId(11), 3);
+        bad.payload[5] ^= 1;
+        let (_, _, st) = blind.on_msg(&mut bidx, one, FolderMsg::Entries(vec![bad])).unwrap();
+        assert_eq!(st.invalid, 1);
+        assert!(bidx.log_record(ShortId(11), 1).unwrap().is_none(), "nothing decrypted");
+
+        // 2 connects later: it gets members, grants and entries from the blind peer.
+        let (mut f2, mut idx2) = folder(2, 2);
+        f2.connected(blind_dev.id());
+        let out = blind.connected(two);
+        let mut got = 0;
+        for (_, m) in out {
+            let m = match m {
+                FolderMsg::Frontier(_) => FolderMsg::Frontier(f2.replica.frontier().clone()),
+                m => m,
+            };
+            let (replies, _, st) = f2.on_msg(&mut idx2, blind_dev.id(), m.clone()).unwrap();
+            if matches!(m, FolderMsg::Keys(_)) {
+                assert_eq!(st.new_keys.len(), 1);
+            }
+            if let FolderMsg::Frontier(fr) = m {
+                let (entries_out, _, _) = blind.on_msg(&mut bidx, two, FolderMsg::Frontier(fr)).unwrap();
+                for (_, e) in entries_out {
+                    let (_, new, _) = f2.on_msg(&mut idx2, blind_dev.id(), e).unwrap();
+                    got += new.len();
+                }
+            }
+            let _ = replies;
+        }
+        assert_eq!(got, 2);
+        assert_eq!(f2.replica.frontier().get(&ShortId(11)), Some(&2));
     }
 }

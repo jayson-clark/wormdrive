@@ -15,10 +15,10 @@ use rayon::prelude::*;
 use wormdrive_chunk::ChunkRef;
 use wormdrive_core::wire::Frontier;
 use wormdrive_core::{
-    Causal, DeviceId, Envelope, FileKind, FolderId, MemberEntry, Record, ShortId, VersionVector, conflict_copy_path,
-    now_ns,
+    Causal, DeviceId, Envelope, FileKind, FolderId, KeyGrant, MemberEntry, Record, Removal, ShortId, VersionVector,
+    conflict_copy_path, now_ns,
 };
-use wormdrive_crypto::{DeviceKey, FolderKeys, Membership};
+use wormdrive_crypto::{CryptoError, DeviceKey, FolderKeys, Membership};
 use wormdrive_index::{FileRow, Index, LocalState, SyncState};
 
 use crate::Error;
@@ -105,6 +105,11 @@ pub struct Received {
     pub rejected: Vec<LogKey>,
     /// Membership entries that were new.
     pub members: usize,
+    /// Removals that were new.
+    pub removals: usize,
+    /// Folder keys granted to this device that were new: `(epoch, key)`. The
+    /// replica uses them already; the driver stores them.
+    pub new_keys: Vec<(u32, [u8; 32])>,
 }
 
 /// What a replica needs to write and read its folder's log.
@@ -117,12 +122,17 @@ pub struct Crypto {
     pub root: DeviceId,
 }
 
+/// Folder keys a grant gave us: (epoch, key).
+pub type NewKeys = Vec<(u32, [u8; 32])>;
+
 pub struct Replica {
     folder: FolderId,
     me: DeviceId,
     keys: Arc<FolderKeys>,
     signer: DeviceKey,
     members: Membership,
+    /// Key grants we know (to anyone): stored and passed on.
+    grants: Vec<KeyGrant>,
     /// Our replica id: the key of our log and of our counter in version vectors.
     my_short: ShortId,
     frontier: Frontier,
@@ -175,18 +185,21 @@ impl Replica {
         dev_names.insert(me, name.to_string());
         let mut members = Membership::new(folder, crypto.root);
         members.add(idx.members()?);
+        members.add_removals(idx.removals()?);
         // Names from the membership list are the same on every device, so conflict
         // copies get the same names everywhere.
         for m in members.entries() {
             dev_names.insert(m.device, m.name.clone());
         }
         let frontier = idx.frontier()?;
+        let grants = idx.grants()?;
         Ok(Replica {
             folder,
             me,
             keys: crypto.keys,
             signer: crypto.signer,
             members,
+            grants,
             my_short,
             frontier,
             devices,
@@ -201,6 +214,47 @@ impl Replica {
 
     pub fn keys(&self) -> &Arc<FolderKeys> {
         &self.keys
+    }
+
+    /// Use these keys from now on (a rotation made by `worm device remove`).
+    pub fn set_keys(&mut self, keys: Arc<FolderKeys>) {
+        self.keys = keys;
+    }
+
+    pub fn grants(&self) -> &[KeyGrant] {
+        &self.grants
+    }
+
+    /// Add removals (received, or written by `worm device remove`). Returns the new
+    /// ones; they're stored.
+    pub fn add_removals(&mut self, idx: &mut Index, removals: Vec<Removal>) -> Result<Vec<Removal>, Error> {
+        let changed = self.members.add_removals(removals);
+        if !changed.is_empty() {
+            idx.write(|w| changed.iter().try_for_each(|r| w.removal_put(r)))?;
+        }
+        Ok(changed)
+    }
+
+    /// Add key grants. Those from trusted members are kept (and passed on); those
+    /// made out to us are opened, and their keys used from now on. Returns the new
+    /// grants and the new keys.
+    pub fn add_grants(&mut self, idx: &mut Index, grants: Vec<KeyGrant>) -> Result<(Vec<KeyGrant>, NewKeys), Error> {
+        let fresh = fresh_grants(&self.members, &self.grants, self.folder, grants);
+        let mut keys = Vec::new();
+        for g in &fresh {
+            if g.to == self.me
+                && let Ok(k) = wormdrive_crypto::open_grant(&self.signer, g)
+                && !self.keys.has_key(g.epoch, &k)
+            {
+                self.keys = Arc::new(self.keys.with_key(g.epoch, k));
+                keys.push((g.epoch, k));
+            }
+        }
+        if !fresh.is_empty() {
+            idx.write(|w| fresh.iter().try_for_each(|g| w.grant_put(g)))?;
+            self.grants.extend(fresh.iter().cloned());
+        }
+        Ok((fresh, keys))
     }
 
     /// Add membership entries (received, or written by `worm pair`). Returns the
@@ -345,7 +399,7 @@ impl Replica {
                 stats.duplicate += 1;
                 continue;
             }
-            if !self.members.is_trusted(&env.origin) {
+            if !self.members.accepts_entry(&env.origin, origin, env.seq) {
                 stats.unknown += 1;
                 stats.rejected.push((origin, env.seq));
                 continue;
@@ -354,10 +408,10 @@ impl Replica {
         }
         // Signature checks and decryption, in parallel for bulk syncs.
         let keys = &self.keys;
-        let opened: Vec<Option<Record>> = if candidates.len() > 8 {
-            candidates.par_iter().map(|e| keys.open_record(e).ok()).collect()
+        let opened: Vec<Result<Record, CryptoError>> = if candidates.len() > 8 {
+            candidates.par_iter().map(|e| keys.open_record(e)).collect()
         } else {
-            candidates.iter().map(|e| keys.open_record(e).ok()).collect()
+            candidates.iter().map(|e| keys.open_record(e)).collect()
         };
         let mut new = Vec::new();
         let tx = idx.tx()?;
@@ -366,10 +420,20 @@ impl Replica {
             let origin = env.replica;
             let valid_path =
                 |r: &Record| wormdrive_core::RelPath::new(&r.path).is_ok_and(|p| p.as_str() == r.path && !p.is_root());
-            let Some(record) = record.filter(valid_path) else {
-                stats.invalid += 1;
-                stats.rejected.push((origin, env.seq));
-                continue;
+            let record = match record {
+                Ok(r) if valid_path(&r) => r,
+                // Sealed with a key we haven't been granted yet: asked for again
+                // once it arrives.
+                Err(CryptoError::UnknownEpoch(_)) if wormdrive_crypto::FolderKeys::verify_envelope(&env).is_ok() => {
+                    stats.unknown += 1;
+                    stats.rejected.push((origin, env.seq));
+                    continue;
+                }
+                _ => {
+                    stats.invalid += 1;
+                    stats.rejected.push((origin, env.seq));
+                    continue;
+                }
             };
             // The same replica claimed by two devices within one batch.
             if self.devices.get(&origin).is_some_and(|d| *d != env.origin) {
@@ -862,4 +926,26 @@ fn absent(path: &str, sync: &SyncState) -> Record {
         committed_ns: 0,
         batch: None,
     }
+}
+
+/// Grants not yet in `known`, for this folder, correctly signed by a trusted member.
+pub(crate) fn fresh_grants(
+    members: &Membership,
+    known: &[KeyGrant],
+    folder: FolderId,
+    grants: Vec<KeyGrant>,
+) -> Vec<KeyGrant> {
+    let mut fresh: Vec<KeyGrant> = Vec::new();
+    for g in grants {
+        if g.folder != folder
+            || known.iter().chain(fresh.iter()).any(|k| k.signature == g.signature)
+            || !members.is_trusted(&g.by)
+            || !members.role(&g.to).is_some_and(|r| r == wormdrive_core::wire::Role::Trusted)
+            || !wormdrive_crypto::verify_grant(&g)
+        {
+            continue;
+        }
+        fresh.push(g);
+    }
+    fresh
 }

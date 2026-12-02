@@ -4,7 +4,7 @@ Fast, end-to-end encrypted, peer-to-peer file sync built for developers.
 
 Work in a synced directory on any of your machines and the changes show up on the others in well under a second. Build output, dependency folders and other regenerable junk never sync. Things git deliberately leaves out but you still want everywhere (`.env`, local config, uncommitted work, even your `.git` state) do.
 
-> Status: milestones M0–M4 done: ignore engine, scanner, local index, live watching, sync over iroh, efficient transfer (local dedup and clones, parallel multi-peer fetching, small changes inline), and security: records are encrypted and signed, devices join folders by pairing with a one-time code, and a recovery kit backs up the folder keys. Peers are found on the LAN, a tailnet or at static addresses (global discovery and blind peers come in M5); `.git` syncs file by file until git-aware sync (M6). See [`docs/`](docs/README.md) and the [roadmap](docs/08-roadmap.md).
+> Status: milestones M0–M5 done: ignore engine, scanner, local index, live watching, sync over iroh, efficient transfer (local dedup and clones, parallel multi-peer fetching, small changes inline), security (records encrypted and signed, pairing with a one-time code, a recovery kit), and blind peers: an always-on machine that stores and forwards your folders without their keys. Network modes `default` / `tailnet-only` / `lan-only`, Tailscale integration, and device removal with key rotation. `.git` syncs file by file until git-aware sync (M6). See [`docs/`](docs/README.md) and the [roadmap](docs/08-roadmap.md).
 
 Sync a folder between two machines:
 
@@ -20,7 +20,7 @@ wormdrived
 worm status                                  # members, logs, pending, conflicts, held dirs, trash
 ```
 
-`worm pair --token` (or `--qr`) shows a longer token that carries A's addresses, so `--from` isn't needed. Folders created before M4 have to be set up again this way: `worm folder remove <dir>` on each device, then `worm folder create` on one and `worm pair` / `worm join` for the others. Files stay where they are, and identical files merge without transfers.
+On a tailnet, `worm join <code>` finds A by itself. `worm pair --token` (or `--qr`) shows a longer token that carries A's addresses, so `--from` isn't needed. Folders created before M4 have to be set up again this way: `worm folder remove <dir>` on each device, then `worm folder create` on one and `worm pair` / `worm join` for the others. Files stay where they are, and identical files merge without transfers.
 
 Day to day:
 
@@ -32,6 +32,24 @@ worm folder create <dir> --git ignore        # don't sync .git (safer until M6)
 worm recovery-kit                            # back up every folder key under a 24-word phrase
 worm recover <kit>                           # set the kit's folders up on a new device
 worm peer add <name> <id> --addr <host:port> # extra addresses for a paired device
+worm device list                             # members of each folder
+worm device remove <name>                    # lost or retired device: remove it, rotate the key
+```
+
+A blind peer (a VPS, a NAS) keeps your devices in sync while they're off, without being able to read anything:
+
+```sh
+worm pair                                    # on a trusted device
+worm join <code> --blind                     # on the blind peer
+wormdrived --blind                           # refuses to run if this machine holds any folder key
+```
+
+Choose how the network is used in `config.toml`:
+
+```toml
+[network]
+mode = "tailnet-only"   # "default" (discovery + relays) | "tailnet-only" | "lan-only"
+# relays = ["https://relay.example.com"]   # your own iroh-relay servers, in default mode
 ```
 
 Other tools:

@@ -15,6 +15,9 @@
 //!
 //! Replies stream back as they arrive, so a big file is written while it downloads
 //! and memory stays bounded by what's in flight.
+//!
+//! Blind peers answer with sealed chunks; they're opened with the folder keys,
+//! which also checks them against their id.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -23,10 +26,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use wormdrive_chunk::{ChunkId, ChunkKey};
+use wormdrive_chunk::ChunkId;
 use wormdrive_core::wire::ChunkResp;
 use wormdrive_core::{DeviceId, FolderId};
 use wormdrive_net::Net;
+
+use crate::SharedKeys;
 
 /// How long chunks wait for a peer to (re)connect before their waiters hear that
 /// no one has them.
@@ -82,7 +87,7 @@ struct State {
 #[derive(Clone)]
 pub struct Fetcher {
     folder: FolderId,
-    key: ChunkKey,
+    keys: SharedKeys,
     net: Net,
     rt: tokio::runtime::Handle,
     state: Arc<Mutex<State>>,
@@ -91,10 +96,10 @@ pub struct Fetcher {
 }
 
 impl Fetcher {
-    pub fn new(folder: FolderId, key: ChunkKey, net: Net, rt: tokio::runtime::Handle) -> Fetcher {
+    pub fn new(folder: FolderId, keys: SharedKeys, net: Net, rt: tokio::runtime::Handle) -> Fetcher {
         Fetcher {
             folder,
-            key,
+            keys,
             net,
             rt,
             state: Arc::new(Mutex::new(State::default())),
@@ -278,16 +283,19 @@ impl Fetcher {
         let res = self
             .net
             .get_chunks_each(&peer, self.folder, ids.clone(), |resp| {
+                let keys = self.keys.read().expect("keys").clone();
                 let (id, data) = match resp {
-                    ChunkResp::Data { id, bytes } => (id, Some(bytes)),
+                    ChunkResp::Data { id, bytes } => (id, Some(bytes).filter(|b| keys.chunk_key().id(b) == id)),
+                    // Opening checks the content against the id.
+                    ChunkResp::Sealed { id, bytes } => (id, keys.open_chunk(&id, &bytes).ok()),
                     ChunkResp::Missing { id } => (id, None),
+                    ChunkResp::Stored { .. } => return,
                 };
                 if !ids.contains(&id) || !answered.insert(id) {
                     return;
                 }
                 let mut st = self.state.lock().expect("fetch state");
                 let ok = data.filter(|b| st.wants.get(&id).is_some_and(|w| w.len as usize == b.len()));
-                let ok = ok.filter(|b| self.key.id(b) == id);
                 match ok {
                     Some(bytes) => {
                         if let Some(w) = st.wants.remove(&id) {

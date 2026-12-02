@@ -12,7 +12,7 @@
 //! ```text
 //! B → A   Hello { version, nameplate, SPAKE2 msg }          (clear)
 //! A → B   Reply { SPAKE2 msg }                              (clear)
-//! B → A   Join  { device, name, port, proof }               (sealed b→a)
+//! B → A   Join  { device, name, port, blind, proof }        (sealed b→a)
 //! A → B   Grant { device, name, proof, folders, peers }     (sealed a→b)
 //!         or Refuse { reason }
 //! B → A   Done                                              (sealed b→a)
@@ -20,6 +20,9 @@
 //!
 //! The copy-paste/QR variant uses a 128-bit random secret instead of the words, so
 //! it doesn't depend on the one-guess rule for its strength.
+//!
+//! A joiner that says it's `blind` (a blind peer, docs/05) is added as one and gets
+//! no keys: only the folder ids and membership lists.
 
 use std::io::{Read, Write};
 
@@ -28,12 +31,13 @@ use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
-use wormdrive_core::{DeviceId, FolderId, MemberEntry};
+use wormdrive_core::{DeviceId, FolderId, MemberEntry, Removal};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{DeviceKey, random, verify};
 
-pub const PAIR_VERSION: u16 = 1;
+/// 2 (M5): blind joiners, removals in grants.
+pub const PAIR_VERSION: u16 = 2;
 /// A code is good for this long (docs/06).
 pub const CODE_TTL_SECS: u64 = 600;
 const MAX_MSG: usize = 4 * 1024 * 1024;
@@ -56,6 +60,10 @@ pub enum PairError {
     Refused(String),
     #[error("not a pairing code: {0}")]
     BadCode(String),
+    /// The connection closed or sent garbage before trying a code (a port scan, a
+    /// health check): the code isn't used up.
+    #[error("not a pairing attempt")]
+    NoAttempt,
 }
 
 /// What the joiner types: `<nameplate>-<word>-<word>-<word>`, or a
@@ -185,11 +193,14 @@ pub struct FolderGrant {
     pub path: String,
     #[zeroize(skip)]
     pub git: Option<String>,
-    /// `(epoch, key)`.
+    /// `(epoch, key)`. Empty for a blind joiner.
     pub keys: Vec<(u32, [u8; 32])>,
-    /// The membership list, including the joiner's new entry.
+    /// The membership entries (all of them, including the joiner's new one) and
+    /// removals: the joiner works out the list from them.
     #[zeroize(skip)]
     pub members: Vec<MemberEntry>,
+    #[zeroize(skip)]
+    pub removals: Vec<Removal>,
 }
 
 /// A device the joiner should know how to reach.
@@ -207,6 +218,8 @@ pub struct Joiner {
     pub name: String,
     /// Its wormdrive listen port.
     pub port: u16,
+    /// It's a blind peer: add it as one, send no keys.
+    pub blind: bool,
 }
 
 /// What the joiner gets.
@@ -233,7 +246,7 @@ enum Reply {
 
 #[derive(Serialize, Deserialize)]
 enum Msg {
-    Join { device: DeviceId, name: String, port: u16, proof: Vec<u8> },
+    Join { device: DeviceId, name: String, port: u16, blind: bool, proof: Vec<u8> },
     Grant { device: DeviceId, name: String, proof: Vec<u8>, folders: Vec<FolderGrant>, peers: Vec<PeerInfo> },
     Refuse { reason: String },
     Done,
@@ -346,7 +359,10 @@ pub fn invite<S: Read + Write>(
     me: &DeviceKey,
     decide: impl FnOnce(&Joiner) -> Result<Offer, String>,
 ) -> Result<Joiner, PairError> {
-    let hello: Hello = postcard::from_bytes(&read_frame(stream)?).map_err(|e| PairError::Protocol(e.to_string()))?;
+    let hello: Hello = match read_frame(stream) {
+        Ok(b) => postcard::from_bytes(&b).map_err(|_| PairError::NoAttempt)?,
+        Err(_) => return Err(PairError::NoAttempt),
+    };
     if hello.version != PAIR_VERSION {
         let _ = write_frame(stream, &postcard::to_stdvec(&Reply::Error("version".into())).expect("ser"));
         return Err(PairError::Version(hello.version));
@@ -361,13 +377,13 @@ pub fn invite<S: Read + Write>(
     let key = Zeroizing::new(state.finish(&hello.pake).map_err(|_| PairError::WrongCode)?);
     let mut ch = Channel::new(&key, &transcript(&msg_a, &hello.pake), true);
 
-    let Msg::Join { device, name, port, proof } = ch.read(stream)? else {
+    let Msg::Join { device, name, port, blind, proof } = ch.read(stream)? else {
         return Err(PairError::Protocol("expected Join".into()));
     };
     if !verify(&device, &ch.proof_msg("joiner", &device), &proof) {
         return Err(PairError::Protocol("the joiner's proof didn't verify".into()));
     }
-    let joiner = Joiner { device, name, port };
+    let joiner = Joiner { device, name, port, blind };
     let offer = match decide(&joiner) {
         Ok(o) => o,
         Err(reason) => {
@@ -394,6 +410,7 @@ pub fn join<S: Read + Write>(
     me: &DeviceKey,
     name: &str,
     port: u16,
+    blind: bool,
     accept: impl FnOnce(&Grant) -> Result<(), String>,
 ) -> Result<Grant, PairError> {
     let (state, msg_b) =
@@ -409,7 +426,7 @@ pub fn join<S: Read + Write>(
     let key = Zeroizing::new(state.finish(&msg_a).map_err(|_| PairError::WrongCode)?);
     let mut ch = Channel::new(&key, &transcript(&msg_a, &msg_b), false);
     let proof = me.sign(&ch.proof_msg("joiner", &me.id())).to_vec();
-    ch.write(stream, &Msg::Join { device: me.id(), name: name.to_string(), port, proof })?;
+    ch.write(stream, &Msg::Join { device: me.id(), name: name.to_string(), port, blind, proof })?;
     // A wrong code shows up here: the inviter's reply doesn't decrypt (or the
     // inviter hung up).
     let msg = match ch.read(stream) {
@@ -446,6 +463,7 @@ mod tests {
                 git: None,
                 keys: vec![(0, [7; 32])],
                 members: Vec::new(),
+                removals: Vec::new(),
             }],
             peers: vec![PeerInfo { device: DeviceId([3; 32]), name: "c".into(), addrs: vec!["10.0.0.3:7464".into()] }],
         }
@@ -461,7 +479,7 @@ mod tests {
             drop(sa);
             r
         });
-        let rb = join(&mut sb, b_code, &b, "b", 7464, |_| Ok(()));
+        let rb = join(&mut sb, b_code, &b, "b", 7464, false, |_| Ok(()));
         drop(sb);
         (t.join().unwrap(), rb)
     }

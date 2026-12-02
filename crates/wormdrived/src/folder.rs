@@ -16,6 +16,11 @@
 //! a whole local copy with the same content hash (cloned), chunks sent inline with
 //! the change, chunks found in local files or in trash, and finally the
 //! [`Fetcher`], which spreads the rest over the connected peers.
+//!
+//! Blind peers (docs/05, "Blind peers") get no plaintext. After publishing, the
+//! folder pushes the new content to every connected blind peer, sealed; at connect
+//! and now and then it sends each one a signed live set, and pushes whatever the
+//! blind peer says it's missing.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -25,8 +30,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use wormdrive_chunk::{ChunkId, ChunkKey};
-use wormdrive_core::wire::{FolderMsg, INLINE_MAX};
+use wormdrive_core::wire::{FolderMsg, INLINE_MAX, LIVESET_PART, LiveSet, Role};
 use wormdrive_core::{DeviceId, FileKind, Record, RelPath, ShortId, now_ns};
+use wormdrive_crypto::DeviceKey;
 use wormdrive_index::{Held, Index, LocalState, TransferStats};
 use wormdrive_net::{Net, NetEvent};
 use wormdrive_scan::{ChangeKind, LiveScanner, ScanReport};
@@ -34,10 +40,10 @@ use wormdrive_sync::apply::{Applier, Check, Staged, local_copy, read_chunk};
 use wormdrive_sync::{Folder, Job, Outcome, Written};
 use wormdrive_watch::{Batch, DirtyPath, Sink};
 
-use crate::PeerBook;
 use crate::fetch::{Fetcher, Got};
 use crate::guard::{Guard, GuardConfig, under};
 use crate::log::{Log, bytes, ms};
+use crate::{PeerBook, SharedKeys};
 
 /// Jobs staging at once.
 const MAX_INFLIGHT: usize = 128;
@@ -51,6 +57,10 @@ const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(2);
 const COLLISIONS_EVERY: Duration = Duration::from_secs(10);
 /// Expire old trash.
 const TRASH_EVERY: Duration = Duration::from_secs(3600);
+/// Send connected blind peers a live set.
+const LIVESET_EVERY: Duration = Duration::from_secs(900);
+/// Sealed bytes per push request to a blind peer.
+const PUSH_BATCH: usize = 1024 * 1024;
 /// Files at least this big are cloned from an identical local copy, if there is
 /// one, instead of copied chunk by chunk.
 const CLONE_MIN: u64 = 1024 * 1024;
@@ -135,6 +145,12 @@ pub struct StageCtx {
     pub inline: Mutex<InlineCache>,
     /// Chunk bytes served to peers (counted by the chunk server).
     pub served: Arc<AtomicU64>,
+    /// The folder keys (they change when a key is rotated).
+    pub keys: SharedKeys,
+    /// Signs live sets.
+    pub signer: DeviceKey,
+    /// Sealed bytes pushed to blind peers.
+    pub pushed: AtomicU64,
 }
 
 /// Per-folder settings from the config.
@@ -165,6 +181,9 @@ pub struct FolderActor {
     next_housekeeping: Instant,
     next_collisions: Instant,
     next_trash: Instant,
+    next_liveset: Instant,
+    /// This device was removed from the folder: stop.
+    removed: bool,
     peer_names: HashMap<DeviceId, String>,
     /// Applies since the last progress line (bulk sync).
     progress: Progress,
@@ -226,6 +245,8 @@ impl FolderActor {
             next_housekeeping: now + HOUSEKEEPING_EVERY,
             next_collisions: now + COLLISIONS_EVERY,
             next_trash: now + Duration::from_secs(60),
+            next_liveset: now + LIVESET_EVERY,
+            removed: false,
             peer_names: HashMap::new(),
             progress: Progress::default(),
             scanned: false,
@@ -295,6 +316,14 @@ impl FolderActor {
             if now >= self.next_trash {
                 self.next_trash = now + TRASH_EVERY;
                 self.expire_trash();
+            }
+            if now >= self.next_liveset {
+                self.next_liveset = now + LIVESET_EVERY;
+                let blind = self.blind_peers();
+                self.send_liveset(blind);
+            }
+            if self.removed {
+                return self.save_stats();
             }
             if self.scanned && self.retry_at.is_none() {
                 self.pump();
@@ -437,18 +466,36 @@ impl FolderActor {
         }
     }
 
-    /// Pick up members `worm pair` added to the index.
+    /// Pick up members `worm pair` added to the index, and removals and key grants
+    /// `worm device remove` added.
     fn reload_members(&mut self) {
-        let Ok(stored) = self.scanner.index().members() else { return };
-        let known = self.folder.replica.members();
-        let new: Vec<_> = stored.into_iter().filter(|e| known.get(&e.device) != Some(e)).collect();
-        if new.is_empty() {
+        let idx = self.scanner.index();
+        let (Ok(stored), Ok(removals), Ok(grants)) = (idx.members(), idx.removals(), idx.grants()) else { return };
+        let m = self.folder.replica.members();
+        let new: Vec<_> = stored.into_iter().filter(|e| !m.all().any(|k| k.signature == e.signature)).collect();
+        let new_removals: Vec<_> =
+            removals.into_iter().filter(|r| !m.all_removals().any(|k| k.signature == r.signature)).collect();
+        let known = self.folder.replica.grants();
+        let new_grants: Vec<_> =
+            grants.into_iter().filter(|g| !known.iter().any(|k| k.signature == g.signature)).collect();
+        if new.is_empty() && new_removals.is_empty() && new_grants.is_empty() {
             return;
         }
-        match self.folder.add_members(self.scanner.index_mut(), new, None) {
-            Ok((out, changed)) => {
+        let idx = self.scanner.index_mut();
+        let res = (|| {
+            let (mut out, added) = self.folder.add_members(idx, new, None)?;
+            let (o, removed) = self.folder.add_removals(idx, new_removals, None)?;
+            out.extend(o);
+            let (o, keys) = self.folder.add_grants(idx, new_grants, None)?;
+            out.extend(o);
+            Ok::<_, wormdrive_sync::Error>((out, !added.is_empty() || !removed.is_empty(), keys))
+        })();
+        match res {
+            Ok((out, changed, keys)) => {
+                // Keys first: what we send from now on uses them.
+                self.keys_changed(keys);
                 self.send(out);
-                if !changed.is_empty() {
+                if changed {
                     self.members_changed();
                 }
             }
@@ -456,13 +503,54 @@ impl FolderActor {
         }
     }
 
-    /// The membership list changed: update who may connect, and dial new members.
+    /// Keys granted to us: use them, and keep them.
+    fn keys_changed(&mut self, keys: Vec<(u32, [u8; 32])>) {
+        if keys.is_empty() {
+            return;
+        }
+        let k = self.folder.replica.keys().clone();
+        *self.ctx.keys.write().expect("keys") = k.clone();
+        let folder = self.folder.replica.folder();
+        if let Err(e) = wormdrive_core::config::save_folder_keys(&folder, &k.export()) {
+            self.log.line(&format!("{}: saving the new folder key failed: {e}", self.label));
+        }
+        for (epoch, _) in keys {
+            self.log.line(&format!("{}: got the folder key for epoch {epoch}; new changes use it", self.label));
+        }
+    }
+
+    /// The membership list changed: update who may connect, dial new members, drop
+    /// removed ones.
     fn members_changed(&mut self) {
         let folder = self.folder.replica.folder();
+        let me = self.folder.replica.me();
         let m = self.folder.replica.members();
+        if !m.is_trusted(&me) {
+            let by = m.removed(&me).map(|r| r.by).and_then(|d| m.get(&d).map(|e| e.name.clone()));
+            self.log.line(&format!(
+                "{}: this device was removed from the folder{}. Not syncing it any more; the files stay",
+                self.label,
+                by.map(|n| format!(" by {n}")).unwrap_or_default()
+            ));
+            self.book.access.remove_folder(&folder);
+            self.removed = true;
+            for p in self.folder.peers().copied().collect::<Vec<_>>() {
+                self.net.reconnect(&p);
+            }
+            self.book.refresh();
+            return;
+        }
         let epoch = self.folder.replica.keys().current_epoch();
         let before: HashSet<DeviceId> = self.book.access.devices().into_iter().map(|(d, _)| d).collect();
         self.book.access.set_folder(folder, epoch, m.entries().map(|e| (e.device, e.role, e.name.clone())));
+        // Removed devices: drop their connections (they're refused from now on).
+        for d in m.removed_devices() {
+            if self.folder.is_connected(d) || self.net.is_connected(d) {
+                let name = self.peer_names.get(d).cloned().unwrap_or_else(|| d.fmt_short());
+                self.log.line(&format!("{}: {name} was removed from the folder; disconnecting", self.label));
+                self.net.reconnect(d);
+            }
+        }
         let added: Vec<(DeviceId, String)> =
             m.entries().filter(|e| !before.contains(&e.device)).map(|e| (e.device, e.name.clone())).collect();
         for (d, name) in &added {
@@ -501,11 +589,16 @@ impl FolderActor {
         }
         let out = self.folder.push(&envs, None);
         let peers: Vec<DeviceId> = {
-            let mut p: Vec<DeviceId> = out.iter().map(|(p, _)| *p).collect();
+            let mut p: Vec<DeviceId> = out.iter().map(|(p, _)| *p).filter(|p| !self.is_blind(p)).collect();
             p.sort();
             p.dedup();
             p
         };
+        let blind = self.blind_peers();
+        if !blind.is_empty() {
+            let ids = self.chunks_of_envs(&envs);
+            self.push_sealed(ids, blind);
+        }
         if !peers.is_empty() {
             let inline = self.inline_content(&envs);
             if !inline.is_empty() {
@@ -518,6 +611,129 @@ impl FolderActor {
         if self.verbose {
             self.log.line(&format!("{}: published {} record(s) to {} peer(s)", self.label, envs.len(), peers.len()));
         }
+    }
+
+    fn is_blind(&self, peer: &DeviceId) -> bool {
+        self.folder.replica.members().role(peer) == Some(Role::Blind)
+    }
+
+    /// Connected blind peers.
+    fn blind_peers(&self) -> Vec<DeviceId> {
+        self.folder.peers().filter(|p| self.is_blind(p)).copied().collect()
+    }
+
+    /// Chunk ids of the files among `envs` (ours, so we can read them).
+    fn chunks_of_envs(&self, envs: &[wormdrive_core::Envelope]) -> Vec<ChunkId> {
+        let keys = self.folder.replica.keys();
+        let mut ids: Vec<ChunkId> = envs
+            .iter()
+            .filter_map(|e| keys.decrypt_record(e).ok())
+            .flat_map(|r| r.chunks.into_iter().map(|(id, _)| id))
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// Seal the chunks we have among `ids` and push them to `peers` (blind).
+    fn push_sealed(&self, ids: Vec<ChunkId>, peers: Vec<DeviceId>) {
+        if ids.is_empty() || peers.is_empty() {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        let net = self.net.clone();
+        let folder = self.folder.replica.folder();
+        let log = self.log.clone();
+        let label = self.label.clone();
+        let verbose = self.verbose;
+        let names: Vec<String> =
+            peers.iter().map(|p| self.peer_names.get(p).cloned().unwrap_or_else(|| p.fmt_short())).collect();
+        self.rt.spawn(async move {
+            let (mut sent, mut total, mut failed) = (0usize, 0u64, None);
+            for batch in ids.chunks(256) {
+                let c2 = ctx.clone();
+                let batch = batch.to_vec();
+                // Read and seal off the runtime; batches of about PUSH_BATCH bytes.
+                let sealed: Vec<Vec<(ChunkId, Vec<u8>)>> = tokio::task::spawn_blocking(move || {
+                    let keys = c2.keys.read().expect("keys").clone();
+                    let mut out: Vec<Vec<(ChunkId, Vec<u8>)>> = vec![Vec::new()];
+                    let mut size = 0usize;
+                    for id in batch {
+                        let plain = {
+                            let ro = c2.ro.lock().expect("ro index");
+                            read_chunk(&c2.root, &c2.trash, &ro, &c2.key, &id)
+                        };
+                        let Some(plain) = plain else { continue };
+                        let s = keys.seal_chunk(&id, &plain);
+                        if size + s.len() > PUSH_BATCH && size > 0 {
+                            out.push(Vec::new());
+                            size = 0;
+                        }
+                        size += s.len();
+                        out.last_mut().expect("non-empty").push((id, s));
+                    }
+                    out
+                })
+                .await
+                .unwrap_or_default();
+                for part in sealed.into_iter().filter(|p| !p.is_empty()) {
+                    let n: u64 = part.iter().map(|(_, b)| b.len() as u64).sum();
+                    for p in &peers {
+                        match net.put_chunks(p, folder, part.clone()).await {
+                            Ok(_) => {
+                                ctx.pushed.fetch_add(n, Ordering::Relaxed);
+                            }
+                            Err(e) => failed = Some(e.to_string()),
+                        }
+                    }
+                    sent += part.len();
+                    total += n;
+                }
+            }
+            if let Some(e) = failed {
+                log.line(&format!("{label}: pushing content to {} failed: {e}", names.join(", ")));
+            } else if verbose || total > 1024 * 1024 {
+                log.line(&format!("{label}: → pushed {sent} chunk(s) ({}) to {}", bytes(total), names.join(", ")));
+            }
+        });
+    }
+
+    /// Send `peers` (blind) a signed live set: every chunk the folder still needs.
+    fn send_liveset(&self, peers: Vec<DeviceId>) {
+        if peers.is_empty() {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        let net = self.net.clone();
+        let folder = self.folder.replica.folder();
+        self.rt.spawn(async move {
+            let c2 = ctx.clone();
+            let ids = tokio::task::spawn_blocking(move || c2.ro.lock().expect("ro index").live_chunks().ok())
+                .await
+                .ok()
+                .flatten();
+            let Some(ids) = ids else { return };
+            let at_ns = now_ns();
+            let parts: Vec<&[ChunkId]> = if ids.is_empty() { vec![&[]] } else { ids.chunks(LIVESET_PART).collect() };
+            let n = parts.len();
+            for (i, part) in parts.into_iter().enumerate() {
+                let l = wormdrive_crypto::sign_liveset(
+                    &ctx.signer,
+                    LiveSet {
+                        folder,
+                        device: ctx.signer.id(),
+                        at_ns,
+                        part: i as u32,
+                        last: i + 1 == n,
+                        ids: part.to_vec(),
+                        signature: Vec::new(),
+                    },
+                );
+                for p in &peers {
+                    net.send(p, folder, FolderMsg::LiveSet(l.clone()));
+                }
+            }
+        });
     }
 
     /// The content of small files among `envs`, read back and checked against the
@@ -580,16 +796,26 @@ impl FolderActor {
 
     fn on_net(&mut self, e: NetEvent) {
         match e {
-            NetEvent::Connected { peer, name, folders } => {
+            NetEvent::Connected { peer, name, folders, addrs } => {
                 if !folders.contains(&self.folder.replica.folder()) {
                     return;
                 }
+                self.book.learn(&peer, &name, addrs);
                 self.peer_names.insert(peer, name.clone());
                 let path = self.net.peer_stats(&peer).map(|s| s.path).unwrap_or_default();
-                self.log.line(&format!("{}: connected to {name} ({})", self.label, path));
+                let blind = self.is_blind(&peer);
+                self.log.line(&format!(
+                    "{}: connected to {name}{} ({})",
+                    self.label,
+                    if blind { " (blind peer)" } else { "" },
+                    path
+                ));
                 let out = self.folder.connected(peer);
                 self.ctx.fetcher.set_peers(self.folder.peers().copied().collect());
                 self.send(out);
+                if blind {
+                    self.send_liveset(vec![peer]);
+                }
             }
             NetEvent::Disconnected { peer, reason } => {
                 if self.folder.is_connected(&peer) {
@@ -599,6 +825,18 @@ impl FolderActor {
                 self.folder.disconnected(&peer);
                 self.ctx.fetcher.set_peers(self.folder.peers().copied().collect());
             }
+            NetEvent::Folder { peer, msg: FolderMsg::Missing(ids), .. } => {
+                if self.is_blind(&peer) && self.folder.is_connected(&peer) {
+                    if self.verbose {
+                        let name = self.peer_names.get(&peer).cloned().unwrap_or_else(|| peer.fmt_short());
+                        self.log.line(&format!("{}: {name} is missing {} chunk(s)", self.label, ids.len()));
+                    }
+                    self.push_sealed(ids, vec![peer]);
+                }
+            }
+            // Live sets go to blind peers, not from them.
+            NetEvent::Folder { msg: FolderMsg::LiveSet(_), .. } => {}
+            NetEvent::Folder { peer, msg: FolderMsg::Inline(_), .. } if self.is_blind(&peer) => {}
             NetEvent::Folder { msg: FolderMsg::Inline(chunks), .. } => {
                 let mut cache = self.ctx.inline.lock().expect("inline cache");
                 for (id, data) in chunks {
@@ -611,8 +849,9 @@ impl FolderActor {
                 let idx = self.scanner.index_mut();
                 match self.folder.on_msg(idx, peer, msg) {
                     Ok((out, _new, stats)) => {
+                        self.keys_changed(stats.new_keys.clone());
                         self.send(out);
-                        if stats.members > 0 {
+                        if stats.members > 0 || stats.removals > 0 {
                             self.members_changed();
                         }
                         if stats.invalid > 0 {

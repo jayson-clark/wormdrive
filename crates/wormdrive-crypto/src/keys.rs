@@ -41,6 +41,12 @@ impl DeviceKey {
     pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
         self.0.sign(msg).to_bytes()
     }
+
+    /// The X25519 secret that goes with this key (the Ed25519 scalar), for
+    /// unwrapping folder keys sent to this device.
+    pub(crate) fn x25519_secret(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.0.to_scalar_bytes())
+    }
 }
 
 /// Check `sig` is `device`'s signature over `msg`.
@@ -85,7 +91,6 @@ impl FolderKey {
 struct EpochKeys {
     record: Zeroizing<[u8; 32]>,
     chunk_enc: Zeroizing<[u8; 32]>,
-    liveset: Zeroizing<[u8; 32]>,
 }
 
 /// Everything a trusted device needs to read and write one folder: the folder keys
@@ -94,37 +99,69 @@ struct EpochKeys {
 /// The chunk-id key comes from the folder's first epoch and stays for the folder's
 /// life: changing it would change every chunk id, so a rotation would mean
 /// re-hashing every file and losing dedup across epochs.
+///
+/// Two devices removing members at the same time may each make a key for the same
+/// new epoch. Both are kept: decryption tries each, and new records and chunks use
+/// the one with the smallest fingerprint, which every device holding both agrees on.
 #[derive(Clone)]
 pub struct FolderKeys {
     folder: FolderId,
     chunk_id: Zeroizing<[u8; 32]>,
-    epochs: BTreeMap<u32, EpochKeys>,
-    raw: BTreeMap<u32, FolderKey>,
+    /// Per epoch, preferred first.
+    epochs: BTreeMap<u32, Vec<EpochKeys>>,
+    raw: BTreeMap<u32, Vec<FolderKey>>,
+}
+
+/// Orders an epoch's keys (smallest first is used for writing).
+fn fingerprint(k: &FolderKey) -> [u8; 32] {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(b"wormdrive/v1/key-fingerprint");
+    h.update(k.bytes());
+    h.finalize().into()
 }
 
 impl FolderKeys {
     /// `keys`: `(epoch, key)`; must not be empty.
     pub fn new(folder: FolderId, keys: &[(u32, [u8; 32])]) -> Result<FolderKeys, CryptoError> {
-        let mut raw: BTreeMap<u32, FolderKey> = BTreeMap::new();
+        let mut raw: BTreeMap<u32, Vec<FolderKey>> = BTreeMap::new();
         for (e, k) in keys {
-            raw.insert(*e, FolderKey::from_bytes(*k));
+            let v = raw.entry(*e).or_default();
+            if !v.iter().any(|x| x.bytes() == k) {
+                v.push(FolderKey::from_bytes(*k));
+            }
+        }
+        for v in raw.values_mut() {
+            v.sort_by_key(fingerprint);
         }
         let (_, first) = raw.iter().next().ok_or(CryptoError::NoKey)?;
-        let chunk_id = first.derive("wormdrive/v1/chunk-id");
+        let chunk_id = first[0].derive("wormdrive/v1/chunk-id");
         let epochs = raw
             .iter()
-            .map(|(e, k)| {
-                (
-                    *e,
-                    EpochKeys {
+            .map(|(e, ks)| {
+                let derived = ks
+                    .iter()
+                    .map(|k| EpochKeys {
                         record: k.derive("wormdrive/v1/record-enc"),
                         chunk_enc: k.derive("wormdrive/v1/chunk-enc"),
-                        liveset: k.derive("wormdrive/v1/liveset"),
-                    },
-                )
+                    })
+                    .collect();
+                (*e, derived)
             })
             .collect();
         Ok(FolderKeys { folder, chunk_id, epochs, raw })
+    }
+
+    /// These keys plus `key` for `epoch` (a rotation, or a key granted to us).
+    pub fn with_key(&self, epoch: u32, key: [u8; 32]) -> FolderKeys {
+        let mut all = self.export();
+        all.push((epoch, key));
+        FolderKeys::new(self.folder, &all).expect("not empty")
+    }
+
+    /// Do we hold this key already?
+    pub fn has_key(&self, epoch: u32, key: &[u8; 32]) -> bool {
+        self.raw.get(&epoch).is_some_and(|v| v.iter().any(|k| k.bytes() == key))
     }
 
     /// A new folder: one random key at epoch 0.
@@ -141,27 +178,30 @@ impl FolderKeys {
         *self.epochs.keys().next_back().expect("at least one epoch")
     }
 
-    /// `(epoch, key)` for every epoch, for storing or handing to a paired device.
+    /// `(epoch, key)` for every key of every epoch, for storing or handing to a
+    /// paired device.
     pub fn export(&self) -> Vec<(u32, [u8; 32])> {
-        self.raw.iter().map(|(e, k)| (*e, *k.bytes())).collect()
+        self.raw.iter().flat_map(|(e, ks)| ks.iter().map(|k| (*e, *k.bytes()))).collect()
     }
 
     pub fn chunk_key(&self) -> ChunkKey {
         ChunkKey::from_bytes(*self.chunk_id)
     }
 
-    /// Key for MACs over live-set messages to blind peers (M5).
-    pub fn liveset_key(&self) -> [u8; 32] {
-        *self.epochs[&self.current_epoch()].liveset
+    /// An epoch's keys, preferred first.
+    fn epoch(&self, e: u32) -> Result<&[EpochKeys], CryptoError> {
+        self.epochs.get(&e).map(Vec::as_slice).ok_or(CryptoError::UnknownEpoch(e))
     }
 
-    fn epoch(&self, e: u32) -> Result<&EpochKeys, CryptoError> {
-        self.epochs.get(&e).ok_or(CryptoError::UnknownEpoch(e))
+    /// The key new records and chunks are sealed with.
+    fn writing(&self) -> (u32, &EpochKeys) {
+        let e = self.current_epoch();
+        (e, &self.epochs[&e][0])
     }
 
     /// Encrypt and sign a record of ours (docs/06, "Record envelope").
     pub fn seal_record(&self, signer: &DeviceKey, replica: ShortId, seq: u64, record: &Record) -> Envelope {
-        let epoch = self.current_epoch();
+        let (epoch, keys) = self.writing();
         let origin = signer.id();
         let body = record.to_bytes();
         // Length prefix, then zeros up to a multiple of PAD.
@@ -171,7 +211,7 @@ impl FolderKeys {
         let padded = plain.len().div_ceil(PAD) * PAD;
         plain.resize(padded, 0);
         let aad = envelope_aad(&self.folder, &origin, replica, seq, epoch);
-        let payload = seal(&self.epoch(epoch).expect("current epoch").record, &plain, &aad);
+        let payload = seal(&keys.record, &plain, &aad);
         let signature = signer.sign(&envelope_signed(&self.folder, &origin, replica, seq, epoch, &payload)).to_vec();
         Envelope { folder: self.folder, origin, replica, seq, epoch, payload, signature }
     }
@@ -195,7 +235,7 @@ impl FolderKeys {
     /// Decrypt an envelope whose signature was already checked (or that we wrote).
     pub fn decrypt_record(&self, env: &Envelope) -> Result<Record, CryptoError> {
         let aad = envelope_aad(&env.folder, &env.origin, env.replica, env.seq, env.epoch);
-        let plain = Zeroizing::new(open(&self.epoch(env.epoch)?.record, &env.payload, &aad)?);
+        let plain = Zeroizing::new(first_open(self.epoch(env.epoch)?, |k| open(&k.record, &env.payload, &aad))?);
         if plain.len() < 4 || plain.len() % PAD != 0 {
             return Err(CryptoError::Malformed);
         }
@@ -206,9 +246,9 @@ impl FolderKeys {
 
     /// Seal a chunk for a blind peer (docs/06, "Sealed chunk").
     pub fn seal_chunk(&self, id: &ChunkId, plain: &[u8]) -> Vec<u8> {
-        let epoch = self.current_epoch();
+        let (epoch, keys) = self.writing();
         let mut out = epoch.to_le_bytes().to_vec();
-        out.extend(seal(&self.epoch(epoch).expect("current epoch").chunk_enc, plain, &chunk_aad(&self.folder, id)));
+        out.extend(seal(&keys.chunk_enc, plain, &chunk_aad(&self.folder, id)));
         out
     }
 
@@ -216,12 +256,28 @@ impl FolderKeys {
     /// swap chunks around or alter them.
     pub fn open_chunk(&self, id: &ChunkId, sealed: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let epoch = u32::from_le_bytes(sealed.get(..4).ok_or(CryptoError::Malformed)?.try_into().expect("4 bytes"));
-        let plain = open(&self.epoch(epoch)?.chunk_enc, &sealed[4..], &chunk_aad(&self.folder, id))?;
+        let aad = chunk_aad(&self.folder, id);
+        let plain = first_open(self.epoch(epoch)?, |k| open(&k.chunk_enc, &sealed[4..], &aad))?;
         if !crate::ct_eq(&self.chunk_key().id(&plain).0, &id.0) {
             return Err(CryptoError::ChunkMismatch);
         }
         Ok(plain)
     }
+}
+
+/// The first key of an epoch that opens it.
+fn first_open(
+    keys: &[EpochKeys],
+    f: impl Fn(&EpochKeys) -> Result<Vec<u8>, CryptoError>,
+) -> Result<Vec<u8>, CryptoError> {
+    let mut err = CryptoError::NoKey;
+    for k in keys {
+        match f(k) {
+            Ok(p) => return Ok(p),
+            Err(e) => err = e,
+        }
+    }
+    Err(err)
 }
 
 fn envelope_aad(folder: &FolderId, origin: &DeviceId, replica: ShortId, seq: u64, epoch: u32) -> Vec<u8> {
@@ -367,8 +423,8 @@ mod tests {
         // The chunk-id key stays across epochs; new records use the newest.
         assert_eq!(k1.chunk_key().id(b"x"), k2.chunk_key().id(b"x"));
         assert_eq!(k2.current_epoch(), 1);
-        assert_ne!(*k1.epochs[&0].record, *k1.epochs[&0].chunk_enc);
-        assert_ne!(*k1.chunk_id, *k1.epochs[&0].record);
+        assert_ne!(*k1.epochs[&0][0].record, *k1.epochs[&0][0].chunk_enc);
+        assert_ne!(*k1.chunk_id, *k1.epochs[&0][0].record);
         // A device holding both epochs reads records of either.
         let dev = DeviceKey::generate();
         let old = k1.seal_record(&dev, ShortId(1), 1, &record("old"));
@@ -376,6 +432,27 @@ mod tests {
         let new = k2.seal_record(&dev, ShortId(1), 2, &record("new"));
         assert_eq!(new.epoch, 1);
         assert!(matches!(k1.open_record(&new), Err(CryptoError::UnknownEpoch(1))));
+    }
+
+    /// Two keys for one epoch (concurrent rotations): both read, the same one
+    /// writes whatever order they were learned in.
+    #[test]
+    fn two_keys_for_one_epoch() {
+        let f = FolderId([3; 16]);
+        let a = FolderKeys::new(f, &[(0, [9; 32]), (1, [1; 32])]).unwrap();
+        let b = FolderKeys::new(f, &[(0, [9; 32]), (1, [2; 32])]).unwrap();
+        let both = a.with_key(1, [2; 32]);
+        let both2 = b.with_key(1, [1; 32]);
+        let dev = DeviceKey::generate();
+        let ea = a.seal_record(&dev, ShortId(1), 1, &record("a"));
+        let eb = b.seal_record(&dev, ShortId(1), 2, &record("b"));
+        assert_eq!(both.open_record(&ea).unwrap().path, "a");
+        assert_eq!(both.open_record(&eb).unwrap().path, "b");
+        let id = both.chunk_key().id(b"c");
+        assert_eq!(both2.open_chunk(&id, &both.seal_chunk(&id, b"c")).unwrap(), b"c");
+        assert_eq!(both.writing().1.record.as_slice(), both2.writing().1.record.as_slice());
+        assert_eq!(both.export().len(), 3);
+        assert!(both.has_key(1, &[1; 32]) && !a.has_key(1, &[2; 32]));
     }
 
     #[test]

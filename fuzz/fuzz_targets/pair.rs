@@ -30,7 +30,7 @@ fuzz_target!(|data: &[u8]| {
     let code = Code::parse("7-abandon-ability-able").unwrap();
     let r = pair::invite(&mut Stream(Cursor::new(data.to_vec())), &code, &me, |_| panic!("got past the PAKE"));
     assert!(r.is_err());
-    let r = pair::join(&mut Stream(Cursor::new(data.to_vec())), &code, &me, "x", 1, |_| panic!("got past the PAKE"));
+    let r = pair::join(&mut Stream(Cursor::new(data.to_vec())), &code, &me, "x", 1, false, |_| panic!("got past the PAKE"));
     assert!(r.is_err());
     if let Ok(s) = std::str::from_utf8(data) {
         let _ = Code::parse(s);

@@ -56,11 +56,11 @@ These are fed to iroh as direct addresses for that `NodeId`, alongside whatever 
 
 ### Automatic Tailscale integration
 
-If `tailscaled` is running, the daemon detects it through the Tailscale LocalAPI (the same thing `tailscale status --json` uses) and:
+If `tailscaled` is running, the daemon detects it through `tailscale status --json` (the CLI talks to the LocalAPI for us; on macOS the app's bundled CLI is found too, and `WORMDRIVE_TAILSCALE` overrides the path or, set to `off`, disables this). It refreshes that view every 30 s and:
 
 1. **Advertises its own tailnet addresses** (100.x / fd7a:115c:a1e0::/48 and its MagicDNS name) to paired peers inside the `Hello` exchange. After pairing once, devices learn each other's tailnet addresses with no config.
-2. Uses a **`TailscaleDiscovery`** source (an iroh `Discovery` implementation) that maps known `NodeId`s to their last-advertised tailnet addresses, checked against `tailscale status` to see whether that machine is currently online.
-3. **Pairing over the tailnet:** `worm pair --tailnet` lists online tailnet machines that answer on the wormdrive port. Picking one starts the normal SPAKE2 pairing directly to that address, with no rendezvous lookup needed.
+2. **Finds members on the tailnet.** Addresses learned from `Hello` are kept in `<data dir>/addrs.toml`; ones on tailnet machines that `tailscale status` says are offline aren't dialed. A member with no address at all (say a blind peer that joined after this device paired) is tried on each online tailnet machine at the default port, up to 32: the QUIC handshake is with the member's key, so a wrong guess fails harmlessly.
+3. **Pairing over the tailnet:** `worm pair --tailnet` waits on the tailnet address only, and `worm join <code>` with no `--from` tries the pairing port (7464) of every online tailnet machine. Only the one showing that code's nameplate takes the attempt; the others turn it away without using their code up. No rendezvous lookup is needed, so the short code is never exposed to an offline guess.
 
 If `tailscaled` isn't available or the LocalAPI isn't accessible, this layer stays inactive. Static `addrs` still work.
 
@@ -79,7 +79,7 @@ mode = "tailnet-only"     # "default" | "tailnet-only" | "lan-only"
 | `tailnet-only` | ✗ | ✗ | ✗ | tailnet interface only |
 | `lan-only` | ✓ | ✗ | ✗ | all interfaces |
 
-In `tailnet-only` mode, nothing about the device (not even its `NodeId`) is published outside the tailnet. Tailscale's own DERP relays become the fallback path. A blind peer can sit on the tailnet as well (e.g. a home NAS), so you get store-and-forward with no public exposure at all.
+In `tailnet-only` mode, nothing about the device (not even its `NodeId`) is published outside the tailnet: the endpoint binds the tailnet addresses only, with relays, the port mapper, DNS/pkarr discovery and mDNS off. The daemon refuses to start in this mode if Tailscale isn't running. `lan-only` (also what `device.internet = false` means) keeps mDNS and binds every interface. In `default` mode, `[network] relays = ["https://…"]` replaces iroh's public relays with your own (an `iroh-relay` server). Tailscale's own DERP relays become the fallback path. A blind peer can sit on the tailnet as well (e.g. a home NAS), so you get store-and-forward with no public exposure at all.
 
 ### Notes
 
@@ -160,13 +160,15 @@ A blind peer runs the same daemon in `--blind` mode:
 - **Serves:** the frontier, entries and sealed chunks, like any peer.
 - **Trusted devices push sealed chunks to it proactively** after committing changes. Otherwise a trusted device that goes offline right after a change leaves the blind peer with metadata but no content.
 
+As built (M5): `worm join <code> --blind` sets a device up as a blind member of the inviter's folders. It gets the folder ids, members and removals, never keys; `worm join` refuses a grant that carries keys. `wormdrived --blind` runs only blind folders and refuses to start if the device holds any folder's keys. Per folder, the blind peer keeps the sealed log (it checks membership and signatures, and that a replica belongs to one device) and passes entries, members, removals and key grants on like any peer. Chunk requests: a trusted device asking a blind peer gets `Sealed` bytes back and opens them itself; a blind peer is never sent plaintext (no inline content, and `ChunkReq::Put` carries sealed chunks only, from trusted members only). After each publish, a trusted device seals the new chunks and pushes them in ~1 MiB batches to every connected blind peer. At connect and every 15 minutes it sends a signed live set (`FolderMsg::LiveSet`, 65,536 ids per part); once all parts are in, the blind peer answers with `FolderMsg::Missing` and the trusted device pushes those.
+
 ### Garbage collection on blind peers
 
-A blind peer can't tell which chunks are still referenced. A trusted device periodically sends a signed **live set**: the list of `ChunkId`s referenced by the current folder state plus the trash window. The blind peer deletes chunks that aren't in the latest live set and are older than a grace period (7 days). This reveals the number of live chunks, which is roughly the size of the folder. That leak is accepted; see [06](06-security.md#threat-model).
+A blind peer can't tell which chunks are still referenced. A trusted device periodically sends a signed **live set**: the list of `ChunkId`s referenced by the current folder state plus the trash window (and records still being applied). The blind peer takes only live sets signed by a trusted member, sent by that member, and newer than the one it has. The blind peer deletes chunks that aren't in the latest live set and are older than a grace period (7 days). This reveals the number of live chunks, which is roughly the size of the folder. That leak is accepted; see [06](06-security.md#threat-model).
 
 ### Storage format
 
-Sealed chunks are packed into append-only pack files (~64 MiB) with an index, rather than stored one file per chunk. That avoids millions of tiny files on the blind peer's disk. Compaction rewrites packs once more than 50% of their content is garbage.
+Sealed chunks are packed into append-only pack files (~64 MiB, `<data dir>/folders/<id>/packs/pack-NNNNNNNN.pack`, each entry `id || len || sealed bytes`) indexed in the folder's SQLite database, rather than stored one file per chunk. That avoids millions of tiny files on the blind peer's disk. Compaction rewrites packs once more than 50% of their content is garbage.
 
 ### Future: object-storage backend
 

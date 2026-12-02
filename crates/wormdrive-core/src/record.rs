@@ -235,3 +235,51 @@ mod tests {
         assert_eq!(Record::from_bytes(&r.to_bytes()).unwrap(), r);
     }
 }
+
+/// `by` removes `device` from the folder (docs/06, "Revocation and key rotation").
+/// Entries `device` signed stop counting; of its log, only what `keep` covers (per
+/// replica, up to that seq) is still accepted, since it may keep the old keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Removal {
+    pub folder: FolderId,
+    pub device: DeviceId,
+    pub by: DeviceId,
+    pub at_ns: i64,
+    pub keep: Vec<(ShortId, u64)>,
+    pub signature: Vec<u8>,
+}
+
+impl Removal {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("serializing a removal can't fail")
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, postcard::Error> {
+        postcard::from_bytes(b)
+    }
+}
+
+/// The folder key of `epoch`, wrapped to `to` by `by` (docs/06, "Revocation and key
+/// rotation"): X25519 between `ephemeral` and `to`'s device key, then
+/// XChaCha20-Poly1305. Signed by `by`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyGrant {
+    pub folder: FolderId,
+    pub epoch: u32,
+    pub to: DeviceId,
+    pub by: DeviceId,
+    pub at_ns: i64,
+    pub ephemeral: [u8; 32],
+    pub sealed: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+impl KeyGrant {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("serializing a key grant can't fail")
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, postcard::Error> {
+        postcard::from_bytes(b)
+    }
+}

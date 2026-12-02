@@ -381,6 +381,10 @@ impl Sim {
             ),
             FolderMsg::Inline(c) => format!("{} inline chunks", c.len()),
             FolderMsg::Members(m) => format!("{} members", m.len()),
+            FolderMsg::Removals(r) => format!("{} removals", r.len()),
+            FolderMsg::Keys(k) => format!("{} key grants", k.len()),
+            FolderMsg::LiveSet(l) => format!("live set part {} ({} ids)", l.part, l.ids.len()),
+            FolderMsg::Missing(m) => format!("{} missing chunks", m.len()),
         };
         self.note(format!("deliver {from}->{to}: {desc}"));
         if let (Some(w), FolderMsg::Entries(es)) = (&self.watch, &msg) {

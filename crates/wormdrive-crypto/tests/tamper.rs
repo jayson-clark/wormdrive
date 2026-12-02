@@ -206,7 +206,7 @@ fn pairing_survives_garbage() {
                 Ok(())
             }
         }
-        let _ = pair::join(&mut Capture(&mut valid), &code, &me, "x", 1, |_| Ok(()));
+        let _ = pair::join(&mut Capture(&mut valid), &code, &me, "x", 1, false, |_| Ok(()));
     }
     for _ in 0..iters(3_000) {
         let input = mutate(&mut rng, &valid, &valid);
@@ -214,7 +214,7 @@ fn pairing_survives_garbage() {
         let r = pair::invite(&mut s, &code, &me, |_| panic!("garbage must not get past the PAKE"));
         assert!(r.is_err());
         let mut s = Stream(Cursor::new(input));
-        assert!(pair::join(&mut s, &code, &me, "x", 1, |_| panic!("garbage must not be granted")).is_err());
+        assert!(pair::join(&mut s, &code, &me, "x", 1, false, |_| panic!("garbage must not be granted")).is_err());
         let typed: String = (0..rng.below(40)).map(|_| (32 + rng.below(95)) as u8 as char).collect();
         let _ = Code::parse(&typed);
     }

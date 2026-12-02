@@ -5,8 +5,11 @@
 //! [device]
 //! name = "laptop"
 //! port = 7464                 # UDP listen port
-//! internet = true             # iroh relays + DNS discovery (false: LAN / static addrs only)
 //! trash_days = 30             # keep what sync replaced or deleted this long
+//!
+//! [network]                   # docs/05, "Tailnet-only mode"
+//! mode = "default"            # "default" | "tailnet-only" | "lan-only"
+//! relays = ["https://relay.example.com"]   # self-hosted iroh relays (default: iroh's public ones)
 //!
 //! [guard]                     # big-directory guard (docs/02)
 //! files = 5000                # hold a directory that gains more than this many files
@@ -18,6 +21,11 @@
 //! root = "…"                  # DeviceId of the device that created it (membership root)
 //! path = "/Users/me/code"
 //! git = "sync"                # "sync" | "ignore": whether .git directories sync
+//!
+//! [[folder]]                  # on a blind peer (docs/05, "Blind peers"): no path, no keys
+//! id = "…"
+//! root = "…"
+//! blind = true
 //!
 //! [[peer]]                    # address book: names and addresses of known devices.
 //! name = "desktop"            # Trust comes from folder membership (pairing), not from here.
@@ -41,6 +49,40 @@ pub struct Config {
     pub peers: Vec<PeerEntry>,
     #[serde(default)]
     pub guard: GuardSettings,
+    #[serde(default)]
+    pub network: NetworkSettings,
+}
+
+/// How the device reaches its peers (docs/05, "Tailnet-only mode").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetMode {
+    /// LAN discovery, global discovery (DNS/pkarr) and relays.
+    Default,
+    /// Only the tailnet: listen on its addresses, no discovery or relays outside it.
+    TailnetOnly,
+    /// LAN discovery and static addresses; nothing published, no relays.
+    LanOnly,
+}
+
+impl NetMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NetMode::Default => "default",
+            NetMode::TailnetOnly => "tailnet-only",
+            NetMode::LanOnly => "lan-only",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NetworkSettings {
+    /// "default" | "tailnet-only" | "lan-only". Unset: "default", or "lan-only" if
+    /// `device.internet = false` (the M2–M4 setting).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Self-hosted iroh relay URLs, used instead of iroh's public relays.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -81,6 +123,7 @@ pub struct DeviceConfig {
     pub name: String,
     #[serde(default = "default_port")]
     pub port: u16,
+    /// Before M5: false meant LAN / static addresses only. `[network] mode` now.
     #[serde(default = "default_true")]
     pub internet: bool,
     #[serde(default = "default_true")]
@@ -116,9 +159,13 @@ pub struct FolderConfig {
     /// Whether `.git` directories sync (docs/07): "sync" (default) or "ignore".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<String>,
+    /// This device is a blind peer for the folder: it stores and forwards sealed
+    /// records and chunks, without keys or a working tree. `path` is unused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blind: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerEntry {
     pub name: String,
     pub id: String,
@@ -211,7 +258,69 @@ impl Config {
     }
 
     pub fn folder_for(&self, path: &Path) -> Option<&FolderConfig> {
-        self.folders.iter().find(|f| f.path == path)
+        self.folders.iter().find(|f| !f.blind && f.path == path)
+    }
+
+    pub fn net_mode(&self) -> Result<NetMode, ConfigError> {
+        match self.network.mode.as_deref() {
+            None if !self.device.internet => Ok(NetMode::LanOnly),
+            None | Some("default") => Ok(NetMode::Default),
+            Some("tailnet-only") => Ok(NetMode::TailnetOnly),
+            Some("lan-only") => Ok(NetMode::LanOnly),
+            Some(other) => Err(ConfigError::Invalid(format!(
+                "network mode {other:?} (use \"default\", \"tailnet-only\" or \"lan-only\")"
+            ))),
+        }
+    }
+}
+
+/// Addresses peers told us they can be reached at (in their `Hello`), kept between
+/// runs: `<data dir>/addrs.toml`. The config's `[[peer]]` entries are the user's;
+/// this file is the daemon's.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LearnedAddrs {
+    #[serde(default, rename = "peer")]
+    pub peers: Vec<PeerEntry>,
+}
+
+impl LearnedAddrs {
+    pub fn path() -> Result<PathBuf, ConfigError> {
+        Ok(data_dir()?.join("addrs.toml"))
+    }
+
+    pub fn load() -> LearnedAddrs {
+        let Ok(p) = Self::path() else { return LearnedAddrs::default() };
+        std::fs::read_to_string(p).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<(), ConfigError> {
+        let path = Self::path()?;
+        let s =
+            toml::to_string_pretty(self).map_err(|e| ConfigError::Parse { path: path.clone(), err: e.to_string() })?;
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d).map_err(|err| ConfigError::Io { path: d.into(), err })?;
+        }
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, s).map_err(|err| ConfigError::Io { path: tmp.clone(), err })?;
+        std::fs::rename(&tmp, &path).map_err(|err| ConfigError::Io { path, err })
+    }
+
+    pub fn addrs_of(&self, id: &DeviceId) -> Vec<String> {
+        let hex = id.to_hex();
+        self.peers.iter().filter(|p| p.id == hex).flat_map(|p| p.addrs.iter().cloned()).collect()
+    }
+
+    /// Replace a device's addresses. True if they changed.
+    pub fn set(&mut self, id: &DeviceId, name: &str, addrs: Vec<String>) -> bool {
+        let hex = id.to_hex();
+        if self.addrs_of(id) == addrs {
+            return false;
+        }
+        self.peers.retain(|p| p.id != hex);
+        if !addrs.is_empty() {
+            self.peers.push(PeerEntry { name: name.to_string(), id: hex, addrs });
+        }
+        true
     }
 }
 
@@ -377,10 +486,22 @@ mod tests {
         .unwrap();
         assert_eq!(c.device.port, 7464);
         assert!(c.device.internet);
+        assert_eq!(c.net_mode().unwrap(), NetMode::Default);
         assert_eq!(c.folders[0].folder_id().unwrap().0[0], 0x00);
         assert_eq!(c.folders[0].root_device().unwrap().0[31], 3);
         assert_eq!(c.peers[0].device_id().unwrap().0[31], 2);
         let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
         assert_eq!(back.peers[0].addrs, vec!["10.0.0.1:7464"]);
+        assert!(!back.folders[0].blind);
+    }
+
+    #[test]
+    fn network_modes() {
+        let c: Config = toml::from_str("[device]\ninternet = false\n").unwrap();
+        assert_eq!(c.net_mode().unwrap(), NetMode::LanOnly);
+        let c: Config = toml::from_str("[network]\nmode = \"tailnet-only\"\n").unwrap();
+        assert_eq!(c.net_mode().unwrap(), NetMode::TailnetOnly);
+        let c: Config = toml::from_str("[network]\nmode = \"cloud\"\n").unwrap();
+        assert!(c.net_mode().is_err());
     }
 }
