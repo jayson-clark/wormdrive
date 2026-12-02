@@ -1,9 +1,24 @@
 [package]
 name = "wormdrive-crypto"
-description = "Key hierarchy, AEAD envelopes, signatures and SPAKE2 pairing (M4)."
+description = "Key hierarchy, sealed and signed envelopes, membership, SPAKE2 pairing and the recovery kit."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+bip39 = { version = "2", default-features = false, features = ["std"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+getrandom.workspace = true
+hkdf = "0.12"
+postcard.workspace = true
+serde.workspace = true
+sha2 = "0.10"
+spake2 = "0.4"
+subtle = "2.6"
+thiserror.workspace = true
+wormdrive-chunk.workspace = true
+wormdrive-core.workspace = true
+zeroize = { version = "1.8", features = ["derive"] }

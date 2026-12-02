@@ -89,7 +89,7 @@ In `tailnet-only` mode, nothing about the device (not even its `NodeId`) is publ
 
 ## Wire protocol
 
-ALPN: `wormdrive/1`. All messages are `postcard`-encoded, with a length prefix.
+ALPN: `wormdrive/1`, protocol version 3 (M4). All messages are `postcard`-encoded, with a length prefix.
 
 ### Streams
 
@@ -105,11 +105,18 @@ Each chunk request batch gets its own QUIC stream, so a large file transfer can 
 ```rust
 // Control stream
 enum Control {
-    Hello { protocol: u16, device: DeviceId, name: String, folders: Vec<FolderHello> },
-    Frontier { folder: FolderId, frontier: BTreeMap<ShortId, u64> },
-    Entries { folder: FolderId, envelopes: Vec<Envelope> },   // push or reply to Frontier
-    Ack { folder: FolderId, frontier: BTreeMap<ShortId, u64> },
+    Hello { protocol: u16, device: DeviceId, name: String, instance: u64, folders: Vec<FolderHello> },
+    Folder { folder: FolderId, msg: FolderMsg },
+    Ping { id: u64, sent_ns: i64 },
+    Pong { id: u64, sent_ns: i64, remote_ns: i64 },
     Bye { reason: String },
+}
+
+enum FolderMsg {
+    Members(Vec<MemberEntry>),               // at connect (first), and when a member is added
+    Frontier(BTreeMap<ShortId, u64>),        // at connect, and as a periodic check
+    Entries(Vec<Envelope>),                  // push, or reply to Frontier
+    Inline(Vec<(ChunkId, Vec<u8>)>),         // small files' content, before their Entries
 }
 
 struct FolderHello {
@@ -127,7 +134,8 @@ enum ChunkResp {
 }
 ```
 
-- **Authorization.** After `Hello`, each side checks that the remote `DeviceId` (already authenticated by TLS) is a member of each announced folder with the claimed role. Unknown devices are disconnected.
+- **Authorization.** A connecting device whose `DeviceId` (already authenticated by TLS) isn't a member of any of our folders is disconnected before `Hello`. Each side's `Hello` lists only the folders the other is a member of. After `Hello`, the folders shared on the connection are those both list where the remote is a member with the claimed role. Folder messages and chunk requests for other folders are dropped. Membership lists can grow while connections are up: a new member is dialed, and a member already connected for other folders is reconnected so its `Hello` is checked again.
+- **Who to dial.** Every member of our folders. The config's `[[peer]]` entries only supply names and addresses (an address book); pairing fills them in.
 - **Versioning.** `protocol` is the minimum shared version. Messages are additive. Unknown enum variants are a protocol error before v1.0 and get ignored after.
 
 ### Prioritization

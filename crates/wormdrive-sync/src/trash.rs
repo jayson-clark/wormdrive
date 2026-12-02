@@ -62,7 +62,9 @@ pub fn expire(idx: &mut Index, trash: &Path, cutoff_ns: i64) -> Result<Expired, 
 }
 
 fn is_stamp(name: &str) -> bool {
-    name.len() == 13 && name.as_bytes()[8] == b'T' && name.bytes().enumerate().all(|(i, b)| i == 8 || b.is_ascii_digit())
+    name.len() == 13
+        && name.as_bytes()[8] == b'T'
+        && name.bytes().enumerate().all(|(i, b)| i == 8 || b.is_ascii_digit())
 }
 
 /// Remove empty directories under (and including) `dir`.

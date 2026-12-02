@@ -1,0 +1,51 @@
+[package]
+name = "wormdrive-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+wormdrive-core = { path = "../crates/wormdrive-core" }
+wormdrive-crypto = { path = "../crates/wormdrive-crypto" }
+
+# Not part of the main workspace (needs nightly and libFuzzer).
+[workspace]
+
+[[bin]]
+name = "envelope"
+path = "fuzz_targets/envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunk"
+path = "fuzz_targets/chunk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "member"
+path = "fuzz_targets/member.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pair"
+path = "fuzz_targets/pair.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+bench = false

@@ -34,6 +34,7 @@ use wormdrive_sync::apply::{Applier, Check, Staged, local_copy, read_chunk};
 use wormdrive_sync::{Folder, Job, Outcome, Written};
 use wormdrive_watch::{Batch, DirtyPath, Sink};
 
+use crate::PeerBook;
 use crate::fetch::{Fetcher, Got};
 use crate::guard::{Guard, GuardConfig, under};
 use crate::log::{Log, bytes, ms};
@@ -176,6 +177,7 @@ pub struct FolderActor {
     served_seen: u64,
     /// Fetched bytes counted before this run (the fetcher counts this run's).
     fetched_base: u64,
+    book: Arc<PeerBook>,
 }
 
 #[derive(Default)]
@@ -199,6 +201,7 @@ impl FolderActor {
         tx: Sender<Ev>,
         log: Log,
         opts: FolderOpts,
+        book: Arc<PeerBook>,
     ) -> Self {
         let held = scanner.index().held().unwrap_or_default();
         let transfer = scanner.index().transfer_stats().unwrap_or_default();
@@ -232,6 +235,7 @@ impl FolderActor {
             transfer_saved: transfer,
             served_seen: 0,
             fetched_base: transfer.fetched,
+            book,
         }
     }
 
@@ -281,6 +285,7 @@ impl FolderActor {
             if now >= self.next_housekeeping {
                 self.next_housekeeping = now + HOUSEKEEPING_EVERY;
                 self.reload_held();
+                self.reload_members();
                 self.save_stats();
             }
             if now >= self.next_collisions {
@@ -352,15 +357,22 @@ impl FolderActor {
             return;
         }
         let held = self.held.clone();
-        let tripped =
-            self.guard.observe(Instant::now(), &added, &|d| held.iter().any(|h| under(d, &h.path) || under(&h.path, d)));
+        let tripped = self
+            .guard
+            .observe(Instant::now(), &added, &|d| held.iter().any(|h| under(d, &h.path) || under(&h.path, d)));
         if tripped.is_empty() {
             return;
         }
         let now = now_ns();
         let res = self.scanner.index_mut().write(|w| {
             for t in &tripped {
-                w.held_upsert(&Held { path: t.path.clone(), files: t.files, bytes: t.bytes, since_ns: now, allowed: false })?;
+                w.held_upsert(&Held {
+                    path: t.path.clone(),
+                    files: t.files,
+                    bytes: t.bytes,
+                    since_ns: now,
+                    allowed: false,
+                })?;
             }
             Ok(())
         });
@@ -425,6 +437,52 @@ impl FolderActor {
         }
     }
 
+    /// Pick up members `worm pair` added to the index.
+    fn reload_members(&mut self) {
+        let Ok(stored) = self.scanner.index().members() else { return };
+        let known = self.folder.replica.members();
+        let new: Vec<_> = stored.into_iter().filter(|e| known.get(&e.device) != Some(e)).collect();
+        if new.is_empty() {
+            return;
+        }
+        match self.folder.add_members(self.scanner.index_mut(), new, None) {
+            Ok((out, changed)) => {
+                self.send(out);
+                if !changed.is_empty() {
+                    self.members_changed();
+                }
+            }
+            Err(e) => self.log.line(&format!("{}: reading members failed: {e}", self.label)),
+        }
+    }
+
+    /// The membership list changed: update who may connect, and dial new members.
+    fn members_changed(&mut self) {
+        let folder = self.folder.replica.folder();
+        let m = self.folder.replica.members();
+        let epoch = self.folder.replica.keys().current_epoch();
+        let before: HashSet<DeviceId> = self.book.access.devices().into_iter().map(|(d, _)| d).collect();
+        self.book.access.set_folder(folder, epoch, m.entries().map(|e| (e.device, e.role, e.name.clone())));
+        let added: Vec<(DeviceId, String)> =
+            m.entries().filter(|e| !before.contains(&e.device)).map(|e| (e.device, e.name.clone())).collect();
+        for (d, name) in &added {
+            if *d != self.folder.replica.me() {
+                self.log.line(&format!("{}: {name} ({}) is now a member", self.label, d.fmt_short()));
+            }
+        }
+        // A member already connected for other folders: its connection doesn't
+        // carry this one yet.
+        for e in m.entries() {
+            if e.device != self.folder.replica.me()
+                && self.net.is_connected(&e.device)
+                && !self.folder.is_connected(&e.device)
+            {
+                self.net.reconnect(&e.device);
+            }
+        }
+        self.book.refresh();
+    }
+
     fn applier_tree_ignored(&self, rel: &RelPath) -> bool {
         self.scanner.tree().lookup(rel, true).is_ignored()
     }
@@ -467,7 +525,7 @@ impl FolderActor {
     fn inline_content(&self, envs: &[wormdrive_core::Envelope]) -> Vec<(ChunkId, Vec<u8>)> {
         let mut out = Vec::new();
         for e in envs {
-            let Ok(r) = e.open() else { continue };
+            let Ok(r) = self.folder.replica.keys().decrypt_record(e) else { continue };
             if r.kind != FileKind::File || r.size == 0 || r.size > INLINE_MAX || r.chunks.len() != 1 {
                 continue;
             }
@@ -522,12 +580,9 @@ impl FolderActor {
 
     fn on_net(&mut self, e: NetEvent) {
         match e {
-            NetEvent::Connected { peer, name, folders, devices } => {
+            NetEvent::Connected { peer, name, folders } => {
                 if !folders.contains(&self.folder.replica.folder()) {
                     return;
-                }
-                for (id, n) in &devices {
-                    let _ = self.folder.replica.set_name(self.scanner.index_mut(), id, n);
                 }
                 self.peer_names.insert(peer, name.clone());
                 let path = self.net.peer_stats(&peer).map(|s| s.path).unwrap_or_default();
@@ -557,12 +612,26 @@ impl FolderActor {
                 match self.folder.on_msg(idx, peer, msg) {
                     Ok((out, _new, stats)) => {
                         self.send(out);
-                        if self.verbose && (stats.new > 0 || stats.invalid > 0) {
+                        if stats.members > 0 {
+                            self.members_changed();
+                        }
+                        if stats.invalid > 0 {
+                            let from = self.peer_names.get(&peer).cloned().unwrap_or_else(|| peer.fmt_short());
+                            self.log.line(&format!(
+                                "{}: refused {} record(s) from {from} that failed signature or decryption checks",
+                                self.label, stats.invalid
+                            ));
+                        }
+                        if self.verbose && (stats.new > 0 || stats.unknown > 0) {
                             self.log.line(&format!(
                                 "{}: received {} new record(s){}",
                                 self.label,
                                 stats.new,
-                                if stats.invalid > 0 { format!(", {} invalid", stats.invalid) } else { String::new() }
+                                if stats.unknown > 0 {
+                                    format!(", {} from devices not known to be members yet", stats.unknown)
+                                } else {
+                                    String::new()
+                                }
                             ));
                         }
                     }
@@ -898,7 +967,9 @@ async fn stage_files(ctx: &Arc<StageCtx>, files: Vec<Record>, origin: Option<Dev
         let (s, c, st) = match stage_one(ctx, r.clone(), origin, true).await {
             // A clone that didn't verify (its source changed since it was scanned):
             // assemble it chunk by chunk instead.
-            Err(StageFail::Unavailable(why)) if why == CLONE_MISMATCH => stage_one(ctx, r.clone(), origin, false).await?,
+            Err(StageFail::Unavailable(why)) if why == CLONE_MISMATCH => {
+                stage_one(ctx, r.clone(), origin, false).await?
+            }
             other => other?,
         };
         created.extend(c);

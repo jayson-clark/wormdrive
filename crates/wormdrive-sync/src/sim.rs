@@ -9,13 +9,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use wormdrive_chunk::{ChunkKey, ChunkRef, digest_bytes};
-use wormdrive_core::wire::FolderMsg;
-use wormdrive_core::{DeviceId, FileKind, FolderId, Record, ShortId};
+use wormdrive_core::wire::{FolderMsg, Role};
+use wormdrive_core::{DeviceId, FileKind, FolderId, MemberEntry, Record, ShortId};
+use wormdrive_crypto::{DeviceKey, FolderKeys, sign_member};
 use wormdrive_index::{FileRow, Index, LocalState};
 
-use crate::replica::{Job, Outcome, Replica, Written};
+use crate::replica::{Crypto, Job, Outcome, Replica, Written};
 use crate::session::Folder;
 
 /// SplitMix64: small, fast, good enough for test schedules.
@@ -94,6 +96,7 @@ impl Node {
 struct Dev {
     name: String,
     id: DeviceId,
+    signer: DeviceKey,
     idx: Index,
     folder: Folder,
     disk: BTreeMap<String, Node>,
@@ -145,6 +148,8 @@ pub struct SimStats {
 pub struct Sim {
     rng: Rng,
     key: ChunkKey,
+    keys: Arc<FolderKeys>,
+    members: Vec<MemberEntry>,
     devs: Vec<Dev>,
     links: BTreeMap<(usize, usize), Link>,
     trace: VecDeque<String>,
@@ -162,21 +167,38 @@ impl Sim {
     pub fn new(seed: u64, cfg: SimConfig) -> Sim {
         let mut rng = Rng::new(seed);
         let folder = FolderId([7; 16]);
-        let key = ChunkKey::derive(&[42; 32]);
+        // Real keys, signatures and encryption: every record a device receives is
+        // checked and decrypted as in the daemon.
+        let keys = Arc::new(FolderKeys::new(folder, &[(0, [42; 32])]).expect("key"));
+        let key = keys.chunk_key();
+        let signers: Vec<DeviceKey> = (0..cfg.devices)
+            .map(|_| {
+                let mut s = [0u8; 32];
+                for b in s.iter_mut() {
+                    *b = rng.next() as u8;
+                }
+                DeviceKey::from_secret(&s)
+            })
+            .collect();
+        // Device 0 created the folder and paired the others.
+        let members: Vec<MemberEntry> = signers
+            .iter()
+            .enumerate()
+            .map(|(i, s)| sign_member(&signers[0], folder, s.id(), &format!("d{i}"), Role::Trusted, i as i64))
+            .collect();
         let mut devs = Vec::new();
-        for i in 0..cfg.devices {
-            let mut id = [0u8; 32];
-            for b in id.iter_mut() {
-                *b = rng.next() as u8;
-            }
-            let id = DeviceId(id);
+        for (i, signer) in signers.into_iter().enumerate() {
+            let id = signer.id();
             let name = format!("d{i}");
             let mut idx = Index::open_in_memory().expect("in-memory index");
-            let replica =
-                Replica::open_seeded(&mut idx, folder, id, &name, ShortId(rng.next() as u32)).expect("replica");
+            let crypto = Crypto { keys: keys.clone(), signer: signer.clone(), root: members[0].device };
+            let mut replica =
+                Replica::open_seeded(&mut idx, crypto, &name, ShortId(rng.next() as u32)).expect("replica");
+            replica.add_members(&mut idx, members.clone()).expect("members");
             devs.push(Dev {
                 name,
                 id,
+                signer,
                 idx,
                 folder: Folder::new(replica),
                 disk: BTreeMap::new(),
@@ -186,13 +208,6 @@ impl Sim {
                 busy: HashSet::new(),
             });
         }
-        // Everyone knows everyone's name (Hello does this in the daemon).
-        let all: Vec<(DeviceId, String)> = devs.iter().map(|d| (d.id, d.name.clone())).collect();
-        for d in devs.iter_mut() {
-            for (id, name) in &all {
-                d.folder.replica.set_name(&mut d.idx, id, name).expect("set name");
-            }
-        }
         let mut links = BTreeMap::new();
         for a in 0..cfg.devices {
             for b in a + 1..cfg.devices {
@@ -200,7 +215,18 @@ impl Sim {
             }
         }
         let watch = std::env::var("WD_SIM_PATH").ok();
-        let mut sim = Sim { rng, key, devs, links, trace: VecDeque::new(), stats: SimStats::default(), cfg, watch };
+        let mut sim = Sim {
+            rng,
+            key,
+            keys,
+            members,
+            devs,
+            links,
+            trace: VecDeque::new(),
+            stats: SimStats::default(),
+            cfg,
+            watch,
+        };
         // Start with some links up.
         let keys: Vec<_> = sim.links.keys().copied().collect();
         for (a, b) in keys {
@@ -280,13 +306,13 @@ impl Sim {
             self.link_down(a, b);
         }
         let fresh = ShortId(self.rng.next() as u32);
-        let all: Vec<(DeviceId, String)> = self.devs.iter().map(|x| (x.id, x.name.clone())).collect();
         let dev = &mut self.devs[d];
         let mut idx = Index::open_in_memory().expect("in-memory index");
-        let mut replica = Replica::open_seeded(&mut idx, FolderId([7; 16]), dev.id, &dev.name, fresh).expect("replica");
-        for (id, name) in &all {
-            replica.set_name(&mut idx, id, name).expect("set name");
-        }
+        let crypto = Crypto { keys: self.keys.clone(), signer: dev.signer.clone(), root: self.members[0].device };
+        let mut replica = Replica::open_seeded(&mut idx, crypto, &dev.name, fresh).expect("replica");
+        // The membership list is in the folder's config (pairing), not just the
+        // index: a reset device still has it.
+        replica.add_members(&mut idx, self.members.clone()).expect("members");
         dev.idx = idx;
         dev.folder = Folder::new(replica);
         dev.inflight.clear();
@@ -345,18 +371,27 @@ impl Sim {
                 e.len(),
                 e.iter()
                     .take(6)
-                    .map(|e| e.open().map(|r| format!("{}@{:?}", r.path, r.version)).unwrap_or_default())
+                    .map(|e| self
+                        .keys
+                        .decrypt_record(e)
+                        .map(|r| format!("{}@{:?}", r.path, r.version))
+                        .unwrap_or_default())
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
             FolderMsg::Inline(c) => format!("{} inline chunks", c.len()),
+            FolderMsg::Members(m) => format!("{} members", m.len()),
         };
         self.note(format!("deliver {from}->{to}: {desc}"));
         if let (Some(w), FolderMsg::Entries(es)) = (&self.watch, &msg) {
             let hits: Vec<String> = es
                 .iter()
                 .filter_map(|e| {
-                    e.open().ok().filter(|r| &r.path == w).map(|r| format!("{:?}{:?}/{}", r.kind, r.version, e.seq))
+                    self.keys
+                        .decrypt_record(e)
+                        .ok()
+                        .filter(|r| &r.path == w)
+                        .map(|r| format!("{:?}{:?}/{}", r.kind, r.version, e.seq))
                 })
                 .collect();
             if !hits.is_empty() {
@@ -607,8 +642,11 @@ impl Sim {
         }
         let envs = dev.folder.replica.author_local(&mut dev.idx, false).map_err(|e| e.to_string())?;
         if !envs.is_empty() {
-            let desc: Vec<String> =
-                envs.iter().filter_map(|e| e.open().ok()).map(|r| format!("{}@{:?}", r.path, r.version)).collect();
+            let desc: Vec<String> = envs
+                .iter()
+                .filter_map(|e| self.keys.decrypt_record(e).ok())
+                .map(|r| format!("{}@{:?}", r.path, r.version))
+                .collect();
             let out = dev.folder.push(&envs, None);
             self.note(format!("d{d} scan: published {}", desc.join(", ")));
             self.enqueue(d, out);
@@ -934,7 +972,7 @@ impl Sim {
             for path in paths {
                 let mut is_lost = false;
                 for (o, seq) in dev.idx.pending_for(&path).map_err(|e| e.to_string())? {
-                    let r = dev.idx.log_get(o, seq).ok().flatten().and_then(|e| e.open().ok());
+                    let r = dev.idx.log_record(o, seq).ok().flatten();
                     if let Some(r) = r
                         && r.kind == FileKind::File
                         && r.content_hash.is_some_and(|h| !on_disk.contains(&h))
@@ -1000,7 +1038,7 @@ impl Sim {
             let heads = dev.idx.log_heads().unwrap_or_default();
             for (o, _) in heads {
                 for e in dev.idx.log_after(o, 0, 100_000).unwrap_or_default() {
-                    if let Ok(r) = e.open()
+                    if let Ok(Some(r)) = dev.idx.log_record(o, e.seq)
                         && r.path == path
                     {
                         let _ =

@@ -12,10 +12,13 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use wormdrive_core::FolderId;
+use wormdrive_core::wire::Role;
+use wormdrive_crypto::{DeviceKey, sign_member};
 use wormdrive_index::{Held, Index, TransferStats};
 
 struct Device {
     name: &'static str,
+    secret: [u8; 32],
     home: PathBuf,
     folder: PathBuf,
     id: String,
@@ -44,10 +47,25 @@ impl Device {
         fs::write(home.join("data/device.key"), hex(&secret)).unwrap();
         let id = wormdrive_net::iroh::SecretKey::from_bytes(&secret).public().to_string();
         let port = free_port();
-        Device { name, folder: fs::canonicalize(&folder).unwrap(), home, id, port, child: None }
+        Device { name, secret, folder: fs::canonicalize(&folder).unwrap(), home, id, port, child: None }
     }
 
-    fn configure(&self, folder: &FolderId, key: &str, peers: &[&Device]) {
+    /// Set the folder up as pairing would: keys in the keystore, `root` as the
+    /// membership root, which added this device and `peers`.
+    fn configure(&self, folder: &FolderId, key: &str, peers: &[&Device], root: &Device) {
+        let keys_dir = self.home.join("data/keys");
+        fs::create_dir_all(&keys_dir).unwrap();
+        fs::write(keys_dir.join(folder.to_hex()), format!("0 {key}\n")).unwrap();
+        let root_key = DeviceKey::from_secret(&root.secret);
+        let mut idx = Index::open(&self.index_path(folder)).unwrap();
+        idx.write(|w| {
+            for d in std::iter::once(self).chain(peers.iter().copied()).chain(std::iter::once(root)) {
+                let id = DeviceKey::from_secret(&d.secret).id();
+                w.member_put(&sign_member(&root_key, *folder, id, d.name, Role::Trusted, 1))?;
+            }
+            Ok(())
+        })
+        .unwrap();
         let mut cfg = format!(
             r#"[device]
 name = "{name}"
@@ -62,12 +80,13 @@ window_secs = 60
 
 [[folder]]
 id = "{fid}"
-key = "{key}"
+root = "{root}"
 path = "{path}"
 "#,
             name = self.name,
             port = self.port,
             fid = folder.to_hex(),
+            root = root.id,
             path = self.folder.display(),
         );
         for p in peers {
@@ -92,7 +111,9 @@ path = "{path}"
     }
 
     fn index_path(&self, folder: &FolderId) -> PathBuf {
-        self.home.join("data/folders").join(folder.to_hex()).join("index.db")
+        let dir = self.home.join("data/folders").join(folder.to_hex());
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("index.db")
     }
 
     fn stats(&self, folder: &FolderId) -> TransferStats {
@@ -200,8 +221,8 @@ fn efficient_transfer() {
     let mut key = [0u8; 32];
     getrandom(&mut key);
     let key = hex(&key);
-    a.configure(&folder, &key, &[&b]);
-    b.configure(&folder, &key, &[&a]);
+    a.configure(&folder, &key, &[&b], &a);
+    b.configure(&folder, &key, &[&a], &a);
     a.start();
     b.start();
     let long = Duration::from_secs(60 + mb as u64 / 4);
@@ -220,7 +241,10 @@ fn efficient_transfer() {
             fs::metadata(b.folder.join(&p)).is_ok_and(|m| m.len() as usize == size / files)
         })
     });
-    assert!((0..files).all(|i| same_file(&a.folder.join(format!("big/f{i:02}.bin")), &b.folder.join(format!("big/f{i:02}.bin")))));
+    assert!(
+        (0..files)
+            .all(|i| same_file(&a.folder.join(format!("big/f{i:02}.bin")), &b.folder.join(format!("big/f{i:02}.bin"))))
+    );
     let s0 = settled_stats(&b, &folder);
     println!("initial: {} in {:.1?}, fetched {}", mib(size as u64), t, mib(s0.fetched));
     assert!(s0.fetched >= size as u64, "{s0:?}");
@@ -230,7 +254,8 @@ fn efficient_transfer() {
     let t = wait_for("rename", long, &[&a, &b], || {
         !b.folder.join("big").exists()
             && (0..files).all(|i| {
-                fs::metadata(b.folder.join(format!("moved/f{i:02}.bin"))).is_ok_and(|m| m.len() as usize == size / files)
+                fs::metadata(b.folder.join(format!("moved/f{i:02}.bin")))
+                    .is_ok_and(|m| m.len() as usize == size / files)
             })
     });
     let s1 = settled_stats(&b, &folder);
@@ -292,7 +317,9 @@ fn efficient_transfer() {
     }
     let idx_a = a.index_path(&folder);
     wait_for("hold", Duration::from_secs(30), &[&a, &b], || {
-        Index::open_readonly(&idx_a).and_then(|i| i.held()).is_ok_and(|h| h.iter().any(|h| h.path == "gen" && !h.allowed))
+        Index::open_readonly(&idx_a)
+            .and_then(|i| i.held())
+            .is_ok_and(|h| h.iter().any(|h| h.path == "gen" && !h.allowed))
     });
     std::thread::sleep(Duration::from_secs(3));
     let leaked = fs::read_dir(b.folder.join("gen/sub")).map(|r| r.count()).unwrap_or(0);
@@ -319,10 +346,11 @@ fn efficient_transfer() {
 /// where only the content is checked).
 #[test]
 fn fetches_from_several_peers() {
-    let mb: usize = std::env::var("WD_E2E_MB")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(if cfg!(debug_assertions) { 64 } else { 512 });
+    let mb: usize = std::env::var("WD_E2E_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(if cfg!(debug_assertions) {
+        64
+    } else {
+        512
+    });
     let size = mb << 20;
     let tmp = tempfile::tempdir().unwrap();
     let mut a = Device::new(tmp.path(), "alpha");
@@ -332,9 +360,9 @@ fn fetches_from_several_peers() {
     let mut key = [0u8; 32];
     getrandom(&mut key);
     let key = hex(&key);
-    a.configure(&folder, &key, &[&b, &c]);
-    b.configure(&folder, &key, &[&a, &c]);
-    c.configure(&folder, &key, &[&a, &b]);
+    a.configure(&folder, &key, &[&b, &c], &a);
+    b.configure(&folder, &key, &[&a, &c], &a);
+    c.configure(&folder, &key, &[&a, &b], &a);
     for i in 0..8 {
         random_file(&a.folder.join(format!("data/{i}.bin")), size / 8);
     }
@@ -358,5 +386,7 @@ fn fetches_from_several_peers() {
     if t > Duration::from_secs(2) {
         assert!(from_a > 0 && from_b > 0, "alpha {from_a}, beta {from_b}");
     }
-    assert!((0..8).all(|i| same_file(&a.folder.join(format!("data/{i}.bin")), &c.folder.join(format!("data/{i}.bin")))));
+    assert!(
+        (0..8).all(|i| same_file(&a.folder.join(format!("data/{i}.bin")), &c.folder.join(format!("data/{i}.bin"))))
+    );
 }

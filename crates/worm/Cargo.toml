@@ -10,9 +10,12 @@ rust-version.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 clap.workspace = true
+libc.workspace = true
+qrcode = { version = "0.14", default-features = false }
 rayon.workspace = true
 wormdrive-chunk.workspace = true
 wormdrive-core.workspace = true
+wormdrive-crypto.workspace = true
 wormdrive-ignore.workspace = true
 wormdrive-index.workspace = true
 wormdrive-net.workspace = true

@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use wormdrive_core::wire::{FolderMsg, Frontier};
-use wormdrive_core::{DeviceId, Envelope};
+use wormdrive_core::{DeviceId, Envelope, MemberEntry};
 use wormdrive_index::Index;
 
 use crate::Error;
@@ -46,10 +46,35 @@ impl Folder {
         self.peers.contains_key(peer)
     }
 
-    /// A peer that shares this folder connected: tell it what we hold.
+    /// A peer that shares this folder connected: tell it who's a member and what
+    /// we hold. Members first, so it can accept our entries from new devices.
     pub fn connected(&mut self, peer: DeviceId) -> Outbox {
         self.peers.insert(peer, Peer::default());
-        vec![(peer, FolderMsg::Frontier(self.replica.frontier().clone()))]
+        let members: Vec<MemberEntry> = self.replica.members().entries().cloned().collect();
+        vec![(peer, FolderMsg::Members(members)), (peer, FolderMsg::Frontier(self.replica.frontier().clone()))]
+    }
+
+    /// Membership entries from `from` (a peer), or from this device (`None`: `worm
+    /// pair` added a member). New ones are stored and passed on to every other
+    /// peer, and we ask everyone for their entries again: some may have been
+    /// refused while their author wasn't known to be a member.
+    pub fn add_members(
+        &mut self,
+        idx: &mut Index,
+        entries: Vec<MemberEntry>,
+        from: Option<DeviceId>,
+    ) -> Result<(Outbox, Vec<MemberEntry>), Error> {
+        let changed = self.replica.add_members(idx, entries)?;
+        let mut out = Vec::new();
+        if !changed.is_empty() {
+            for p in self.peers.keys() {
+                if Some(*p) != from {
+                    out.push((*p, FolderMsg::Members(changed.clone())));
+                }
+            }
+            out.extend(self.resync());
+        }
+        Ok((out, changed))
     }
 
     pub fn disconnected(&mut self, peer: &DeviceId) {
@@ -105,16 +130,26 @@ impl Folder {
                 Ok((out, Vec::new(), Received::default()))
             }
             FolderMsg::Entries(envs) => {
+                let keys: Vec<(wormdrive_core::ShortId, u64)> = envs.iter().map(|e| (e.replica, e.seq)).collect();
+                let (new, stats) = self.replica.receive(idx, envs)?;
+                // The peer holds what it sent, except what we refused: that must be
+                // sent again once we can take it.
                 let p = self.peers.get_mut(&peer).expect("checked");
-                for e in &envs {
-                    let k = p.known.entry(e.replica).or_insert(0);
-                    if e.seq == *k + 1 {
-                        *k = e.seq;
+                for (o, seq) in keys {
+                    if stats.rejected.contains(&(o, seq)) {
+                        continue;
+                    }
+                    let k = p.known.entry(o).or_insert(0);
+                    if seq == *k + 1 {
+                        *k = seq;
                     }
                 }
-                let (new, stats) = self.replica.receive(idx, envs)?;
                 let out = self.push(&new, Some(peer));
                 Ok((out, new, stats))
+            }
+            FolderMsg::Members(entries) => {
+                let (out, changed) = self.add_members(idx, entries, Some(peer))?;
+                Ok((out, Vec::new(), Received { members: changed.len(), ..Received::default() }))
             }
             // Content, not log: the driver keeps it for staging.
             FolderMsg::Inline(_) => Ok((Vec::new(), Vec::new(), Received::default())),
@@ -154,12 +189,36 @@ impl Folder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    use wormdrive_core::wire::Role;
     use wormdrive_core::{FileKind, FolderId, Record, ShortId, VersionVector};
+    use wormdrive_crypto::{DeviceKey, FolderKeys, sign_member};
+
+    use crate::replica::Crypto;
 
     const FOLDER: FolderId = FolderId([1; 16]);
 
-    fn entry(origin: DeviceId, replica: ShortId, seq: u64) -> Envelope {
-        let r = Record {
+    fn keys() -> Arc<FolderKeys> {
+        Arc::new(FolderKeys::new(FOLDER, &[(0, [5; 32])]).unwrap())
+    }
+
+    fn dev(n: u8) -> DeviceKey {
+        DeviceKey::from_secret(&[n; 32])
+    }
+
+    /// Everyone in the tests is a member, added by device 1.
+    fn members() -> Vec<MemberEntry> {
+        let root = dev(1);
+        (1..=9).map(|n| sign_member(&root, FOLDER, dev(n).id(), &format!("d{n}"), Role::Trusted, n as i64)).collect()
+    }
+
+    fn entry(origin: u8, replica: ShortId, seq: u64) -> Envelope {
+        keys().seal_record(&dev(origin), replica, seq, &rec(replica, seq))
+    }
+
+    fn rec(replica: ShortId, seq: u64) -> Record {
+        Record {
             path: format!("d{seq}"),
             version: [(replica, seq)].into_iter().collect::<VersionVector>(),
             kind: FileKind::Dir,
@@ -172,13 +231,14 @@ mod tests {
             author: replica,
             committed_ns: 0,
             batch: None,
-        };
-        Envelope::seal(FOLDER, origin, replica, seq, &r)
+        }
     }
 
     fn folder(id: u8, replica: u32) -> (Folder, Index) {
         let mut idx = Index::open_in_memory().unwrap();
-        let r = Replica::open_seeded(&mut idx, FOLDER, DeviceId([id; 32]), "x", ShortId(replica)).unwrap();
+        let crypto = Crypto { keys: keys(), signer: dev(id), root: dev(1).id() };
+        let mut r = Replica::open_seeded(&mut idx, crypto, "x", ShortId(replica)).unwrap();
+        r.add_members(&mut idx, members()).unwrap();
         (Folder::new(r), idx)
     }
 
@@ -187,7 +247,7 @@ mod tests {
             .filter(|(p, _)| *p == to)
             .flat_map(|(_, m)| match m {
                 FolderMsg::Entries(e) => e.iter().map(|e| e.seq).collect(),
-                FolderMsg::Frontier(_) | FolderMsg::Inline(_) => Vec::new(),
+                _ => Vec::new(),
             })
             .collect()
     }
@@ -196,19 +256,73 @@ mod tests {
     /// gap; when the gap's entry arrives later it must still be pushed.
     #[test]
     fn gap_entries_are_pushed_after_frontier_reply() {
-        let (src, c, b) = (DeviceId([9; 32]), DeviceId([3; 32]), DeviceId([2; 32]));
+        let (src, c, b) = (dev(9).id(), dev(3).id(), dev(2).id());
         let src_rep = ShortId(99);
         let (mut relay, mut idx) = folder(1, 1);
         relay.connected(src);
         relay.connected(c);
         // The relay gets 1 and 3 (2 is still in flight elsewhere).
-        relay.on_msg(&mut idx, src, FolderMsg::Entries(vec![entry(src, src_rep, 1), entry(src, src_rep, 3)])).unwrap();
+        relay.on_msg(&mut idx, src, FolderMsg::Entries(vec![entry(9, src_rep, 1), entry(9, src_rep, 3)])).unwrap();
         // b connects holding nothing: it's sent 1 and 3.
         relay.connected(b);
         let (out, _, _) = relay.on_msg(&mut idx, b, FolderMsg::Frontier(Frontier::new())).unwrap();
         assert_eq!(sent_seqs(&out, b), vec![1, 3]);
         // 2 arrives (from c): b must get it.
-        let (out, _, _) = relay.on_msg(&mut idx, c, FolderMsg::Entries(vec![entry(src, src_rep, 2)])).unwrap();
+        let (out, _, _) = relay.on_msg(&mut idx, c, FolderMsg::Entries(vec![entry(9, src_rep, 2)])).unwrap();
         assert_eq!(sent_seqs(&out, b), vec![2]);
+    }
+
+    /// Entries from outsiders, forged or altered entries are refused, and a peer
+    /// isn't assumed to hold them.
+    #[test]
+    fn refuses_forged_and_outsider_entries() {
+        let (mut f, mut idx) = folder(1, 1);
+        let peer = dev(2).id();
+        f.connected(peer);
+        // Device 20 isn't a member.
+        let outsider = keys().seal_record(&DeviceKey::from_secret(&[20; 32]), ShortId(50), 1, &rec(ShortId(50), 1));
+        let mut altered = entry(9, ShortId(51), 1);
+        altered.payload[40] ^= 1;
+        let mut wrong_signer = entry(9, ShortId(52), 1);
+        wrong_signer.origin = dev(3).id();
+        let other_key = FolderKeys::new(FOLDER, &[(0, [6; 32])]).unwrap();
+        let wrong_key = other_key.seal_record(&dev(9), ShortId(53), 1, &rec(ShortId(53), 1));
+        let good = entry(9, ShortId(54), 1);
+        let (_, new, stats) = f
+            .on_msg(&mut idx, peer, FolderMsg::Entries(vec![outsider, altered, wrong_signer, wrong_key, good]))
+            .unwrap();
+        assert_eq!(new.len(), 1);
+        assert_eq!(stats.unknown, 1);
+        assert_eq!(stats.invalid, 3);
+        assert_eq!(f.replica.frontier().get(&ShortId(54)), Some(&1));
+        assert_eq!(f.replica.frontier().get(&ShortId(51)), None);
+        // The peer isn't taken to hold the altered 51:1: when the real one arrives
+        // from someone else, it's passed on.
+        let c = dev(3).id();
+        f.connected(c);
+        let (out, new, _) = f.on_msg(&mut idx, c, FolderMsg::Entries(vec![entry(9, ShortId(51), 1)])).unwrap();
+        assert_eq!(new.len(), 1);
+        assert_eq!(sent_seqs(&out, peer), vec![1]);
+    }
+
+    /// An entry refused because its author wasn't a member yet is accepted once
+    /// the membership entry arrives (the peer re-sends on the resync).
+    #[test]
+    fn entries_wait_for_membership() {
+        let (mut f, mut idx) = folder(1, 1);
+        let peer = dev(2).id();
+        f.connected(peer);
+        let newcomer = DeviceKey::from_secret(&[30; 32]);
+        let e = keys().seal_record(&newcomer, ShortId(60), 1, &rec(ShortId(60), 1));
+        let (_, new, stats) = f.on_msg(&mut idx, peer, FolderMsg::Entries(vec![e.clone()])).unwrap();
+        assert!(new.is_empty());
+        assert_eq!(stats.unknown, 1);
+        let add = sign_member(&dev(2), FOLDER, newcomer.id(), "new", Role::Trusted, 100);
+        let (out, _, stats) = f.on_msg(&mut idx, peer, FolderMsg::Members(vec![add])).unwrap();
+        assert_eq!(stats.members, 1);
+        assert!(out.iter().any(|(p, m)| *p == peer && matches!(m, FolderMsg::Frontier(_))), "asks again");
+        let (_, new, _) = f.on_msg(&mut idx, peer, FolderMsg::Entries(vec![e])).unwrap();
+        assert_eq!(new.len(), 1);
+        assert_eq!(f.replica.name_of(ShortId(60)), "new");
     }
 }

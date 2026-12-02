@@ -63,8 +63,15 @@ hash_type!(ContentHash, "Plain BLAKE3 of a whole file's content.");
 pub struct ChunkKey([u8; 32]);
 
 impl ChunkKey {
+    /// For standalone indexes (`worm scan`, tests): derived from a local random key.
+    /// Synced folders get theirs from `wormdrive-crypto` ([`ChunkKey::from_bytes`]).
     pub fn derive(folder_key: &[u8; 32]) -> Self {
         ChunkKey(blake3::derive_key("wormdrive 2026-12-01 chunk-id v1", folder_key))
+    }
+
+    /// An already-derived chunk-id key (docs/06, "Keys": `chunk_id_key`).
+    pub fn from_bytes(key: [u8; 32]) -> Self {
+        ChunkKey(key)
     }
 
     pub fn id(&self, chunk: &[u8]) -> ChunkId {

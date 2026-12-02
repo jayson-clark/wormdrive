@@ -9,11 +9,12 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use wormdrive_chunk::ChunkId;
 
-use crate::{DeviceId, Envelope, FolderId, ShortId};
+use crate::{DeviceId, Envelope, FolderId, MemberEntry, ShortId};
 
 pub const ALPN: &[u8] = b"wormdrive/1";
-/// 2 (M3): `FolderMsg::Inline`. Peers must speak the same version until v1.0.
-pub const PROTOCOL: u16 = 2;
+/// 2 (M3): `FolderMsg::Inline`. 3 (M4): sealed and signed envelopes, membership.
+/// Peers must speak the same version until v1.0.
+pub const PROTOCOL: u16 = 3;
 
 /// Files up to this size travel inline with the change that announces them
 /// (docs/05, "Small-change fast path").
@@ -35,6 +36,8 @@ pub enum Role {
 pub struct FolderHello {
     pub folder: FolderId,
     pub role: Role,
+    /// The newest folder key epoch the sender holds.
+    pub key_epoch: u32,
 }
 
 /// Messages on the control stream (one per connection, opened by the dialer).
@@ -48,10 +51,6 @@ pub enum Control {
         /// peer restarted, so it replaces whatever we still hold for it.
         instance: u64,
         folders: Vec<FolderHello>,
-        /// Names of every device this one knows, so conflict copies are named the
-        /// same everywhere even for devices that never met (M4 moves names into the
-        /// signed membership log).
-        devices: Vec<(DeviceId, String)>,
     },
     Folder {
         folder: FolderId,
@@ -84,6 +83,9 @@ pub enum FolderMsg {
     /// Content of small files, sent just before the `Entries` that reference it, so
     /// the receiver needn't ask for it (trusted peers only).
     Inline(Vec<(ChunkId, Vec<u8>)>),
+    /// The folder's membership list, or entries new to it (docs/06, "Membership").
+    /// Sent at connect, before `Frontier`, and whenever a member is added.
+    Members(Vec<MemberEntry>),
 }
 
 /// First message on a chunk stream (one per request batch, opened by the requester).

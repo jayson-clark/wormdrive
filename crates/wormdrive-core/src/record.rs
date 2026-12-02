@@ -82,14 +82,13 @@ impl Record {
     }
 }
 
-/// A record as it travels and is stored (docs/04, "Records").
-///
-/// M2 carries the record as plaintext and leaves the signature empty; M4 encrypts
-/// `payload` with the folder's record key and signs the envelope.
+/// A record as it travels and is stored (docs/04, "Records"; docs/06, "Record
+/// envelope"): the record encrypted with the folder's record key for `epoch`, signed
+/// by `origin`. `wormdrive-crypto` seals and opens them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope {
     pub folder: FolderId,
-    /// The device that wrote it (M4: signed with its key).
+    /// The device that wrote it, and signed it.
     pub origin: DeviceId,
     /// The log it belongs to: the origin's replica id, random per index, so a
     /// device whose index was reset starts a new log instead of reusing seqs.
@@ -97,21 +96,41 @@ pub struct Envelope {
     pub replica: crate::ShortId,
     /// Per-replica, strictly increasing from 1.
     pub seq: u64,
+    /// Which folder key encrypted it (docs/06, "Revocation and key rotation").
+    pub epoch: u32,
+    /// `nonce || XChaCha20-Poly1305(record key, padded record)`.
     pub payload: Vec<u8>,
+    /// Ed25519 by `origin` over all of the above.
     pub signature: Vec<u8>,
 }
 
 impl Envelope {
-    pub fn seal(folder: FolderId, origin: DeviceId, replica: crate::ShortId, seq: u64, record: &Record) -> Envelope {
-        Envelope { folder, origin, replica, seq, payload: record.to_bytes(), signature: Vec::new() }
-    }
-
-    pub fn open(&self) -> Result<Record, postcard::Error> {
-        Record::from_bytes(&self.payload)
-    }
-
     pub fn to_bytes(&self) -> Vec<u8> {
         postcard::to_stdvec(self).expect("serializing an envelope can't fail")
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, postcard::Error> {
+        postcard::from_bytes(b)
+    }
+}
+
+/// One entry of a folder's membership list (docs/06, "Membership"): `device` is a
+/// member with `role`, added by `added_by`, who signs the entry. The folder's first
+/// entry is its creator adding itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberEntry {
+    pub folder: FolderId,
+    pub device: DeviceId,
+    pub name: String,
+    pub role: crate::wire::Role,
+    pub added_by: DeviceId,
+    pub at_ns: i64,
+    pub signature: Vec<u8>,
+}
+
+impl MemberEntry {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("serializing a member entry can't fail")
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, postcard::Error> {
@@ -211,11 +230,8 @@ mod tests {
     }
 
     #[test]
-    fn envelope_roundtrip() {
+    fn record_roundtrip() {
         let r = sample();
-        let e = Envelope::seal(FolderId([3; 16]), DeviceId([4; 32]), ShortId(9), 7, &r);
-        let back = Envelope::from_bytes(&e.to_bytes()).unwrap();
-        assert_eq!(back, e);
-        assert_eq!(back.open().unwrap(), r);
+        assert_eq!(Record::from_bytes(&r.to_bytes()).unwrap(), r);
     }
 }

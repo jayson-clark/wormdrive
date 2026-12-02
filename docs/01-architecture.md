@@ -65,7 +65,7 @@ crates/
   wormdrive-index/    # SQLite-backed local index + log storage
   wormdrive-scan/     # ignore-pruned parallel walk; stat compare, hash + chunk, index commit
   wormdrive-chunk/    # FastCDC chunking + BLAKE3 hashing
-  wormdrive-crypto/   # key hierarchy, AEAD, signing, pairing (SPAKE2)
+  wormdrive-crypto/   # key hierarchy, AEAD, signing, membership, pairing (SPAKE2), recovery kit
   wormdrive-net/      # iroh endpoint, wire protocol, peer sessions
   wormdrive-sync/     # sync engine: log exchange, reconciliation, conflict handling, applier
   wormdrive-git/      # git-aware .git handling
@@ -97,7 +97,8 @@ Each crate should be testable on its own. In particular, `wormdrive-sync` must r
 
 - **Inside the synced folder:** only things the user owns: their files, `.wormignore`, `.gitignore`. wormdrive puts **no** hidden metadata directory in the tree, apart from short-lived temp files during writes (see [04](04-sync-model.md#applying-remote-changes)).
 - **Per-device state:** `$XDG_DATA_HOME/wormdrive/` (Linux), `~/Library/Application Support/wormdrive/` (macOS), `%LOCALAPPDATA%\wormdrive\` (Windows):
-  - `device.key`: device identity key (OS keychain where available)
-  - `folders/<FolderId>/index.db`: index and logs
+  - `device.key`: device identity key (mode 0600; the OS keychain is planned, see [06](06-security.md#keys))
+  - `keys/<FolderId>`: the folder's keys, one per epoch (mode 0600)
+  - `folders/<FolderId>/index.db`: index, logs and membership list
   - `folders/<FolderId>/trash/`: versions replaced or deleted by sync
-- **Config:** `$XDG_CONFIG_HOME/wormdrive/config.toml`: folders, peers, global ignore rules.
+- **Config:** `$XDG_CONFIG_HOME/wormdrive/config.toml`: folders (id, membership root, path), an address book of devices, global ignore rules. No secrets.

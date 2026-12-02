@@ -14,9 +14,9 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, params};
 use wormdrive_chunk::{ChunkRef, ContentHash};
 use wormdrive_core::wire::Frontier;
-use wormdrive_core::{DeviceId, Envelope, FileKind, ShortId, VersionVector};
+use wormdrive_core::{DeviceId, Envelope, FileKind, MemberEntry, Record, ShortId, VersionVector};
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -220,6 +220,15 @@ CREATE TABLE IF NOT EXISTS held (
 ) WITHOUT ROWID;
 "#;
 
+/// Added in schema 4 (M4): the decrypted record beside each (sealed) log entry, so
+/// local reads need no key; the folder's membership list.
+const SCHEMA_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS members (
+  device_id BLOB PRIMARY KEY,
+  entry     BLOB NOT NULL
+) WITHOUT ROWID;
+"#;
+
 /// A version of a file kept in the folder's trash (docs/04, "Trash and version
 /// history").
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,9 +337,11 @@ impl Index {
         conn.execute_batch(SCHEMA)?;
         let idx = Index { conn };
         match idx.meta_i64("schema_version")? {
-            None | Some(1) | Some(2) => {
+            None | Some(1) | Some(2) | Some(3) => {
                 // Schema 1 (M0/M1) only lacks the sync tables; `author` is new too.
-                // Schema 2 (M2) lacks the M3 tables. All of it is additive.
+                // Schema 2 (M2) lacks the M3 tables, 3 the M4 ones. All of it is
+                // additive. (Folders from before M4 are set up again anyway: their
+                // logs hold unsigned entries no peer would accept.)
                 idx.conn.execute_batch(SCHEMA_V2)?;
                 idx.ensure_column("author", "INTEGER")?;
                 idx.conn.execute_batch(SCHEMA_V3)?;
@@ -340,6 +351,12 @@ impl Index {
             Some(found) => return Err(Error::SchemaVersion { found }),
         }
         idx.ensure_column("ctime_ns", "INTEGER NOT NULL DEFAULT 0")?;
+        idx.conn.execute_batch(SCHEMA_V4)?;
+        let has_record: bool =
+            idx.conn.prepare("SELECT 1 FROM pragma_table_info('log') WHERE name = 'record'")?.exists([])?;
+        if !has_record {
+            idx.conn.execute_batch("ALTER TABLE log ADD COLUMN record BLOB")?;
+        }
         Ok(idx)
     }
 
@@ -369,10 +386,10 @@ impl Index {
         Ok(self.meta(key)?.and_then(|v| v.try_into().ok()).map(i64::from_le_bytes))
     }
 
-    /// The folder key that chunk ids are derived from.
-    ///
-    /// Placeholder until the key hierarchy exists (M4): a random key created on
-    /// first use and kept in this index, so chunk ids are stable across scans.
+    /// The key chunk ids are derived from, for indexes of folders that aren't
+    /// synced (`worm scan` / `worm watch` on any directory, tests): a random key
+    /// created on first use and kept in this index, so chunk ids are stable across
+    /// scans. Synced folders use the folder's chunk-id key (docs/06, "Keys").
     pub fn dev_folder_key(&self) -> Result<[u8; 32]> {
         if let Some(k) = self.meta("dev_folder_key")?.and_then(|v| <[u8; 32]>::try_from(v).ok()) {
             return Ok(k);
@@ -555,6 +572,27 @@ impl Index {
         let mut stmt = self.conn.prepare_cached("SELECT envelope FROM log WHERE origin_dev = ?1 AND seq = ?2")?;
         let b: Option<Vec<u8>> = stmt.query_row(params![origin.0 as i64, seq as i64], |r| r.get(0)).optional()?;
         Ok(b.and_then(|b| Envelope::from_bytes(&b).ok()))
+    }
+
+    /// The decrypted record of a log entry.
+    pub fn log_record(&self, origin: ShortId, seq: u64) -> Result<Option<Record>> {
+        let mut stmt = self.conn.prepare_cached("SELECT record FROM log WHERE origin_dev = ?1 AND seq = ?2")?;
+        let b: Option<Option<Vec<u8>>> =
+            stmt.query_row(params![origin.0 as i64, seq as i64], |r| r.get(0)).optional()?;
+        Ok(b.flatten().and_then(|b| Record::from_bytes(&b).ok()))
+    }
+
+    /// The folder's membership entries.
+    pub fn members(&self) -> Result<Vec<MemberEntry>> {
+        let mut stmt = self.conn.prepare_cached("SELECT entry FROM members ORDER BY device_id")?;
+        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for b in rows {
+            if let Ok(e) = MemberEntry::from_bytes(&b?) {
+                out.push(e);
+            }
+        }
+        Ok(out)
     }
 
     pub fn log_has(&self, origin: ShortId, seq: u64) -> Result<bool> {
@@ -810,13 +848,25 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// Store a log entry. Returns false if it was already there.
-    pub fn log_insert(&mut self, origin: ShortId, seq: u64, env: &Envelope) -> Result<bool> {
+    /// Store a log entry and its decrypted record. Returns false if it was already
+    /// there.
+    pub fn log_insert(&mut self, origin: ShortId, seq: u64, env: &Envelope, record: &Record) -> Result<bool> {
         let n = self
             .tx
-            .prepare_cached("INSERT OR IGNORE INTO log (origin_dev, seq, envelope) VALUES (?1, ?2, ?3)")?
-            .execute(params![origin.0 as i64, seq as i64, env.to_bytes()])?;
+            .prepare_cached("INSERT OR IGNORE INTO log (origin_dev, seq, envelope, record) VALUES (?1, ?2, ?3, ?4)")?
+            .execute(params![origin.0 as i64, seq as i64, env.to_bytes(), record.to_bytes()])?;
         Ok(n > 0)
+    }
+
+    /// Store a membership entry (replacing the device's previous one).
+    pub fn member_put(&mut self, e: &MemberEntry) -> Result<()> {
+        self.tx
+            .prepare_cached(
+                "INSERT INTO members (device_id, entry) VALUES (?1, ?2)
+                 ON CONFLICT(device_id) DO UPDATE SET entry = excluded.entry",
+            )?
+            .execute(params![&e.device.0[..], e.to_bytes()])?;
+        Ok(())
     }
 
     pub fn set_frontier(&mut self, origin: ShortId, seq: u64) -> Result<()> {

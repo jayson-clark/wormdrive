@@ -1,3 +1,44 @@
-//! Key hierarchy, AEAD envelopes, signatures and SPAKE2 pairing (M4).
+//! wormdrive's cryptography (docs/06-security.md): device and folder keys, sealed
+//! and signed record envelopes, sealed chunks, the membership list, pairing with a
+//! short code (SPAKE2), and the recovery kit.
 //!
-//! Placeholder: implemented in a later milestone (see docs/08-roadmap.md).
+//! Only standard constructions from audited crates: Ed25519 (ed25519-dalek),
+//! XChaCha20-Poly1305, HKDF-SHA256, keyed BLAKE3, SPAKE2 and Argon2id (RustCrypto).
+//! Every signature, KDF and AEAD input carries a `wormdrive/v1/…` domain string.
+
+mod keys;
+pub mod members;
+pub mod pair;
+pub mod recovery;
+
+pub use keys::{DeviceKey, FolderKey, FolderKeys, PAD, verify};
+pub use members::{Membership, sign_member, verify_member};
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum CryptoError {
+    #[error("bad signature")]
+    BadSignature,
+    #[error("decryption failed (wrong key, or the data was altered)")]
+    Decrypt,
+    #[error("malformed data")]
+    Malformed,
+    #[error("no key for epoch {0}")]
+    UnknownEpoch(u32),
+    #[error("no folder key")]
+    NoKey,
+    #[error("envelope belongs to another folder")]
+    WrongFolder,
+    #[error("chunk content doesn't match its id")]
+    ChunkMismatch,
+}
+
+/// Random bytes from the OS.
+pub(crate) fn random(b: &mut [u8]) {
+    wormdrive_core::ids::getrandom_fill(b);
+}
+
+/// Constant-time equality for MACs and ids.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    use subtle::ConstantTimeEq;
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}

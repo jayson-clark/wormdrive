@@ -10,7 +10,7 @@ pub mod wire;
 
 pub use ids::{DeviceId, FolderId, ShortId};
 pub use path::{RelPath, RelPathError};
-pub use record::{Envelope, Record, conflict_copy_path, is_conflict_copy};
+pub use record::{Envelope, MemberEntry, Record, conflict_copy_path, is_conflict_copy};
 pub use vv::{Causal, VersionVector};
 
 /// What a path is on disk (or was, for tombstones).

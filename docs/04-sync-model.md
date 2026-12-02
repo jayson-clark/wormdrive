@@ -34,16 +34,18 @@ struct Envelope {
     origin: DeviceId,           // plaintext: the writing device (signs the envelope)
     replica: ShortId,           // plaintext: the log it belongs to (see below)
     seq: u64,                   // plaintext: per-replica, strictly increasing
-    ciphertext: Vec<u8>,        // AEAD(record_key, postcard(Record)), AAD = (folder, origin, seq)
-    signature: [u8; 64],        // Ed25519 by origin over everything above
+    epoch: u32,                 // plaintext: which folder key encrypted it
+    payload: Vec<u8>,           // nonce || AEAD(record_key, padded postcard(Record)),
+                                //   AAD = (folder, origin, replica, seq, epoch)
+    signature: Vec<u8>,         // Ed25519 (64 bytes) by origin over everything above
 }
 ```
 
-Blind peers can verify signatures (they know the devices' public keys) but can't read records. Details in [06](06-security.md).
+Blind peers can verify signatures (they know the devices' public keys) but can't read records. A trusted device accepts an entry only from a trusted member of the folder ([06](06-security.md#membership)), with a valid signature, that decrypts. It stores the envelope (to forward as-is) and the decrypted record beside it, so local reads need no key. Details in [06](06-security.md).
 
 ## Version vectors
 
-Logs and version vectors are keyed by **replica**: a random `u32` short id that a device picks when it creates its index for a folder, and keeps in that index. A device has one replica per folder, unless it loses its index (reinstall, corruption, `rm -rf` of the data dir). It then comes back as a **new replica** with the same `DeviceId`. Its old log stays valid history under the old id, and it never reuses a seq that peers have already seen. (Keying by `DeviceId` instead would make a reset device restart at seq 1, and peers would drop its new entries as duplicates.) A replica belongs to exactly one device: an entry whose replica is already known for a different device is rejected (M4: by signature). Names shown to the user come from the device, so `{laptop: 7, desktop: 3}` stands for two replica ids.
+Logs and version vectors are keyed by **replica**: a random `u32` short id that a device picks when it creates its index for a folder, and keeps in that index. A device has one replica per folder, unless it loses its index (reinstall, corruption, `rm -rf` of the data dir). It then comes back as a **new replica** with the same `DeviceId`. Its old log stays valid history under the old id, and it never reuses a seq that peers have already seen. (Keying by `DeviceId` instead would make a reset device restart at seq 1, and peers would drop its new entries as duplicates.) A replica belongs to exactly one device: an entry whose replica is already known for a different device is rejected, and the signature proves which device wrote it. Names shown to the user come from the device, so `{laptop: 7, desktop: 3}` stands for two replica ids.
 
 - **Local change** to a path: `vv = current_vv(path)`, then `vv[my replica] = max(vv[my replica] + 1, seq)`, where `seq` is the new log entry's seq. The counter is the entry's seq (a *dot*), so it's unique per replica and always grows.
 - **Received record `R`** for a path whose current version is `L`:

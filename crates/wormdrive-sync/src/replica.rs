@@ -8,12 +8,17 @@
 //! [`Replica::commit`], which records the new state and publishes resolutions.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use rayon::prelude::*;
 
 use wormdrive_chunk::ChunkRef;
 use wormdrive_core::wire::Frontier;
 use wormdrive_core::{
-    Causal, DeviceId, Envelope, FileKind, FolderId, Record, ShortId, VersionVector, conflict_copy_path, now_ns,
+    Causal, DeviceId, Envelope, FileKind, FolderId, MemberEntry, Record, ShortId, VersionVector, conflict_copy_path,
+    now_ns,
 };
+use wormdrive_crypto::{DeviceKey, FolderKeys, Membership};
 use wormdrive_index::{FileRow, Index, LocalState, SyncState};
 
 use crate::Error;
@@ -86,16 +91,38 @@ pub enum Outcome {
 }
 
 /// Counters for one [`Replica::receive`].
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Received {
     pub new: usize,
     pub duplicate: usize,
+    /// Failed a check: bad signature, didn't decrypt, malformed.
     pub invalid: usize,
+    /// From a device that isn't (yet) a trusted member here. Asked for again once
+    /// the membership list grows.
+    pub unknown: usize,
+    /// Log keys of the entries counted as invalid or unknown: the sender's view of
+    /// what we hold mustn't advance over them.
+    pub rejected: Vec<LogKey>,
+    /// Membership entries that were new.
+    pub members: usize,
+}
+
+/// What a replica needs to write and read its folder's log.
+#[derive(Clone)]
+pub struct Crypto {
+    pub keys: Arc<FolderKeys>,
+    /// This device's identity key: signs our log entries.
+    pub signer: DeviceKey,
+    /// The folder's membership root (docs/06, "Membership").
+    pub root: DeviceId,
 }
 
 pub struct Replica {
     folder: FolderId,
     me: DeviceId,
+    keys: Arc<FolderKeys>,
+    signer: DeviceKey,
+    members: Membership,
     /// Our replica id: the key of our log and of our counter in version vectors.
     my_short: ShortId,
     frontier: Frontier,
@@ -110,21 +137,17 @@ const REPLICA_META: &str = "replica_id";
 
 impl Replica {
     /// Open the folder's replica. A new index gets a new random replica id.
-    pub fn open(idx: &mut Index, folder: FolderId, me: DeviceId, name: &str) -> Result<Replica, Error> {
+    pub fn open(idx: &mut Index, crypto: Crypto, name: &str) -> Result<Replica, Error> {
         let mut b = [0u8; 4];
         wormdrive_core::ids::getrandom_fill(&mut b);
-        Replica::open_seeded(idx, folder, me, name, ShortId(u32::from_be_bytes(b)))
+        Replica::open_seeded(idx, crypto, name, ShortId(u32::from_be_bytes(b)))
     }
 
     /// [`Replica::open`], with the id to use if the index has none yet
     /// (deterministic simulations).
-    pub fn open_seeded(
-        idx: &mut Index,
-        folder: FolderId,
-        me: DeviceId,
-        name: &str,
-        fresh: ShortId,
-    ) -> Result<Replica, Error> {
+    pub fn open_seeded(idx: &mut Index, crypto: Crypto, name: &str, fresh: ShortId) -> Result<Replica, Error> {
+        let folder = crypto.keys.folder();
+        let me = crypto.signer.id();
         let rows = idx.devices()?;
         let my_short = match idx.meta(REPLICA_META)?.and_then(|v| <[u8; 4]>::try_from(v).ok()) {
             Some(b) => ShortId(u32::from_be_bytes(b)),
@@ -150,8 +173,54 @@ impl Replica {
             }
         }
         dev_names.insert(me, name.to_string());
+        let mut members = Membership::new(folder, crypto.root);
+        members.add(idx.members()?);
+        // Names from the membership list are the same on every device, so conflict
+        // copies get the same names everywhere.
+        for m in members.entries() {
+            dev_names.insert(m.device, m.name.clone());
+        }
         let frontier = idx.frontier()?;
-        Ok(Replica { folder, me, my_short, frontier, devices, dev_names, next_batch: now_ns() as u64 })
+        Ok(Replica {
+            folder,
+            me,
+            keys: crypto.keys,
+            signer: crypto.signer,
+            members,
+            my_short,
+            frontier,
+            devices,
+            dev_names,
+            next_batch: now_ns() as u64,
+        })
+    }
+
+    pub fn members(&self) -> &Membership {
+        &self.members
+    }
+
+    pub fn keys(&self) -> &Arc<FolderKeys> {
+        &self.keys
+    }
+
+    /// Add membership entries (received, or written by `worm pair`). Returns the
+    /// ones that changed the list; they're stored.
+    pub fn add_members(&mut self, idx: &mut Index, entries: Vec<MemberEntry>) -> Result<Vec<MemberEntry>, Error> {
+        let changed = self.members.add(entries);
+        if changed.is_empty() {
+            return Ok(changed);
+        }
+        idx.write(|w| {
+            for e in &changed {
+                w.member_put(e)?;
+                w.name_device(&e.device, &e.name)?;
+            }
+            Ok(())
+        })?;
+        for e in &changed {
+            self.dev_names.insert(e.device, e.name.clone());
+        }
+        Ok(changed)
     }
 
     pub fn folder(&self) -> FolderId {
@@ -249,44 +318,69 @@ impl Replica {
     fn append(&mut self, tx: &wormdrive_index::Tx<'_>, r: &mut Record) -> Result<Envelope, Error> {
         let seq = self.frontier.get(&self.my_short).copied().unwrap_or(0) + 1;
         r.version.advance(self.my_short, seq);
-        let env = Envelope::seal(self.folder, self.me, self.my_short, seq, r);
-        tx.w().log_insert(self.my_short, seq, &env)?;
+        let env = self.keys.seal_record(&self.signer, self.my_short, seq, r);
+        tx.w().log_insert(self.my_short, seq, &env, r)?;
         tx.w().set_frontier(self.my_short, seq)?;
         self.frontier.insert(self.my_short, seq);
         Ok(env)
     }
 
     /// Store received log entries and fold their records into the pending set.
-    /// Returns the entries that were new to us (to forward to other peers).
+    /// Each entry must come from a trusted member, carry its signature, and decrypt
+    /// under the folder key (docs/06). Returns the entries that were new to us (to
+    /// forward to other peers).
     pub fn receive(&mut self, idx: &mut Index, envs: Vec<Envelope>) -> Result<(Vec<Envelope>, Received), Error> {
         let mut stats = Received::default();
-        let mut new = Vec::new();
-        let tx = idx.tx()?;
-        let mut seen_devices: HashSet<ShortId> = HashSet::new();
+        let mut candidates = Vec::new();
         for env in envs {
             let origin = env.replica;
-            // A replica belongs to one device (M4: checked by signature).
+            // A replica belongs to one device.
             if env.folder != self.folder || env.seq == 0 || self.devices.get(&origin).is_some_and(|d| *d != env.origin)
             {
                 stats.invalid += 1;
+                stats.rejected.push((origin, env.seq));
                 continue;
             }
-            if origin == self.my_short || tx.log_has(origin, env.seq)? {
+            if origin == self.my_short || idx.log_has(origin, env.seq)? {
                 stats.duplicate += 1;
                 continue;
             }
-            let Ok(record) = env.open() else {
-                stats.invalid += 1;
-                continue;
-            };
-            if wormdrive_core::RelPath::new(&record.path)
-                .map(|p| p.as_str() != record.path || p.is_root())
-                .unwrap_or(true)
-            {
-                stats.invalid += 1;
+            if !self.members.is_trusted(&env.origin) {
+                stats.unknown += 1;
+                stats.rejected.push((origin, env.seq));
                 continue;
             }
-            tx.w().log_insert(origin, env.seq, &env)?;
+            candidates.push(env);
+        }
+        // Signature checks and decryption, in parallel for bulk syncs.
+        let keys = &self.keys;
+        let opened: Vec<Option<Record>> = if candidates.len() > 8 {
+            candidates.par_iter().map(|e| keys.open_record(e).ok()).collect()
+        } else {
+            candidates.iter().map(|e| keys.open_record(e).ok()).collect()
+        };
+        let mut new = Vec::new();
+        let tx = idx.tx()?;
+        let mut seen_devices: HashSet<ShortId> = HashSet::new();
+        for (env, record) in candidates.into_iter().zip(opened) {
+            let origin = env.replica;
+            let valid_path =
+                |r: &Record| wormdrive_core::RelPath::new(&r.path).is_ok_and(|p| p.as_str() == r.path && !p.is_root());
+            let Some(record) = record.filter(valid_path) else {
+                stats.invalid += 1;
+                stats.rejected.push((origin, env.seq));
+                continue;
+            };
+            // The same replica claimed by two devices within one batch.
+            if self.devices.get(&origin).is_some_and(|d| *d != env.origin) {
+                stats.invalid += 1;
+                stats.rejected.push((origin, env.seq));
+                continue;
+            }
+            if !tx.w().log_insert(origin, env.seq, &env, &record)? {
+                stats.duplicate += 1;
+                continue;
+            }
             if seen_devices.insert(origin) && !self.devices.contains_key(&origin) {
                 tx.w().upsert_device(origin, &env.origin, self.dev_names.get(&env.origin).map(String::as_str))?;
                 self.devices.insert(origin, env.origin);
@@ -394,7 +488,7 @@ impl Replica {
         // Pending records not already covered by what we have.
         let mut live: Vec<(LogKey, Record)> = Vec::new();
         for key in idx.pending_for(path)? {
-            let rec = idx.log_get(key.0, key.1)?.and_then(|e| e.open().ok());
+            let rec = idx.log_record(key.0, key.1)?;
             match rec {
                 Some(r) if !r.version.le(&cur_version) => live.push((key, r)),
                 _ => drop.push((path.to_string(), key)),
@@ -658,7 +752,7 @@ fn fold(tx: &wormdrive_index::Tx<'_>, r: &Record, key: LogKey) -> Result<(), Err
         return Ok(());
     }
     for k in tx.pending_for(&r.path)? {
-        let Some(p) = tx.log_get(k.0, k.1)?.and_then(|e| e.open().ok()) else {
+        let Some(p) = tx.log_record(k.0, k.1)? else {
             tx.w().pending_remove(&r.path, k.0, k.1)?;
             continue;
         };
@@ -675,7 +769,7 @@ fn fold(tx: &wormdrive_index::Tx<'_>, r: &Record, key: LogKey) -> Result<(), Err
 /// Drop pending records for `path` that `version` covers.
 fn remove_dominated(tx: &wormdrive_index::Tx<'_>, path: &str, version: &VersionVector) -> Result<(), Error> {
     for k in tx.pending_for(path)? {
-        let covered = tx.log_get(k.0, k.1)?.and_then(|e| e.open().ok()).is_none_or(|p| p.version.le(version));
+        let covered = tx.log_record(k.0, k.1)?.is_none_or(|p| p.version.le(version));
         if covered {
             tx.w().pending_remove(path, k.0, k.1)?;
         }

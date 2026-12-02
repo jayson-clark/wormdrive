@@ -1,6 +1,7 @@
 //! `worm`: the wormdrive command-line tool.
 
 mod fmt;
+mod pair;
 
 use std::path::{Component, Path, PathBuf};
 
@@ -11,7 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use wormdrive_chunk::ChunkKey;
 use wormdrive_core::config::{self, Config, FolderConfig, PeerEntry};
-use wormdrive_core::{DeviceId, FolderId, RelPath};
+use wormdrive_core::{DeviceId, RelPath};
 
 use wormdrive_ignore::{Check, Decision, GitMode, IgnoreConfig, IgnoreEngine, IgnoreTree};
 use wormdrive_index::Index;
@@ -82,7 +83,45 @@ enum Cmd {
     /// Manage synced folders.
     #[command(subcommand)]
     Folder(FolderCmd),
-    /// Manage peers (M2: configured by hand; pairing comes in M4).
+    /// Let a new device join this device's folders: shows a one-time code to type
+    /// into `worm join` on the other device.
+    Pair {
+        /// Only share these folders (default: all).
+        #[arg(long = "folder")]
+        folders: Vec<PathBuf>,
+        /// Show a copy-paste token with a full-strength secret and this device's
+        /// addresses, instead of a short code.
+        #[arg(long)]
+        token: bool,
+        /// Like --token, also shown as a QR code.
+        #[arg(long)]
+        qr: bool,
+        /// TCP port to wait on (default: the device's port, 7464).
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Join the folders of another device, with the code `worm pair` shows there.
+    Join {
+        /// `7-word-word-word`, or a `wd1:` token.
+        code: String,
+        /// The other device: `host`, `host:port` or an IP (LAN, tailnet, …). Not
+        /// needed with a token.
+        #[arg(long)]
+        from: Option<String>,
+        /// Where to put the folder (default: the same path as on the other device,
+        /// relative to the home directory).
+        #[arg(long)]
+        to: Option<PathBuf>,
+    },
+    /// Write a recovery kit: every folder key, encrypted under a new 24-word phrase.
+    RecoveryKit {
+        /// Where to write the kit (default: `wormdrive-recovery-<date>.kit` here).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Restore folder keys from a recovery kit (asks for the phrase).
+    Recover { kit: PathBuf },
+    /// The address book: names and addresses of devices. Trust comes from pairing.
     #[command(subcommand)]
     Peer(PeerCmd),
     /// Show sync state of each folder (reads the index; the daemon may be running).
@@ -124,14 +163,6 @@ enum FolderCmd {
         #[arg(long)]
         git: Option<String>,
     },
-    /// Add a folder created on another device (`worm folder create` prints the token).
-    Join {
-        dir: PathBuf,
-        token: String,
-        /// Whether .git directories sync: `sync` (default) or `ignore`.
-        #[arg(long)]
-        git: Option<String>,
-    },
     /// List folders.
     List,
     /// Stop syncing a folder on this device (files are left alone).
@@ -140,7 +171,7 @@ enum FolderCmd {
 
 #[derive(Subcommand)]
 enum PeerCmd {
-    /// Add (or update) a peer by its device id.
+    /// Add (or update) a device's addresses. It must still be paired to sync.
     Add {
         name: String,
         id: String,
@@ -205,6 +236,10 @@ fn main() {
         Cmd::Id => cmd_id(),
         Cmd::Folder(c) => cmd_folder(c),
         Cmd::Peer(c) => cmd_peer(c),
+        Cmd::Pair { folders, token, qr, port } => pair::pair(&folders, token, qr, port),
+        Cmd::Join { code, from, to } => pair::join(&code, from.as_deref(), to.as_deref()),
+        Cmd::RecoveryKit { out } => pair::recovery_kit(out.as_deref()),
+        Cmd::Recover { kit } => pair::recover(&kit),
         Cmd::Status { verbose } => cmd_status(verbose),
         Cmd::Restore { path, at, list, to } => cmd_restore(&path, at.as_deref(), list, to.as_deref()),
         Cmd::Ignore { path } => cmd_ignore(&path),
@@ -231,7 +266,10 @@ fn open_index(root: &Path, explicit: Option<PathBuf>) -> Result<(Index, PathBuf,
     }
     let index = Index::open(&index_path).with_context(|| format!("opening index {}", index_path.display()))?;
     let key = match registered.filter(|_| explicit.is_none()) {
-        Some(f) => ChunkKey::derive(&f.folder_key()?),
+        Some(f) => {
+            let id = f.folder_id()?;
+            wormdrive_crypto::FolderKeys::new(id, &config::load_folder_keys(&id)?)?.chunk_key()
+        }
         None => ChunkKey::derive(&index.dev_folder_key()?),
     };
     Ok((index, index_path, key))
@@ -779,10 +817,7 @@ fn cmd_id() -> Result<()> {
     let cfg = Config::load(&config::config_path()?)?;
     let id = device_id()?;
     println!("{id}");
-    eprintln!(
-        "\nThis is {}. On another device: worm peer add {} {id} [--addr <this host>:{}]",
-        cfg.device.name, cfg.device.name, cfg.device.port
-    );
+    eprintln!("\nThis is {}. To sync with another device: `worm pair` here, `worm join` there.", cfg.device.name);
     Ok(())
 }
 
@@ -792,34 +827,7 @@ fn cmd_folder(c: FolderCmd) -> Result<()> {
     match c {
         FolderCmd::Create { dir, git } => {
             check_git_mode(git.as_deref())?;
-            let root = canonical_dir(&dir)?;
-            if cfg.folder_for(&root).is_some() {
-                bail!("{} is already a folder", tilde(&root));
-            }
-            let id = FolderId::random();
-            let mut key = [0u8; 32];
-            wormdrive_core::ids::getrandom_fill(&mut key);
-            let key = wormdrive_core::ids::hex(&key);
-            cfg.folders.push(FolderConfig { id: id.to_hex(), key: key.clone(), path: root.clone(), git });
-            cfg.save(&path)?;
-            println!("Syncing {} as folder {}.", tilde(&root), &id.to_hex()[..8]);
-            println!("\nTo add it on another device (the token holds the folder key: keep it private):");
-            println!("  worm folder join <dir> {}:{key}", id.to_hex());
-            println!("\nThen restart wormdrived on both.");
-        }
-        FolderCmd::Join { dir, token, git } => {
-            check_git_mode(git.as_deref())?;
-            let (id, key) = token.split_once(':').context("token should look like <folder id>:<key>")?;
-            let fid: FolderId = id.parse().map_err(|_| anyhow::anyhow!("bad folder id in token"))?;
-            wormdrive_core::ids::parse_hex::<32>(key).map_err(|_| anyhow::anyhow!("bad key in token"))?;
-            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-            let root = canonical_dir(&dir)?;
-            if cfg.folders.iter().any(|f| f.id == fid.to_hex()) {
-                bail!("folder {} is already set up here", &fid.to_hex()[..8]);
-            }
-            cfg.folders.push(FolderConfig { id: fid.to_hex(), key: key.to_string(), path: root.clone(), git });
-            cfg.save(&path)?;
-            println!("Syncing {} as folder {}. Restart wormdrived to start.", tilde(&root), &fid.to_hex()[..8]);
+            return pair::create_folder(&dir, git);
         }
         FolderCmd::List => {
             for f in &cfg.folders {
@@ -858,14 +866,14 @@ fn cmd_peer(c: PeerCmd) -> Result<()> {
             cfg.peers.retain(|p| p.name != name && p.id != id.to_hex());
             cfg.peers.push(PeerEntry { name: name.clone(), id: id.to_hex(), addrs });
             cfg.save(&path)?;
-            println!("Added peer {name}. Restart wormdrived to connect.");
+            println!("Saved addresses for {name}. (It syncs only once paired: `worm pair` / `worm join`.)");
         }
         PeerCmd::List => {
             for p in &cfg.peers {
                 println!("{:<16} {}  {}", p.name, p.id, p.addrs.join(", "));
             }
             if cfg.peers.is_empty() {
-                println!("No peers. Add one with `worm peer add <name> <id>`.");
+                println!("No known devices. Pair one with `worm pair` / `worm join`.");
             }
         }
         PeerCmd::Remove { name } => {
@@ -901,6 +909,19 @@ fn cmd_status(verbose: bool) -> Result<()> {
             num(s.symlinks),
             bytes(s.bytes)
         );
+        if let Ok(root) = f.root_device() {
+            let mut m = wormdrive_crypto::Membership::new(id, root);
+            m.add(idx.members().unwrap_or_default());
+            let me = device_id()?;
+            let mut names: Vec<String> = m
+                .entries()
+                .map(|e| if e.device == me { format!("{} (this device)", e.name) } else { e.name.clone() })
+                .collect();
+            names.sort();
+            println!("  members   {}", names.join(", "));
+        } else {
+            println!("  set up before pairing existed (M4): `worm folder remove` it and set it up again");
+        }
         let names: std::collections::HashMap<_, _> =
             idx.devices()?.into_iter().map(|(s, _, n)| (s, n.unwrap_or_else(|| s.to_string()))).collect();
         let frontier = idx.frontier()?;
@@ -934,7 +955,11 @@ fn cmd_status(verbose: bool) -> Result<()> {
         if let Ok(held) = idx.held() {
             let holding: Vec<_> = held.iter().filter(|h| !h.allowed).collect();
             if !holding.is_empty() {
-                println!("  held      {} director{} not syncing (big-directory guard):", holding.len(), if holding.len() == 1 { "y" } else { "ies" });
+                println!(
+                    "  held      {} director{} not syncing (big-directory guard):",
+                    holding.len(),
+                    if holding.len() == 1 { "y" } else { "ies" }
+                );
                 for h in holding {
                     println!(
                         "              {}/  gained {} files ({}): `worm ignore` or `worm allow` it",

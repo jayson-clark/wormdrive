@@ -15,12 +15,12 @@
 //!
 //! [[folder]]
 //! id = "…"                    # FolderId (hex)
-//! key = "…"                   # folder key (hex). M2 placeholder until pairing (M4)
+//! root = "…"                  # DeviceId of the device that created it (membership root)
 //! path = "/Users/me/code"
 //! git = "sync"                # "sync" | "ignore": whether .git directories sync
 //!
-//! [[peer]]
-//! name = "desktop"
+//! [[peer]]                    # address book: names and addresses of known devices.
+//! name = "desktop"            # Trust comes from folder membership (pairing), not from here.
 //! id = "…"                    # DeviceId / iroh EndpointId (hex)
 //! addrs = ["192.168.1.20:7464", "desktop.tail1234.ts.net:7464"]
 //! ```
@@ -104,7 +104,14 @@ impl Default for DeviceConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FolderConfig {
     pub id: String,
-    pub key: String,
+    /// The device that created the folder: its membership list starts there
+    /// (docs/06, "Membership"). Missing in folders set up before M4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    /// Pre-M4 folders kept the folder key here. Keys now live in the keystore
+    /// ([`folder_keys_path`]); a folder with a key here must be set up again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     pub path: PathBuf,
     /// Whether `.git` directories sync (docs/07): "sync" (default) or "ignore".
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -136,8 +143,20 @@ impl FolderConfig {
         self.id.parse().map_err(|_| ConfigError::Invalid(format!("folder id {:?}", self.id)))
     }
 
-    pub fn folder_key(&self) -> Result<[u8; 32], ConfigError> {
-        crate::ids::parse_hex::<32>(&self.key).map_err(|_| ConfigError::Invalid(format!("folder key for {}", self.id)))
+    /// The membership root, or an error explaining that a pre-M4 folder must be set
+    /// up again.
+    pub fn root_device(&self) -> Result<DeviceId, ConfigError> {
+        match &self.root {
+            Some(r) => r.parse().map_err(|_| ConfigError::Invalid(format!("root device {r:?} of folder {}", self.id))),
+            None => Err(ConfigError::Invalid(format!(
+                "folder {} ({}) was set up before pairing existed (M4). Set it up again: on one device \
+                 `worm folder remove <dir>` then `worm folder create <dir>`, and on the others `worm folder remove \
+                 <dir>` then `worm join` with the code from `worm pair`. Files stay where they are; identical \
+                 files merge without transfers",
+                &self.id[..self.id.len().min(8)],
+                self.path.display()
+            ))),
+        }
     }
 
     /// Does `.git` sync in this folder?
@@ -145,7 +164,9 @@ impl FolderConfig {
         match self.git.as_deref() {
             None | Some("sync") => Ok(true),
             Some("ignore") => Ok(false),
-            Some(other) => Err(ConfigError::Invalid(format!("git = {other:?} for {} (use \"sync\" or \"ignore\")", self.id))),
+            Some(other) => {
+                Err(ConfigError::Invalid(format!("git = {other:?} for {} (use \"sync\" or \"ignore\")", self.id)))
+            }
         }
     }
 }
@@ -235,8 +256,63 @@ pub fn folder_dir(id: &FolderId) -> Result<PathBuf, ConfigError> {
     Ok(data_dir()?.join("folders").join(id.to_hex()))
 }
 
+/// A folder's keys, per epoch (`keys/<FolderId>`, mode 0600): one `<epoch> <hex key>`
+/// line each. Kept out of `config.toml` so the config can be shared or shown.
+/// The OS keychain is the planned home for these (docs/06, "Keys").
+pub fn folder_keys_path(id: &FolderId) -> Result<PathBuf, ConfigError> {
+    Ok(data_dir()?.join("keys").join(id.to_hex()))
+}
+
+/// Read a folder's keys: `(epoch, key)`, oldest epoch first.
+pub fn load_folder_keys(id: &FolderId) -> Result<Vec<(u32, [u8; 32])>, ConfigError> {
+    let path = folder_keys_path(id)?;
+    let s = std::fs::read_to_string(&path).map_err(|err| ConfigError::Io { path: path.clone(), err })?;
+    let mut out = Vec::new();
+    for line in s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let (e, k) = line.split_once(' ').ok_or_else(|| ConfigError::Invalid(format!("{}", path.display())))?;
+        let e: u32 = e.parse().map_err(|_| ConfigError::Invalid(format!("{}", path.display())))?;
+        let k = crate::ids::parse_hex::<32>(k).map_err(|_| ConfigError::Invalid(format!("{}", path.display())))?;
+        out.push((e, k));
+    }
+    out.sort_by_key(|(e, _)| *e);
+    if out.is_empty() {
+        return Err(ConfigError::Invalid(format!("{}: no keys", path.display())));
+    }
+    Ok(out)
+}
+
+/// Write a folder's keys (replacing the file atomically, mode 0600).
+pub fn save_folder_keys(id: &FolderId, keys: &[(u32, [u8; 32])]) -> Result<(), ConfigError> {
+    let path = folder_keys_path(id)?;
+    let mut body =
+        String::from("# wormdrive folder keys: <epoch> <key>. Secret: anyone with these can read the folder.\n");
+    for (e, k) in keys {
+        body.push_str(&format!("{e} {}\n", crate::ids::hex(k)));
+    }
+    write_private(&path, body.as_bytes())
+}
+
+/// Write `data` to `path` (mode 0600, via a temp file and rename).
+pub fn write_private(path: &Path, data: &[u8]) -> Result<(), ConfigError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|err| ConfigError::Io { path: d.into(), err })?;
+    }
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|err| ConfigError::Io { path: tmp.clone(), err })?;
+    f.write_all(data).and_then(|_| f.sync_all()).map_err(|err| ConfigError::Io { path: tmp.clone(), err })?;
+    std::fs::rename(&tmp, path).map_err(|err| ConfigError::Io { path: path.into(), err })
+}
+
 /// The device's secret key, created on first use (`device.key`, mode 0600).
-/// M4 moves it into the OS keychain where available.
+/// The OS keychain is the planned home for it (docs/06, "Keys").
 pub fn device_secret() -> Result<[u8; 32], ConfigError> {
     let path = data_dir()?.join("device.key");
     match std::fs::read(&path) {
@@ -290,7 +366,7 @@ mod tests {
             name = "mac"
             [[folder]]
             id = "00112233445566778899aabbccddeeff"
-            key = "0000000000000000000000000000000000000000000000000000000000000001"
+            root = "0000000000000000000000000000000000000000000000000000000000000003"
             path = "/tmp/x"
             [[peer]]
             name = "apt"
@@ -302,7 +378,7 @@ mod tests {
         assert_eq!(c.device.port, 7464);
         assert!(c.device.internet);
         assert_eq!(c.folders[0].folder_id().unwrap().0[0], 0x00);
-        assert_eq!(c.folders[0].folder_key().unwrap()[31], 1);
+        assert_eq!(c.folders[0].root_device().unwrap().0[31], 3);
         assert_eq!(c.peers[0].device_id().unwrap().0[31], 2);
         let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
         assert_eq!(back.peers[0].addrs, vec!["10.0.0.1:7464"]);

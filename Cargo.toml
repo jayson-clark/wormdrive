@@ -17,6 +17,7 @@ wormdrive-scan = { path = "crates/wormdrive-scan" }
 wormdrive-watch = { path = "crates/wormdrive-watch" }
 wormdrive-sync = { path = "crates/wormdrive-sync" }
 wormdrive-net = { path = "crates/wormdrive-net" }
+wormdrive-crypto = { path = "crates/wormdrive-crypto" }
 
 anyhow = "1"
 blake3 = { version = "1.8", features = ["rayon", "mmap"] }

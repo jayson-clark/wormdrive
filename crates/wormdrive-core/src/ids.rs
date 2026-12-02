@@ -9,11 +9,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct DeviceId(pub [u8; 32]);
 
-/// A device's id within a folder, as used in version vectors and log keys.
-///
-/// M2 placeholder: derived from the first four bytes of the [`DeviceId`], so every
-/// device computes the same mapping without coordination. M4 assigns short ids at
-/// pairing and records them in the membership log.
+/// A replica id: a random per-index id that keys a log, its frontier entry and its
+/// counter in version vectors (docs/04, "Version vectors"). Signed envelopes tie
+/// each one to the device that writes it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ShortId(pub u32);
 
@@ -22,10 +20,6 @@ pub struct ShortId(pub u32);
 pub struct FolderId(pub [u8; 16]);
 
 impl DeviceId {
-    pub fn short(&self) -> ShortId {
-        ShortId(u32::from_be_bytes([self.0[0], self.0[1], self.0[2], self.0[3]]))
-    }
-
     pub fn to_hex(&self) -> String {
         hex(&self.0)
     }
@@ -138,7 +132,6 @@ mod tests {
     fn hex_roundtrip() {
         let d = DeviceId([0xab; 32]);
         assert_eq!(d.to_hex().parse::<DeviceId>().unwrap(), d);
-        assert_eq!(d.short(), ShortId(0xabababab));
         assert!("zz".parse::<FolderId>().is_err());
     }
 }

@@ -1,8 +1,11 @@
 //! `wormdrived`: the wormdrive daemon. Syncs every folder in the config with every
 //! configured peer, in the foreground, logging what it does.
 //!
-//! M2: peers are configured by hand (`worm peer add`), records travel as plaintext
-//! inside the QUIC session, and there's no control socket yet.
+//! Peers are the members of our folders (docs/06, "Membership"), added by `worm
+//! pair` / `worm join`; the `[[peer]]` entries in the config are only an address
+//! book. Records are sealed and signed (M4). There's no control socket yet: `worm
+//! pair` writes new members into the folder's index, and each folder thread picks
+//! them up within a couple of seconds.
 
 mod fetch;
 mod folder;
@@ -20,11 +23,13 @@ use anyhow::{Context, Result, bail};
 use wormdrive_chunk::{ChunkId, ChunkKey};
 use wormdrive_core::config::{self, Config};
 use wormdrive_core::{DeviceId, FolderId};
+use wormdrive_crypto::{DeviceKey, FolderKeys};
 use wormdrive_ignore::{GitMode, IgnoreConfig, IgnoreEngine, IgnoreTree};
 use wormdrive_index::Index;
-use wormdrive_net::{ChunkSource, Net, NetConfig, NetEvent, PeerConfig};
+use wormdrive_net::{Access, ChunkSource, Net, NetConfig, NetEvent, PeerConfig};
 use wormdrive_scan::LiveScanner;
 use wormdrive_sync::apply::{Applier, read_chunk};
+use wormdrive_sync::replica::Crypto;
 use wormdrive_sync::{Folder, Replica};
 use wormdrive_watch::{WatchConfig, Watcher};
 
@@ -82,14 +87,45 @@ fn main() {
     }
 }
 
+/// The devices to stay connected to: every member of our folders, at the addresses
+/// in the config's address book.
+pub struct PeerBook {
+    pub access: Arc<Access>,
+    net: Net,
+    rt: tokio::runtime::Handle,
+    me: DeviceId,
+    cfg_path: PathBuf,
+}
+
+impl PeerBook {
+    /// Re-read the address book and the membership lists, and tell the network.
+    pub fn refresh(&self) {
+        let peers = peer_list(&self.access, self.me, &self.cfg_path);
+        let _guard = self.rt.enter();
+        self.net.set_peers(peers);
+    }
+}
+
+fn peer_list(access: &Access, me: DeviceId, cfg_path: &std::path::Path) -> Vec<PeerConfig> {
+    let book = Config::load(cfg_path).map(|c| c.peers).unwrap_or_default();
+    access
+        .devices()
+        .into_iter()
+        .filter(|(d, _)| *d != me)
+        .map(|(id, name)| {
+            let addrs =
+                book.iter().filter(|p| p.device_id().ok() == Some(id)).flat_map(|p| p.addrs.iter().cloned()).collect();
+            PeerConfig { id, name, addrs }
+        })
+        .collect()
+}
+
 /// Is there a git repo at or (shallowly) below `root`?
 fn repo_inside(root: &std::path::Path) -> bool {
     if root.join(".git").is_dir() {
         return true;
     }
-    std::fs::read_dir(root)
-        .map(|rd| rd.flatten().any(|e| e.path().join(".git").is_dir()))
-        .unwrap_or(false)
+    std::fs::read_dir(root).map(|rd| rd.flatten().any(|e| e.path().join(".git").is_dir())).unwrap_or(false)
 }
 
 fn run(verbose: bool) -> Result<()> {
@@ -99,24 +135,52 @@ fn run(verbose: bool) -> Result<()> {
         bail!("no folders in {}; add one with `worm folder create <dir>`", cfg_path.display());
     }
     let secret = config::device_secret()?;
-    let me = DeviceId(*wormdrive_net::iroh::SecretKey::from_bytes(&secret).public().as_bytes());
+    let signer = DeviceKey::from_secret(&secret);
+    let me = signer.id();
     let log = Log::new();
     log.line(&format!("wormdrived: device {} ({me})", cfg.device.name));
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let access = Arc::new(Access::default());
     let mut routes: HashMap<FolderId, Sender<Ev>> = HashMap::new();
     let mut served = HashMap::new();
     let mut starts = Vec::new();
 
     for f in &cfg.folders {
         let id = f.folder_id()?;
-        let key = ChunkKey::derive(&f.folder_key()?);
+        let folder_root = match f.root_device() {
+            Ok(r) => r,
+            Err(e) => {
+                log.line(&format!("wormdrived: skipping {}: {e}", f.path.display()));
+                continue;
+            }
+        };
+        let keys = Arc::new(
+            FolderKeys::new(id, &config::load_folder_keys(&id)?)
+                .with_context(|| format!("keys of folder {}", f.path.display()))?,
+        );
+        let key = keys.chunk_key();
         let root = std::fs::canonicalize(&f.path).with_context(|| format!("folder {}", f.path.display()))?;
         let dir = config::folder_dir(&id)?;
         std::fs::create_dir_all(&dir)?;
         let index_path = dir.join("index.db");
         let mut index = Index::open(&index_path).with_context(|| format!("opening {}", index_path.display()))?;
-        let replica = Replica::open(&mut index, id, me, &cfg.device.name)?;
+        let crypto = Crypto { keys: keys.clone(), signer: signer.clone(), root: folder_root };
+        let replica = Replica::open(&mut index, crypto, &cfg.device.name)?;
+        if !replica.members().is_trusted(&me) {
+            log.line(&format!(
+                "wormdrived: skipping {}: this device isn't in the folder's membership list (index {}). Pair again \
+                 with `worm join`",
+                f.path.display(),
+                index_path.display()
+            ));
+            continue;
+        }
+        access.set_folder(
+            id,
+            keys.current_epoch(),
+            replica.members().entries().map(|m| (m.device, m.role, m.name.clone())),
+        );
         let ro = Arc::new(Mutex::new(Index::open_readonly(&index_path)?));
         let served_bytes = Arc::new(AtomicU64::new(0));
         served.insert(
@@ -134,23 +198,22 @@ fn run(verbose: bool) -> Result<()> {
         starts.push((f.clone(), id, key, root, dir, index, replica, ro, served_bytes, tx, rx));
     }
 
-    let peers: Vec<PeerConfig> = cfg
-        .peers
-        .iter()
-        .map(|p| Ok(PeerConfig { id: p.device_id()?, name: p.name.clone(), addrs: p.addrs.clone() }))
-        .collect::<Result<_>>()?;
+    if starts.is_empty() {
+        bail!("no folders to sync");
+    }
+    let peers = peer_list(&access, me, &cfg_path);
+    let n_peers = peers.len();
     let net_cfg = NetConfig {
         secret,
         name: cfg.device.name.clone(),
         port: cfg.device.port,
         peers,
-        folders: routes.keys().copied().collect(),
         internet: cfg.device.internet,
         mdns: cfg.device.mdns,
     };
     let routes = Arc::new(routes);
     let r2 = routes.clone();
-    let net = rt.block_on(Net::start(net_cfg, Arc::new(Chunks(served)), move |ev| {
+    let net = rt.block_on(Net::start(net_cfg, access.clone(), Arc::new(Chunks(served)), move |ev| {
         let targets: Vec<FolderId> = match &ev {
             NetEvent::Folder { folder, .. } => vec![*folder],
             NetEvent::Connected { folders, .. } => folders.clone(),
@@ -163,10 +226,17 @@ fn run(verbose: bool) -> Result<()> {
         }
     }))?;
     log.line(&format!(
-        "listening on {}; {} peer(s) configured",
+        "listening on {}; {} other member device(s)",
         net.bound().iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", "),
-        cfg.peers.len()
+        n_peers
     ));
+    if !config::data_dir()?.join("recovery-kit-made").exists() {
+        log.line(
+            "note: no recovery kit yet. If every device holding these folders' keys were lost, nothing could \
+             decrypt them. Run `worm recovery-kit` and keep the phrase on paper",
+        );
+    }
+    let book = Arc::new(PeerBook { access: access.clone(), net: net.clone(), rt: rt.handle().clone(), me, cfg_path });
 
     let mut watchers = Vec::new();
     let mut threads = Vec::new();
@@ -183,10 +253,8 @@ fn run(verbose: bool) -> Result<()> {
         let label =
             root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| id.to_hex()[..8].into());
         let git = f.git_sync()?;
-        let rules = IgnoreConfig {
-            git_mode: if git { GitMode::Sync } else { GitMode::Ignore },
-            ..IgnoreConfig::default()
-        };
+        let rules =
+            IgnoreConfig { git_mode: if git { GitMode::Sync } else { GitMode::Ignore }, ..IgnoreConfig::default() };
         let engine = Arc::new(IgnoreEngine::new(&root, rules));
         let tree = Arc::new(IgnoreTree::new(engine));
         let applier = Arc::new(Applier::new(tree.clone(), dir.join("trash")));
@@ -212,6 +280,7 @@ fn run(verbose: bool) -> Result<()> {
             tx.clone(),
             log.clone(),
             opts,
+            book.clone(),
         );
         log.line(&format!(
             "{label}: syncing {} (folder {}){}{}",

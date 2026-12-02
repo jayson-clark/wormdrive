@@ -3,6 +3,12 @@
 //!
 //! The rest of wormdrive sees peers as [`DeviceId`]s and [`NetEvent`]s. iroh's API is
 //! wrapped here, so its changes stay in one crate.
+//!
+//! Who may connect, and for which folders, comes from [`Access`]: each folder's
+//! membership list as the folder threads know it (docs/05, "Authorization"). TLS
+//! already proved the remote's device id; a device that isn't a member of any of our
+//! folders is disconnected, and folder messages and chunk requests count only for
+//! folders where the peer is a member.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -58,8 +64,8 @@ pub struct NetConfig {
     pub name: String,
     /// UDP port; 0 picks a free one. Falls back to a free one if taken.
     pub port: u16,
+    /// Devices to keep connected to ([`Net::set_peers`] changes it).
     pub peers: Vec<PeerConfig>,
-    pub folders: Vec<FolderId>,
     /// Use iroh's public relays and DNS discovery (off: LAN / static addresses only).
     pub internet: bool,
     /// mDNS discovery on the local network.
@@ -87,10 +93,8 @@ pub enum NetEvent {
     Connected {
         peer: DeviceId,
         name: String,
-        /// Folders we both have.
+        /// Folders we both have, and the peer is a member of.
         folders: Vec<FolderId>,
-        /// Device names the peer knows.
-        devices: Vec<(DeviceId, String)>,
     },
     Disconnected {
         peer: DeviceId,
@@ -101,6 +105,67 @@ pub enum NetEvent {
         folder: FolderId,
         msg: FolderMsg,
     },
+}
+
+#[derive(Debug, Clone, Default)]
+struct FolderAccess {
+    epoch: u32,
+    members: HashMap<DeviceId, (Role, String)>,
+}
+
+/// Our folders and their members, shared with the folder threads, which update it
+/// as membership lists change.
+#[derive(Debug, Default)]
+pub struct Access {
+    folders: std::sync::RwLock<HashMap<FolderId, FolderAccess>>,
+}
+
+impl Access {
+    /// Set a folder's members: `(device, role, name)`.
+    pub fn set_folder(
+        &self,
+        folder: FolderId,
+        key_epoch: u32,
+        members: impl IntoIterator<Item = (DeviceId, Role, String)>,
+    ) {
+        let a = FolderAccess { epoch: key_epoch, members: members.into_iter().map(|(d, r, n)| (d, (r, n))).collect() };
+        self.folders.write().expect("access lock").insert(folder, a);
+    }
+
+    pub fn role(&self, folder: &FolderId, device: &DeviceId) -> Option<Role> {
+        self.folders.read().expect("access lock").get(folder).and_then(|f| f.members.get(device).map(|m| m.0))
+    }
+
+    /// Every device that's a member of one of our folders, with its name.
+    pub fn devices(&self) -> Vec<(DeviceId, String)> {
+        let f = self.folders.read().expect("access lock");
+        let mut out: HashMap<DeviceId, String> = HashMap::new();
+        for a in f.values() {
+            for (d, (_, n)) in &a.members {
+                out.entry(*d).or_insert_with(|| n.clone());
+            }
+        }
+        let mut v: Vec<_> = out.into_iter().collect();
+        v.sort();
+        v
+    }
+
+    /// Is `device` a member of any of our folders?
+    pub fn knows(&self, device: &DeviceId) -> bool {
+        self.folders.read().expect("access lock").values().any(|f| f.members.contains_key(device))
+    }
+
+    /// Our folders `peer` is a member of (it needn't learn the ids of the others).
+    fn hello_folders(&self, peer: &DeviceId) -> Vec<FolderHello> {
+        let f = self.folders.read().expect("access lock");
+        let mut v: Vec<FolderHello> = f
+            .iter()
+            .filter(|(_, a)| a.members.contains_key(peer))
+            .map(|(id, a)| FolderHello { folder: *id, role: Role::Trusted, key_epoch: a.epoch })
+            .collect();
+        v.sort_by_key(|h| h.folder);
+        v
+    }
 }
 
 /// Serves chunks from the local working tree (docs/03, "The local index").
@@ -126,9 +191,11 @@ struct Inner {
     endpoint: Endpoint,
     me: DeviceId,
     cfg: NetConfig,
+    access: Arc<Access>,
     peers: Mutex<HashMap<DeviceId, PeerConn>>,
-    /// Woken when a peer disconnects (to redial) or on shutdown.
-    changed: HashMap<DeviceId, Arc<Notify>>,
+    /// Devices we dial, each with its dial loop's wake-up: woken when the peer
+    /// disconnects (to redial), its addresses change, or on shutdown.
+    dialing: Mutex<HashMap<DeviceId, (PeerConfig, Arc<Notify>)>>,
     events: Box<EventFn>,
     chunks: Arc<dyn ChunkSource>,
     generation: AtomicU64,
@@ -145,6 +212,7 @@ pub struct Net {
 impl Net {
     pub async fn start(
         cfg: NetConfig,
+        access: Arc<Access>,
         chunks: Arc<dyn ChunkSource>,
         events: impl Fn(NetEvent) + Send + Sync + 'static,
     ) -> Result<Net, NetError> {
@@ -158,13 +226,14 @@ impl Net {
             }
             Err(e) => return Err(e),
         };
-        let changed = cfg.peers.iter().map(|p| (p.id, Arc::new(Notify::new()))).collect();
+        let peers = cfg.peers.clone();
         let inner = Arc::new(Inner {
             endpoint,
             me,
             cfg,
+            access,
             peers: Mutex::new(HashMap::new()),
-            changed,
+            dialing: Mutex::new(HashMap::new()),
             events: Box::new(events),
             chunks,
             generation: AtomicU64::new(0),
@@ -177,10 +246,50 @@ impl Net {
         });
         let net = Net { inner };
         tokio::spawn(accept_loop(net.clone()));
-        for p in net.inner.cfg.peers.clone() {
-            tokio::spawn(dial_loop(net.clone(), p));
-        }
+        net.set_peers(peers);
         Ok(net)
+    }
+
+    /// The devices to keep connected to: new ones are dialed, changed addresses
+    /// are used on the next attempt, and ones no longer listed aren't redialed.
+    /// Must be called within the runtime.
+    pub fn set_peers(&self, peers: Vec<PeerConfig>) {
+        let mut dialing = self.inner.dialing.lock().expect("dialing lock");
+        let keep: std::collections::HashSet<DeviceId> = peers.iter().map(|p| p.id).collect();
+        dialing.retain(|id, (_, n)| {
+            let k = keep.contains(id);
+            if !k {
+                n.notify_one();
+            }
+            k
+        });
+        for p in peers {
+            if p.id == self.inner.me {
+                continue;
+            }
+            match dialing.get_mut(&p.id) {
+                Some((old, n)) => {
+                    if old.addrs != p.addrs || old.name != p.name {
+                        *old = p;
+                        n.notify_one();
+                    }
+                }
+                None => {
+                    let n = Arc::new(Notify::new());
+                    dialing.insert(p.id, (p.clone(), n));
+                    tokio::spawn(dial_loop(self.clone(), p.id));
+                }
+            }
+        }
+    }
+
+    /// Drop the connection to `peer` (it's redialed): its Hello is checked again
+    /// against the current membership lists.
+    pub fn reconnect(&self, peer: &DeviceId) {
+        let conn = self.inner.peers.lock().expect("peers lock").get(peer).map(|p| p.conn.clone());
+        if let Some(c) = conn {
+            c.close(0u32.into(), b"membership changed");
+        }
     }
 
     pub fn id(&self) -> DeviceId {
@@ -271,8 +380,9 @@ impl Net {
         for c in conns {
             c.close(0u32.into(), b"shutdown");
         }
-        for n in self.inner.changed.values() {
+        for (_, n) in self.inner.dialing.lock().expect("dialing lock").values() {
             n.notify_waiters();
+            n.notify_one();
         }
         self.inner.endpoint.close().await;
     }
@@ -312,16 +422,13 @@ async fn read_frame(r: &mut RecvStream) -> Result<Vec<u8>, NetError> {
     Ok(body)
 }
 
-fn hello(inner: &Inner) -> Control {
-    let mut devices: Vec<(DeviceId, String)> = vec![(inner.me, inner.cfg.name.clone())];
-    devices.extend(inner.cfg.peers.iter().map(|p| (p.id, p.name.clone())));
+fn hello(inner: &Inner, peer: &DeviceId) -> Control {
     Control::Hello {
         protocol: PROTOCOL,
         device: inner.me,
         name: inner.cfg.name.clone(),
         instance: inner.instance,
-        folders: inner.cfg.folders.iter().map(|f| FolderHello { folder: *f, role: Role::Trusted }).collect(),
-        devices,
+        folders: inner.access.hello_folders(peer),
     }
 }
 
@@ -334,8 +441,11 @@ async fn accept_loop(net: Net) {
                 Err(_) => return,
             };
             let peer = DeviceId(*conn.remote_id().as_bytes());
-            if !net.inner.cfg.peers.iter().any(|p| p.id == peer) {
-                conn.close(1u32.into(), b"unknown device");
+            if !net.inner.access.knows(&peer) {
+                if debug() {
+                    eprintln!("wormdrive-net: refused {}: not a member of any folder here", peer.fmt_short());
+                }
+                conn.close(1u32.into(), b"not a member");
                 return;
             }
             let stream = tokio::time::timeout(HELLO_TIMEOUT, conn.accept_bi()).await;
@@ -349,11 +459,10 @@ async fn accept_loop(net: Net) {
     }
 }
 
-async fn dial_loop(net: Net, peer: PeerConfig) {
-    let notify = net.inner.changed[&peer.id].clone();
+async fn dial_loop(net: Net, id: DeviceId) {
     // The smaller id dials first; the other side waits a moment so the two
     // don't usually connect twice.
-    if net.inner.me > peer.id {
+    if net.inner.me > id {
         tokio::time::sleep(Duration::from_millis(700)).await;
     }
     let mut backoff = Duration::from_secs(1);
@@ -361,6 +470,10 @@ async fn dial_loop(net: Net, peer: PeerConfig) {
         if net.inner.closing.load(Ordering::SeqCst) {
             return;
         }
+        // Current settings; gone means we stopped wanting this peer.
+        let Some((peer, notify)) = net.inner.dialing.lock().expect("dialing lock").get(&id).cloned() else {
+            return;
+        };
         if net.is_connected(&peer.id) {
             notify.notified().await;
             backoff = Duration::from_secs(1);
@@ -426,7 +539,7 @@ async fn run_session(
 ) {
     let inner = &net.inner;
     // Hello both ways.
-    if write_frame(&mut send, &wire::encode(&hello(inner))).await.is_err() {
+    if write_frame(&mut send, &wire::encode(&hello(inner, &peer))).await.is_err() {
         return;
     }
     let their = match tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut recv)).await {
@@ -436,7 +549,7 @@ async fn run_session(
         },
         _ => return conn.close(2u32.into(), b"no hello"),
     };
-    let Control::Hello { protocol, device, name, instance, folders, devices } = their else {
+    let Control::Hello { protocol, device, name, instance, folders } = their else {
         return conn.close(2u32.into(), b"expected hello");
     };
     if device != peer {
@@ -448,8 +561,16 @@ async fn run_session(
         );
         return conn.close(3u32.into(), b"protocol version mismatch");
     }
-    let shared: Vec<FolderId> =
-        folders.iter().filter(|f| inner.cfg.folders.contains(&f.folder)).map(|f| f.folder).collect();
+    // Folders we both have, where the peer is a member with the role it claims.
+    // (Blind peers come with M5; until then only trusted members share folders.)
+    let shared: Vec<FolderId> = folders
+        .iter()
+        .filter(|f| f.role == Role::Trusted && inner.access.role(&f.folder, &peer) == Some(Role::Trusted))
+        .map(|f| f.folder)
+        .collect();
+    if shared.is_empty() {
+        return conn.close(4u32.into(), b"no shared folders");
+    }
 
     // Register, resolving duplicate connections.
     let (tx, mut rx) = mpsc::unbounded_channel::<Control>();
@@ -480,7 +601,7 @@ async fn run_session(
         old.close(0u32.into(), b"duplicate");
         (inner.events)(NetEvent::Disconnected { peer, reason: "replaced by a newer connection".into() });
     }
-    (inner.events)(NetEvent::Connected { peer, name, folders: shared.clone(), devices });
+    (inner.events)(NetEvent::Connected { peer, name, folders: shared.clone() });
 
     // Writer.
     let writer = tokio::spawn(async move {
@@ -512,7 +633,7 @@ async fn run_session(
             let net = chunk_net.clone();
             let shared = shared_for_chunks.clone();
             let stats = server_stats.clone();
-            tokio::spawn(async move { serve_chunks(net, s, r, shared, stats).await });
+            tokio::spawn(async move { serve_chunks(net, peer, s, r, shared, stats).await });
         }
     });
 
@@ -528,7 +649,7 @@ async fn run_session(
         };
         match msg {
             Control::Folder { folder, msg } => {
-                if shared.contains(&folder) {
+                if shared.contains(&folder) && inner.access.role(&folder, &peer).is_some() {
                     (inner.events)(NetEvent::Folder { peer, folder, msg });
                 }
             }
@@ -570,7 +691,7 @@ async fn run_session(
     };
     if current {
         (inner.events)(NetEvent::Disconnected { peer, reason });
-        if let Some(n) = inner.changed.get(&peer) {
+        if let Some((_, n)) = inner.dialing.lock().expect("dialing lock").get(&peer) {
             n.notify_waiters();
             n.notify_one();
         }
@@ -590,6 +711,7 @@ fn describe_path(conn: &Connection) -> String {
 
 async fn serve_chunks(
     net: Net,
+    peer: DeviceId,
     mut send: SendStream,
     mut recv: RecvStream,
     shared: Vec<FolderId>,
@@ -597,7 +719,8 @@ async fn serve_chunks(
 ) {
     let Ok(body) = read_frame(&mut recv).await else { return };
     let Ok(ChunkReq::Get { folder, ids }) = wire::decode::<ChunkReq>(&body) else { return };
-    if !shared.contains(&folder) {
+    // Plaintext chunks only to trusted members (blind peers get sealed ones, M5).
+    if !shared.contains(&folder) || net.inner.access.role(&folder, &peer) != Some(Role::Trusted) {
         return;
     }
     for id in ids {
