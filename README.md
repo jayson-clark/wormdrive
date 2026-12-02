@@ -4,11 +4,12 @@ Fast, end-to-end encrypted, peer-to-peer file sync built for developers.
 
 Work in a synced directory on any of your machines and the changes show up on the others in well under a second. Build output, dependency folders and other regenerable junk never sync. Things git deliberately leaves out but you still want everywhere (`.env`, local config, uncommitted work, even your `.git` state) do.
 
-> Status: milestone M0 (foundations) done: ignore engine, scanner and local index. No syncing yet. See [`docs/`](docs/README.md) and the [roadmap](docs/08-roadmap.md).
+> Status: milestones M0 (foundations) and M1 (watcher pipeline) done: ignore engine, scanner, local index, live watching. No syncing yet. See [`docs/`](docs/README.md) and the [roadmap](docs/08-roadmap.md).
 
 ```sh
 cargo build --release
 ./target/release/worm scan <dir>            # index a folder, print counts and timings
+./target/release/worm watch <dir>           # keep the index live; logs each change with latency
 ./target/release/worm check-ignore <path>... # verdict + deciding rule
 ./target/release/worm ls-ignored             # pruned trees with sizes
 ./target/release/worm ls-rescued             # files synced only via the rescue list

@@ -7,11 +7,15 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use rayon::prelude::*;
+use std::sync::Arc;
+use std::time::Instant;
 use wormdrive_chunk::ChunkKey;
 use wormdrive_core::RelPath;
-use wormdrive_ignore::{Check, Decision, GitMode, IgnoreConfig, IgnoreEngine};
+
+use wormdrive_ignore::{Check, Decision, GitMode, IgnoreConfig, IgnoreEngine, IgnoreTree};
 use wormdrive_index::Index;
-use wormdrive_scan::Scanner;
+use wormdrive_scan::{ChangeKind, LiveScanner, LiveSink, ScanReport, Scanner};
+use wormdrive_watch::{Batch, WatchConfig, Watcher};
 
 use crate::fmt::{bytes, ms, num, tilde};
 
@@ -33,6 +37,21 @@ enum Cmd {
         #[arg(long)]
         index: Option<PathBuf>,
         /// Also list every change.
+        #[arg(short, long)]
+        verbose: bool,
+        #[command(flatten)]
+        rules: RuleArgs,
+    },
+    /// Watch a folder and commit changes to its index as they happen, logging each
+    /// committed batch with per-stage latency.
+    Watch {
+        /// Folder to watch.
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Index database to use (default: per-folder file in the wormdrive data dir).
+        #[arg(long)]
+        index: Option<PathBuf>,
+        /// List every change, and batches that changed nothing.
         #[arg(short, long)]
         verbose: bool,
         #[command(flatten)]
@@ -103,6 +122,7 @@ fn main() {
     let cli = Cli::parse();
     let res = match cli.cmd {
         Cmd::Scan { dir, index, verbose, rules } => cmd_scan(&dir, index, verbose, &rules),
+        Cmd::Watch { dir, index, verbose, rules } => cmd_watch(&dir, index, verbose, &rules),
         Cmd::CheckIgnore { paths, rules } => cmd_check_ignore(&paths, &rules),
         Cmd::LsIgnored { dir, rules } => cmd_ls_ignored(dir.as_deref(), &rules),
         Cmd::LsRescued { rules } => cmd_ls_rescued(&rules),
@@ -113,17 +133,120 @@ fn main() {
     }
 }
 
-fn cmd_scan(dir: &Path, index_path: Option<PathBuf>, verbose: bool, rules: &RuleArgs) -> Result<()> {
-    let root = canonical_dir(rules.root.as_deref().unwrap_or(dir))?;
-    let index_path = match index_path {
+/// The folder's index: `explicit`, or the per-folder default.
+fn open_index(root: &Path, explicit: Option<PathBuf>) -> Result<(Index, PathBuf)> {
+    let index_path = match explicit {
         Some(p) => p,
         None => {
-            let d = folder_state_dir(&root)?;
+            let d = folder_state_dir(root)?;
             std::fs::create_dir_all(&d).with_context(|| format!("creating {}", d.display()))?;
             d.join("index.db")
         }
     };
-    let mut index = Index::open(&index_path).with_context(|| format!("opening index {}", index_path.display()))?;
+    let index = Index::open(&index_path).with_context(|| format!("opening index {}", index_path.display()))?;
+    Ok((index, index_path))
+}
+
+fn cmd_watch(dir: &Path, index_path: Option<PathBuf>, verbose: bool, rules: &RuleArgs) -> Result<()> {
+    let root = canonical_dir(rules.root.as_deref().unwrap_or(dir))?;
+    let (index, index_path) = open_index(&root, index_path)?;
+    let key = ChunkKey::derive(&index.dev_folder_key()?);
+    let tree = Arc::new(IgnoreTree::new(Arc::new(IgnoreEngine::new(&root, rules.config()))));
+    let start = Instant::now();
+    let stamp = move |at: Instant| format!("[{:>9.3}s]", at.saturating_duration_since(start).as_secs_f64());
+
+    let hook = move |batch: &Batch, res: &Result<ScanReport, wormdrive_scan::Error>, done: Instant| {
+        let t = stamp(done);
+        let r = match res {
+            Ok(r) => r,
+            Err(e) => return eprintln!("{t} error: {e}"),
+        };
+        let c = &r.counts;
+        if batch.subtrees.iter().any(RelPath::is_root) {
+            println!(
+                "{t} scanned folder in {}: {} files, {} dirs tracked ({}); {} changes since last run",
+                ms(r.timings.total),
+                num(c.files),
+                num(c.dirs),
+                bytes(c.bytes),
+                num(r.changes.len() as u64)
+            );
+        } else if r.changes.is_empty() {
+            if verbose {
+                println!("{t} no changes ({} events)", num(batch.events as u64));
+            }
+        } else if r.changes.len() <= 3 && !verbose {
+            for ch in &r.changes {
+                println!("{t} {:<13} {}", change_label(ch.kind), ch.path);
+            }
+        } else {
+            let mut kinds: Vec<(ChangeKind, u64)> = Vec::new();
+            for ch in &r.changes {
+                match kinds.iter_mut().find(|(k, _)| *k == ch.kind) {
+                    Some((_, n)) => *n += 1,
+                    None => kinds.push((ch.kind, 1)),
+                }
+            }
+            let parts: Vec<String> = kinds.iter().map(|(k, n)| format!("{} {}", num(*n), change_label(*k))).collect();
+            let mode = if batch.burst { "burst, " } else { "" };
+            println!(
+                "{t} {} changes ({mode}{} events): {}",
+                num(r.changes.len() as u64),
+                num(batch.events as u64),
+                parts.join(", ")
+            );
+            if verbose {
+                for ch in &r.changes {
+                    println!("{:>12} {:<13} {}", "", change_label(ch.kind), ch.path);
+                }
+            }
+        }
+        if !r.changes.is_empty() || verbose {
+            println!(
+                "{:>12} settle {} · scan {} · hash {} ({}) · commit {} · first event → commit {}",
+                "",
+                ms(batch.ready_at.saturating_duration_since(batch.last_event)),
+                ms(r.timings.walk),
+                ms(r.timings.hash),
+                bytes(c.hashed_bytes),
+                ms(r.timings.commit),
+                ms(done.saturating_duration_since(batch.first_event)),
+            );
+        }
+        if verbose {
+            for p in &r.deferred {
+                println!("{:>12} still changing, will retry: {p}", "");
+            }
+        }
+        for (p, e) in &r.errors {
+            eprintln!("{t} warning: could not hash {p}: {e}");
+        }
+        for w in &r.warnings {
+            eprintln!("{t} warning: {}: {}", tilde(&w.file), w.message);
+        }
+    };
+    let sink = LiveSink::new(LiveScanner::new(tree.clone(), index, key), Box::new(hook))
+        .on_error(move |m| eprintln!("{} warning: {m}", stamp(Instant::now())));
+    let _watcher = Watcher::start(tree, sink, WatchConfig::default()).context("starting the file watcher")?;
+    println!("Watching {} (index {}). Ctrl-C to stop.", tilde(&root), tilde(&index_path));
+    loop {
+        std::thread::park();
+    }
+}
+
+fn change_label(k: ChangeKind) -> &'static str {
+    match k {
+        ChangeKind::Added => "added",
+        ChangeKind::Modified => "modified",
+        ChangeKind::MetaOnly => "metadata",
+        ChangeKind::Deleted => "deleted",
+        ChangeKind::NewlyIgnored => "now ignored",
+    }
+}
+
+fn cmd_scan(dir: &Path, index_path: Option<PathBuf>, verbose: bool, rules: &RuleArgs) -> Result<()> {
+    let root = canonical_dir(rules.root.as_deref().unwrap_or(dir))?;
+    let (mut index, index_path) = open_index(&root, index_path)?;
     let engine = IgnoreEngine::new(&root, rules.config());
     let key = ChunkKey::derive(&index.dev_folder_key()?);
     let r = Scanner::new(&engine, key).scan(&mut index)?;

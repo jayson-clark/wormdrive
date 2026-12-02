@@ -16,6 +16,7 @@ Each milestone ends with something runnable and measurable.
 - FSEvents backend, custom inotify backend (ignore-pruned). Windows backend deferred to post-v1.
 - Settle/burst logic, overflow → subtree rescan, racy-file handling
 - **Exit:** `worm watch <dir>` logs committed changes with per-stage latency. Save-to-commit ≤ 30 ms p50 for small files. `git checkout` of a big branch switch commits as one batch.
+- **Status (2026-12-01): done on macOS and Linux.** Save→commit (`cargo run --release -p wormdrive-scan --example save_latency`): macOS/FSEvents in-place write 16 ms p50 / 19 ms p99, atomic rename 11 ms p50 / 18 ms p99, the same in a 100k-file folder. Linux/inotify (x86_64, kernel 6.18): 1.6 ms p50 / 4.6 ms p99, since `IN_CLOSE_WRITE` marks the write complete and skips the quiet window. On Linux a tree with 6,215 directories (6,000 in `node_modules`) needs only 214 inotify watches. A 2,000-file `git checkout` (~1,760 changes incl. `.git`) commits as one batch (end-to-end test, 25/25 runs). Live scans touch only the index rows in scope (`files_under` range query), so latency doesn't grow with folder size. The big-directory guard ([02](02-ignore-rules.md#big-directory-guard)) moves to M2, where there are uploads to pause.
 
 ### M2 — Two-device LAN sync (plaintext)
 - `wormdrive-net` over iroh: Hello, frontier exchange, push, chunk streams

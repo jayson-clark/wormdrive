@@ -1,9 +1,21 @@
 [package]
 name = "wormdrive-watch"
-description = "Platform filesystem watchers and the settle pipeline (M1)."
+description = "Platform filesystem watchers and the settle pipeline."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+wormdrive-core.workspace = true
+wormdrive-ignore.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+notify = { version = "9", default-features = false, features = ["macos_fsevent"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+inotify = { version = "0.11", default-features = false }
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -14,6 +14,7 @@ wormdrive-ignore = { path = "crates/wormdrive-ignore" }
 wormdrive-index = { path = "crates/wormdrive-index" }
 wormdrive-chunk = { path = "crates/wormdrive-chunk" }
 wormdrive-scan = { path = "crates/wormdrive-scan" }
+wormdrive-watch = { path = "crates/wormdrive-watch" }
 
 anyhow = "1"
 blake3 = { version = "1.8", features = ["rayon", "mmap"] }

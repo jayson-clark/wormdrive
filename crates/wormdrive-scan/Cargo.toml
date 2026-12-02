@@ -13,6 +13,7 @@ wormdrive-chunk.workspace = true
 wormdrive-core.workspace = true
 wormdrive-ignore.workspace = true
 wormdrive-index.workspace = true
+wormdrive-watch.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -107,9 +107,27 @@ impl DirListing for Listing {
 
 /// Walk the engine's root, pruning ignored directories.
 pub fn walk(engine: &IgnoreEngine) -> Walk {
+    walk_from(engine, Start::Root, RelPath::root())
+}
+
+/// Walk below directory `rel`, whose context is `ctx` (from an `IgnoreTree`). The
+/// directory itself is not included.
+pub fn walk_entered(engine: &IgnoreEngine, ctx: Arc<DirCtx>, rel: RelPath) -> Walk {
+    walk_from(engine, Start::Entered(ctx), rel)
+}
+
+enum Start {
+    Root,
+    /// Enter the directory as a child of this context.
+    Child(Arc<DirCtx>),
+    /// Already entered.
+    Entered(Arc<DirCtx>),
+}
+
+fn walk_from(engine: &IgnoreEngine, start: Start, rel: RelPath) -> Walk {
     let (tx, rx) = mpsc::channel::<Walk>();
-    let root = engine.root().to_path_buf();
-    rayon::scope(|s| visit(s, engine, None, RelPath::root(), root, tx));
+    let abs = rel.to_path(engine.root());
+    rayon::scope(|s| visit(s, engine, start, rel, abs, tx));
     let mut out = Walk::default();
     for part in rx {
         out.entries.extend(part.entries);
@@ -124,7 +142,7 @@ pub fn walk(engine: &IgnoreEngine) -> Walk {
 fn visit<'s>(
     scope: &rayon::Scope<'s>,
     engine: &'s IgnoreEngine,
-    parent: Option<Arc<DirCtx>>,
+    start: Start,
     rel: RelPath,
     abs: PathBuf,
     tx: mpsc::Sender<Walk>,
@@ -139,9 +157,10 @@ fn visit<'s>(
         }
     };
     let listing = Listing::new(&entries);
-    let ctx = match parent {
-        None => engine.root_ctx(&listing),
-        Some(p) => engine.enter(&p, rel.clone(), &listing),
+    let ctx = match start {
+        Start::Root => engine.root_ctx(&listing),
+        Start::Child(p) => engine.enter(&p, rel.clone(), &listing),
+        Start::Entered(ctx) => ctx,
     };
     let root = engine.root();
 
@@ -179,43 +198,41 @@ fn visit<'s>(
                 continue;
             }
         };
-        let kind = if is_dir {
-            FileKind::Dir
-        } else if ft.is_symlink() {
-            FileKind::Symlink
-        } else if ft.is_file() {
-            FileKind::File
-        } else {
-            continue; // sockets, fifos, devices: not synced
-        };
-        let symlink_target = if kind == FileKind::Symlink {
-            match fs::read_link(&child_abs) {
-                Ok(t) => Some(t.as_os_str().as_bytes().to_vec()),
-                Err(e) => {
-                    out.failed.push((child_rel, e.to_string()));
-                    continue;
-                }
+        let e = match entry_for(root, child_rel.clone(), child_abs.clone(), &md) {
+            Ok(Some(e)) => e,
+            Ok(None) => continue, // sockets, fifos, devices: not synced
+            Err(e) => {
+                out.failed.push((child_rel, e.to_string()));
+                continue;
             }
-        } else {
-            None
         };
-        let disk_rel = child_abs.strip_prefix(root).unwrap_or(&child_abs).as_os_str().as_bytes();
-        let disk_name = (disk_rel != child_rel.as_str().as_bytes()).then(|| disk_rel.to_vec());
-
         if is_dir {
-            let (ctx, rel, abs, tx) = (ctx.clone(), child_rel.clone(), child_abs.clone(), tx.clone());
-            scope.spawn(move |s| visit(s, engine, Some(ctx), rel, abs, tx));
+            let (ctx, rel, abs, tx) = (ctx.clone(), child_rel, child_abs, tx.clone());
+            scope.spawn(move |s| visit(s, engine, Start::Child(ctx), rel, abs, tx));
         }
-        out.entries.push(Entry {
-            rel: child_rel,
-            abs: child_abs,
-            disk_name,
-            kind,
-            stat: Stat::of(&md),
-            symlink_target,
-        });
+        out.entries.push(e);
     }
     let _ = tx.send(out);
+}
+
+/// Build an entry from `lstat` metadata. `None` for things that don't sync (sockets,
+/// fifos, devices).
+pub fn entry_for(root: &Path, rel: RelPath, abs: PathBuf, md: &fs::Metadata) -> std::io::Result<Option<Entry>> {
+    let ft = md.file_type();
+    let kind = if ft.is_dir() {
+        FileKind::Dir
+    } else if ft.is_symlink() {
+        FileKind::Symlink
+    } else if ft.is_file() {
+        FileKind::File
+    } else {
+        return Ok(None);
+    };
+    let symlink_target =
+        if kind == FileKind::Symlink { Some(fs::read_link(&abs)?.as_os_str().as_bytes().to_vec()) } else { None };
+    let disk_rel = abs.strip_prefix(root).unwrap_or(&abs).as_os_str().as_bytes();
+    let disk_name = (disk_rel != rel.as_str().as_bytes()).then(|| disk_rel.to_vec());
+    Ok(Some(Entry { rel, abs, disk_name, kind, stat: Stat::of(md), symlink_target }))
 }
 
 fn read_dir(dir: &Path) -> std::io::Result<Vec<(DirEntry, OsString, Option<FileType>)>> {

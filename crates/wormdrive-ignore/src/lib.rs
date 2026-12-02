@@ -12,6 +12,7 @@
 //! walk for a single arbitrary path and explains the verdict.
 
 pub mod builtin;
+pub mod tree;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,7 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use wormdrive_core::RelPath;
 
 pub use builtin::marker_matches;
+pub use tree::{IgnoreTree, Lookup, RuleImpact, conditional_children, rule_impact};
 
 pub const WORMIGNORE: &str = ".wormignore";
 pub const GITIGNORE: &str = ".gitignore";

@@ -200,6 +200,18 @@ impl Index {
         Ok(self.conn.query_row(&sql, [path], read_row).optional()?)
     }
 
+    /// `prefix` and every row below it (all rows for the root). Uses the primary key:
+    /// in binary collation, `p/…` sorts between `p/` and `p0` ('0' follows '/').
+    pub fn files_under(&self, prefix: &str) -> Result<Vec<FileRow>> {
+        if prefix.is_empty() {
+            return Ok(self.load_files()?.into_values().collect());
+        }
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {FILE_COLUMNS} FROM files WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0')"
+        ))?;
+        Ok(stmt.query_map([prefix], read_row)?.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Chunk layout of a file, in order.
     pub fn chunks_of(&self, path: &str) -> Result<Vec<ChunkRef>> {
         let mut stmt =
@@ -388,6 +400,23 @@ mod tests {
         assert!(idx.chunks_of("a/b.txt").unwrap().is_empty());
         let s = idx.stats().unwrap();
         assert_eq!((s.files, s.tombstones, s.chunk_rows), (0, 1, 0));
+    }
+
+    #[test]
+    fn files_under_is_component_aware() {
+        let mut idx = Index::open_in_memory().unwrap();
+        idx.write(|w| {
+            for p in ["a", "a/b", "a/b/c", "a.txt", "a-b", "ab", "b"] {
+                w.upsert_file(&row(p))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let mut got: Vec<String> = idx.files_under("a").unwrap().into_iter().map(|r| r.path).collect();
+        got.sort();
+        assert_eq!(got, vec!["a", "a/b", "a/b/c"]);
+        assert_eq!(idx.files_under("").unwrap().len(), 7);
+        assert!(idx.files_under("zzz").unwrap().is_empty());
     }
 
     #[test]
