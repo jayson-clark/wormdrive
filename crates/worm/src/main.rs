@@ -91,15 +91,47 @@ enum Cmd {
         #[arg(short, long)]
         verbose: bool,
     },
+    /// Bring back versions that sync replaced or deleted (kept in trash for
+    /// `trash_days`, 30 by default).
+    Restore {
+        /// A file or directory in a synced folder (it may no longer exist).
+        path: PathBuf,
+        /// The newest version at or before this time: `2h`, `3d`, `45m` ago, or
+        /// `2026-12-01 22:04` (UTC). Default: the newest.
+        #[arg(long)]
+        at: Option<String>,
+        /// Only list what's in trash for the path.
+        #[arg(long)]
+        list: bool,
+        /// Restore under this directory instead of in place.
+        #[arg(long)]
+        to: Option<PathBuf>,
+    },
+    /// Stop syncing a path: add it to the folder's .wormignore. Also releases a
+    /// directory the big-directory guard is holding.
+    Ignore { path: PathBuf },
+    /// Sync a directory the big-directory guard is holding (and don't hold it again).
+    Allow { path: PathBuf },
 }
 
 #[derive(Subcommand)]
 enum FolderCmd {
     /// Start syncing a directory as a new folder. Prints the command that adds it on
     /// another device.
-    Create { dir: PathBuf },
+    Create {
+        dir: PathBuf,
+        /// Whether .git directories sync: `sync` (default) or `ignore`.
+        #[arg(long)]
+        git: Option<String>,
+    },
     /// Add a folder created on another device (`worm folder create` prints the token).
-    Join { dir: PathBuf, token: String },
+    Join {
+        dir: PathBuf,
+        token: String,
+        /// Whether .git directories sync: `sync` (default) or `ignore`.
+        #[arg(long)]
+        git: Option<String>,
+    },
     /// List folders.
     List,
     /// Stop syncing a folder on this device (files are left alone).
@@ -174,6 +206,9 @@ fn main() {
         Cmd::Folder(c) => cmd_folder(c),
         Cmd::Peer(c) => cmd_peer(c),
         Cmd::Status { verbose } => cmd_status(verbose),
+        Cmd::Restore { path, at, list, to } => cmd_restore(&path, at.as_deref(), list, to.as_deref()),
+        Cmd::Ignore { path } => cmd_ignore(&path),
+        Cmd::Allow { path } => cmd_allow(&path),
     };
     if let Err(e) = res {
         eprintln!("worm: {e:#}");
@@ -562,6 +597,172 @@ fn lexical_normalize(p: &Path) -> PathBuf {
     out
 }
 
+fn check_git_mode(git: Option<&str>) -> Result<()> {
+    match git {
+        None | Some("sync") | Some("ignore") => Ok(()),
+        Some(other) => bail!("--git {other}: use `sync` or `ignore`"),
+    }
+}
+
+/// The registered folder `p` is in (the innermost, if they nest), and its path there.
+fn in_folder(cfg: &Config, p: &Path) -> Result<(FolderConfig, RelPath)> {
+    let cwd = std::env::current_dir()?;
+    cfg.folders
+        .iter()
+        .filter_map(|f| rel_to_root(&f.path, &cwd, p).ok().map(|r| (f.clone(), r)))
+        .max_by_key(|(f, _)| f.path.as_os_str().len())
+        .with_context(|| format!("{} is not in a synced folder (see `worm folder list`)", p.display()))
+}
+
+fn folder_index(f: &FolderConfig) -> Result<(Index, PathBuf)> {
+    let dir = config::folder_dir(&f.folder_id()?)?;
+    let path = dir.join("index.db");
+    if !path.exists() {
+        bail!("{} hasn't been scanned yet (start wormdrived)", tilde(&f.path));
+    }
+    Ok((Index::open(&path).with_context(|| format!("opening {}", path.display()))?, dir))
+}
+
+/// `2h` / `3d` / `45m` / `30s` ago, or `YYYY-MM-DD[ HH:MM]` UTC → ns since the epoch.
+fn parse_when(s: &str) -> Result<i64> {
+    let s = s.trim();
+    let now = wormdrive_core::now_ns();
+    if let Some(unit) = s.chars().last().filter(|c| c.is_ascii_alphabetic())
+        && let Ok(n) = s[..s.len() - 1].trim().parse::<i64>()
+    {
+        let secs = match unit {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86_400,
+            'w' => 7 * 86_400,
+            _ => bail!("unknown unit in {s:?} (use s, m, h, d or w)"),
+        };
+        return Ok(now - n * secs * 1_000_000_000);
+    }
+    let (date, time) = s.split_once([' ', 'T']).unwrap_or((s, "23:59"));
+    let d: Vec<i64> = date.split('-').map(|x| x.parse()).collect::<Result<_, _>>().context("date: YYYY-MM-DD")?;
+    let t: Vec<i64> = time.split(':').map(|x| x.parse()).collect::<Result<_, _>>().context("time: HH:MM")?;
+    let ([y, m, day], [hh, mm, ..]) = (d.as_slice(), t.as_slice()) else { bail!("expected YYYY-MM-DD HH:MM") };
+    // Days from civil (Howard Hinnant).
+    let (y, m) = if *m <= 2 { (y - 1, m + 9) } else { (*y, m - 3) };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Ok(((days * 86_400) + hh * 3600 + mm * 60 + 59) * 1_000_000_000)
+}
+
+fn cmd_restore(path: &Path, at: Option<&str>, list: bool, to: Option<&Path>) -> Result<()> {
+    use wormdrive_sync::trash;
+    let cfg = Config::load(&config::config_path()?)?;
+    let (f, rel) = in_folder(&cfg, path)?;
+    let (idx, dir) = folder_index(&f)?;
+    let trash_dir = dir.join("trash");
+    let at_ns = at.map(parse_when).transpose()?.unwrap_or(i64::MAX);
+    let key = if rel.is_root() { String::new() } else { rel.to_string() };
+    if list {
+        let all = idx.trash_under(&key)?;
+        if all.is_empty() {
+            println!("Nothing in trash for {}.", display_rel(&rel));
+        }
+        for e in all.iter().filter(|e| e.at_ns <= at_ns) {
+            println!(
+                "{}  {:<7} {:>9}  {}",
+                wormdrive_core::record::utc_minute(e.at_ns),
+                trash::kind_label(e.kind),
+                if e.kind == wormdrive_core::FileKind::File { bytes(e.size) } else { String::new() },
+                e.path
+            );
+        }
+        return Ok(());
+    }
+    let pick = trash::latest(&idx, &key, at_ns)?;
+    if pick.is_empty() {
+        bail!("nothing in trash for {}{}", display_rel(&rel), if at.is_some() { " at that time" } else { "" });
+    }
+    let dest_root = match to {
+        Some(t) => {
+            std::fs::create_dir_all(t)?;
+            canonical_dir(t)?
+        }
+        None => f.path.clone(),
+    };
+    let (mut done, mut skipped) = (0, 0);
+    for e in &pick {
+        let Some(dest) = trash::original(&dest_root, e) else { continue };
+        match trash::restore_entry(&trash_dir, e, &dest)? {
+            trash::Restored::Done(p) => {
+                done += 1;
+                println!("restored {}  ({} version)", tilde(&p), wormdrive_core::record::utc_minute(e.at_ns));
+            }
+            trash::Restored::Exists(p) => {
+                skipped += 1;
+                println!("skipped  {}: something is already there (use --to <dir>)", tilde(&p));
+            }
+            trash::Restored::Missing => {
+                skipped += 1;
+                println!("skipped  {}: its trash copy is gone", e.path);
+            }
+        }
+    }
+    if done + skipped > 1 {
+        println!("{done} restored, {skipped} skipped. Times are UTC.");
+    }
+    Ok(())
+}
+
+fn cmd_ignore(path: &Path) -> Result<()> {
+    let cfg = Config::load(&config::config_path()?)?;
+    let (f, rel) = in_folder(&cfg, path)?;
+    if rel.is_root() {
+        bail!("that's the whole folder; use `worm folder remove`");
+    }
+    let is_dir = rel.to_path(&f.path).is_dir();
+    let pattern = format!("/{}{}", rel, if is_dir { "/" } else { "" });
+    let file = f.path.join(wormdrive_ignore::WORMIGNORE);
+    let existing = std::fs::read_to_string(&file).unwrap_or_default();
+    if existing.lines().any(|l| l.trim() == pattern) {
+        println!("{pattern} is already in {}", tilde(&file));
+        return Ok(());
+    }
+    let mut text = existing;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&pattern);
+    text.push('\n');
+    std::fs::write(&file, text).with_context(|| format!("writing {}", tilde(&file)))?;
+    println!("Added {pattern} to {}. Files already synced stay on other devices.", tilde(&file));
+    Ok(())
+}
+
+fn cmd_allow(path: &Path) -> Result<()> {
+    let cfg = Config::load(&config::config_path()?)?;
+    let (f, rel) = in_folder(&cfg, path)?;
+    if rel.is_root() {
+        bail!("the folder root is never held");
+    }
+    let (mut idx, _) = folder_index(&f)?;
+    let key = rel.to_string();
+    let existing = idx.held()?.into_iter().find(|h| h.path == key);
+    let h = wormdrive_index::Held {
+        path: key.clone(),
+        files: existing.as_ref().map(|h| h.files).unwrap_or(0),
+        bytes: existing.as_ref().map(|h| h.bytes).unwrap_or(0),
+        since_ns: existing.as_ref().map(|h| h.since_ns).unwrap_or_else(wormdrive_core::now_ns),
+        allowed: true,
+    };
+    idx.write(|w| w.held_upsert(&h))?;
+    if existing.is_some_and(|h| !h.allowed) {
+        println!("Syncing {key}/ now (wormdrived picks this up within a few seconds).");
+    } else {
+        println!("The big-directory guard will leave {key}/ alone.");
+    }
+    Ok(())
+}
+
 /// State directory for a folder that isn't registered: keyed by its canonical path.
 fn folder_state_dir(root: &Path) -> Result<PathBuf> {
     let hash = blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex();
@@ -589,7 +790,8 @@ fn cmd_folder(c: FolderCmd) -> Result<()> {
     let path = config::config_path()?;
     let mut cfg = Config::load(&path)?;
     match c {
-        FolderCmd::Create { dir } => {
+        FolderCmd::Create { dir, git } => {
+            check_git_mode(git.as_deref())?;
             let root = canonical_dir(&dir)?;
             if cfg.folder_for(&root).is_some() {
                 bail!("{} is already a folder", tilde(&root));
@@ -598,14 +800,15 @@ fn cmd_folder(c: FolderCmd) -> Result<()> {
             let mut key = [0u8; 32];
             wormdrive_core::ids::getrandom_fill(&mut key);
             let key = wormdrive_core::ids::hex(&key);
-            cfg.folders.push(FolderConfig { id: id.to_hex(), key: key.clone(), path: root.clone() });
+            cfg.folders.push(FolderConfig { id: id.to_hex(), key: key.clone(), path: root.clone(), git });
             cfg.save(&path)?;
             println!("Syncing {} as folder {}.", tilde(&root), &id.to_hex()[..8]);
             println!("\nTo add it on another device (the token holds the folder key: keep it private):");
             println!("  worm folder join <dir> {}:{key}", id.to_hex());
             println!("\nThen restart wormdrived on both.");
         }
-        FolderCmd::Join { dir, token } => {
+        FolderCmd::Join { dir, token, git } => {
+            check_git_mode(git.as_deref())?;
             let (id, key) = token.split_once(':').context("token should look like <folder id>:<key>")?;
             let fid: FolderId = id.parse().map_err(|_| anyhow::anyhow!("bad folder id in token"))?;
             wormdrive_core::ids::parse_hex::<32>(key).map_err(|_| anyhow::anyhow!("bad key in token"))?;
@@ -614,13 +817,14 @@ fn cmd_folder(c: FolderCmd) -> Result<()> {
             if cfg.folders.iter().any(|f| f.id == fid.to_hex()) {
                 bail!("folder {} is already set up here", &fid.to_hex()[..8]);
             }
-            cfg.folders.push(FolderConfig { id: fid.to_hex(), key: key.to_string(), path: root.clone() });
+            cfg.folders.push(FolderConfig { id: fid.to_hex(), key: key.to_string(), path: root.clone(), git });
             cfg.save(&path)?;
             println!("Syncing {} as folder {}. Restart wormdrived to start.", tilde(&root), &fid.to_hex()[..8]);
         }
         FolderCmd::List => {
             for f in &cfg.folders {
-                println!("{}  {}", &f.id[..8], tilde(&f.path));
+                let git = if f.git_sync().unwrap_or(true) { "" } else { "  (.git not synced)" };
+                println!("{}  {}{git}", &f.id[..8], tilde(&f.path));
             }
             if cfg.folders.is_empty() {
                 println!("No folders. Add one with `worm folder create <dir>`.");
@@ -725,6 +929,46 @@ fn cmd_status(verbose: bool) -> Result<()> {
             for c in copies.iter().take(if verbose { usize::MAX } else { 10 }) {
                 println!("              {c}");
             }
+        }
+        // Tables from schema 3; an index a pre-M3 daemon still has open lacks them.
+        if let Ok(held) = idx.held() {
+            let holding: Vec<_> = held.iter().filter(|h| !h.allowed).collect();
+            if !holding.is_empty() {
+                println!("  held      {} director{} not syncing (big-directory guard):", holding.len(), if holding.len() == 1 { "y" } else { "ies" });
+                for h in holding {
+                    println!(
+                        "              {}/  gained {} files ({}): `worm ignore` or `worm allow` it",
+                        h.path,
+                        num(h.files),
+                        bytes(h.bytes)
+                    );
+                }
+            }
+        }
+        if let Ok(cols) = idx.collisions()
+            && !cols.is_empty()
+        {
+            println!("  collide   {} path(s) not written: a name differing only in case is in the way:", cols.len());
+            for c in &cols {
+                println!("              {c}");
+            }
+        }
+        if let Ok((n, b)) = idx.trash_bytes()
+            && n > 0
+        {
+            println!("  trash     {} versions ({}); `worm restore <path>` brings one back", num(n), bytes(b));
+        }
+        if let Ok(t) = idx.transfer_stats()
+            && t != Default::default()
+        {
+            println!(
+                "  content   applied {} from local copies, {} cloned, {} inline, {} fetched; served {}",
+                bytes(t.local),
+                bytes(t.cloned),
+                bytes(t.inline),
+                bytes(t.fetched),
+                bytes(t.served)
+            );
         }
     }
     if cfg.folders.is_empty() {

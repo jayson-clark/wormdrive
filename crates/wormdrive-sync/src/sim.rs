@@ -349,6 +349,7 @@ impl Sim {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+            FolderMsg::Inline(c) => format!("{} inline chunks", c.len()),
         };
         self.note(format!("deliver {from}->{to}: {desc}"));
         if let (Some(w), FolderMsg::Entries(es)) = (&self.watch, &msg) {
@@ -669,6 +670,7 @@ impl Sim {
                 format!("unavailable {}", job.path)
             }
             Outcome::Ignored { job } => format!("ignored {}", job.path),
+            Outcome::Collision { job } => format!("collision {}", job.path),
         };
         self.note(format!("d{d} {what}"));
         let stale = matches!(outcome, Outcome::Stale { .. });

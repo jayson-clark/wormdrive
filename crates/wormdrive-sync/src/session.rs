@@ -116,6 +116,8 @@ impl Folder {
                 let out = self.push(&new, Some(peer));
                 Ok((out, new, stats))
             }
+            // Content, not log: the driver keeps it for staging.
+            FolderMsg::Inline(_) => Ok((Vec::new(), Vec::new(), Received::default())),
         }
     }
 
@@ -185,7 +187,7 @@ mod tests {
             .filter(|(p, _)| *p == to)
             .flat_map(|(_, m)| match m {
                 FolderMsg::Entries(e) => e.iter().map(|e| e.seq).collect(),
-                FolderMsg::Frontier(_) => Vec::new(),
+                FolderMsg::Frontier(_) | FolderMsg::Inline(_) => Vec::new(),
             })
             .collect()
     }

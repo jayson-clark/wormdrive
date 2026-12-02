@@ -12,7 +12,12 @@ use wormdrive_chunk::ChunkId;
 use crate::{DeviceId, Envelope, FolderId, ShortId};
 
 pub const ALPN: &[u8] = b"wormdrive/1";
-pub const PROTOCOL: u16 = 1;
+/// 2 (M3): `FolderMsg::Inline`. Peers must speak the same version until v1.0.
+pub const PROTOCOL: u16 = 2;
+
+/// Files up to this size travel inline with the change that announces them
+/// (docs/05, "Small-change fast path").
+pub const INLINE_MAX: u64 = 8 * 1024;
 
 /// Largest frame either side accepts.
 pub const MAX_FRAME: usize = 64 * 1024 * 1024;
@@ -76,6 +81,9 @@ pub enum FolderMsg {
     /// Log entries: a push of new changes, or a reply to `Frontier`. Oldest first
     /// per origin.
     Entries(Vec<Envelope>),
+    /// Content of small files, sent just before the `Entries` that reference it, so
+    /// the receiver needn't ask for it (trusted peers only).
+    Inline(Vec<(ChunkId, Vec<u8>)>),
 }
 
 /// First message on a chunk stream (one per request batch, opened by the requester).

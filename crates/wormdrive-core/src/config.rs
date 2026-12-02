@@ -6,11 +6,18 @@
 //! name = "laptop"
 //! port = 7464                 # UDP listen port
 //! internet = true             # iroh relays + DNS discovery (false: LAN / static addrs only)
+//! trash_days = 30             # keep what sync replaced or deleted this long
+//!
+//! [guard]                     # big-directory guard (docs/02)
+//! files = 5000                # hold a directory that gains more than this many files
+//! mb = 500                    # … or this many MB
+//! window_secs = 60            # … within this long
 //!
 //! [[folder]]
 //! id = "…"                    # FolderId (hex)
 //! key = "…"                   # folder key (hex). M2 placeholder until pairing (M4)
 //! path = "/Users/me/code"
+//! git = "sync"                # "sync" | "ignore": whether .git directories sync
 //!
 //! [[peer]]
 //! name = "desktop"
@@ -32,6 +39,40 @@ pub struct Config {
     pub folders: Vec<FolderConfig>,
     #[serde(default, rename = "peer")]
     pub peers: Vec<PeerEntry>,
+    #[serde(default)]
+    pub guard: GuardSettings,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct GuardSettings {
+    #[serde(default = "default_guard_files")]
+    pub files: u64,
+    #[serde(default = "default_guard_mb")]
+    pub mb: u64,
+    #[serde(default = "default_guard_window")]
+    pub window_secs: u64,
+}
+
+impl Default for GuardSettings {
+    fn default() -> Self {
+        GuardSettings { files: default_guard_files(), mb: default_guard_mb(), window_secs: default_guard_window() }
+    }
+}
+
+fn default_guard_files() -> u64 {
+    5_000
+}
+
+fn default_guard_mb() -> u64 {
+    500
+}
+
+fn default_guard_window() -> u64 {
+    60
+}
+
+fn default_trash_days() -> u64 {
+    30
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,11 +85,19 @@ pub struct DeviceConfig {
     pub internet: bool,
     #[serde(default = "default_true")]
     pub mdns: bool,
+    #[serde(default = "default_trash_days")]
+    pub trash_days: u64,
 }
 
 impl Default for DeviceConfig {
     fn default() -> Self {
-        DeviceConfig { name: default_name(), port: default_port(), internet: true, mdns: true }
+        DeviceConfig {
+            name: default_name(),
+            port: default_port(),
+            internet: true,
+            mdns: true,
+            trash_days: default_trash_days(),
+        }
     }
 }
 
@@ -57,6 +106,9 @@ pub struct FolderConfig {
     pub id: String,
     pub key: String,
     pub path: PathBuf,
+    /// Whether `.git` directories sync (docs/07): "sync" (default) or "ignore".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +138,15 @@ impl FolderConfig {
 
     pub fn folder_key(&self) -> Result<[u8; 32], ConfigError> {
         crate::ids::parse_hex::<32>(&self.key).map_err(|_| ConfigError::Invalid(format!("folder key for {}", self.id)))
+    }
+
+    /// Does `.git` sync in this folder?
+    pub fn git_sync(&self) -> Result<bool, ConfigError> {
+        match self.git.as_deref() {
+            None | Some("sync") => Ok(true),
+            Some("ignore") => Ok(false),
+            Some(other) => Err(ConfigError::Invalid(format!("git = {other:?} for {} (use \"sync\" or \"ignore\")", self.id))),
+        }
     }
 }
 

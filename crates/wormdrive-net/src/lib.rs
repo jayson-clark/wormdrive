@@ -77,6 +77,9 @@ pub struct PeerStats {
     pub best_rtt: Option<Duration>,
     /// Remote address of the path in use, when known.
     pub path: String,
+    /// Chunk payload bytes received from / sent to this peer on this connection.
+    pub chunk_bytes_in: u64,
+    pub chunk_bytes_out: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -219,24 +222,44 @@ impl Net {
         folder: FolderId,
         ids: Vec<ChunkId>,
     ) -> Result<Vec<ChunkResp>, NetError> {
-        let conn = {
+        let mut out = Vec::with_capacity(ids.len());
+        self.get_chunks_each(peer, folder, ids, |r| out.push(r)).await?;
+        Ok(out)
+    }
+
+    /// Fetch chunks from a peer over a new stream, handing each reply to `each` as
+    /// it arrives (in request order). An error means the replies stopped early.
+    pub async fn get_chunks_each(
+        &self,
+        peer: &DeviceId,
+        folder: FolderId,
+        ids: Vec<ChunkId>,
+        mut each: impl FnMut(ChunkResp),
+    ) -> Result<(), NetError> {
+        let (conn, stats) = {
             let peers = self.inner.peers.lock().expect("peers lock");
-            peers.get(peer).map(|p| p.conn.clone()).ok_or(NetError::NotConnected(*peer))?
+            let p = peers.get(peer).ok_or(NetError::NotConnected(*peer))?;
+            (p.conn.clone(), p.stats.clone())
         };
         let n = ids.len();
-        let work = async move {
-            let (mut send, mut recv) = conn.open_bi().await.map_err(|e| NetError::Conn(e.to_string()))?;
-            write_frame(&mut send, &wire::encode(&ChunkReq::Get { folder, ids })).await?;
-            send.finish().map_err(|e| NetError::Conn(e.to_string()))?;
-            let mut out = Vec::with_capacity(n);
-            for _ in 0..n {
-                let body = read_frame(&mut recv).await?;
-                let resp: ChunkResp = wire::decode(&body).map_err(|e| NetError::Protocol(e.to_string()))?;
-                out.push(resp);
+        let (mut send, mut recv) = tokio::time::timeout(CONNECT_TIMEOUT, conn.open_bi())
+            .await
+            .map_err(|_| NetError::Timeout)?
+            .map_err(|e| NetError::Conn(e.to_string()))?;
+        write_frame(&mut send, &wire::encode(&ChunkReq::Get { folder, ids })).await?;
+        send.finish().map_err(|e| NetError::Conn(e.to_string()))?;
+        for _ in 0..n {
+            // A stalled stream (not a slow one: each reply is at most one chunk).
+            let body = tokio::time::timeout(Duration::from_secs(60), read_frame(&mut recv))
+                .await
+                .map_err(|_| NetError::Timeout)??;
+            let resp: ChunkResp = wire::decode(&body).map_err(|e| NetError::Protocol(e.to_string()))?;
+            if let ChunkResp::Data { bytes, .. } = &resp {
+                stats.lock().expect("stats").chunk_bytes_in += bytes.len() as u64;
             }
-            Ok(out)
-        };
-        tokio::time::timeout(Duration::from_secs(120), work).await.map_err(|_| NetError::Timeout)?
+            each(resp);
+        }
+        Ok(())
     }
 
     pub async fn shutdown(&self) {
@@ -416,8 +439,14 @@ async fn run_session(
     let Control::Hello { protocol, device, name, instance, folders, devices } = their else {
         return conn.close(2u32.into(), b"expected hello");
     };
-    if device != peer || protocol < 1 {
+    if device != peer {
         return conn.close(2u32.into(), b"bad hello");
+    }
+    if protocol != PROTOCOL {
+        eprintln!(
+            "wormdrive: {name} speaks protocol {protocol}, this device {PROTOCOL}: update wormdrive on both devices"
+        );
+        return conn.close(3u32.into(), b"protocol version mismatch");
     }
     let shared: Vec<FolderId> =
         folders.iter().filter(|f| inner.cfg.folders.contains(&f.folder)).map(|f| f.folder).collect();
@@ -477,11 +506,13 @@ async fn run_session(
     let chunk_net = net.clone();
     let chunk_conn = conn.clone();
     let shared_for_chunks = shared.clone();
+    let server_stats = stats.clone();
     let server = tokio::spawn(async move {
         while let Ok((s, r)) = chunk_conn.accept_bi().await {
             let net = chunk_net.clone();
             let shared = shared_for_chunks.clone();
-            tokio::spawn(async move { serve_chunks(net, s, r, shared).await });
+            let stats = server_stats.clone();
+            tokio::spawn(async move { serve_chunks(net, s, r, shared, stats).await });
         }
     });
 
@@ -557,7 +588,13 @@ fn describe_path(conn: &Connection) -> String {
     out.join(", ")
 }
 
-async fn serve_chunks(net: Net, mut send: SendStream, mut recv: RecvStream, shared: Vec<FolderId>) {
+async fn serve_chunks(
+    net: Net,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    shared: Vec<FolderId>,
+    stats: Arc<Mutex<PeerStats>>,
+) {
     let Ok(body) = read_frame(&mut recv).await else { return };
     let Ok(ChunkReq::Get { folder, ids }) = wire::decode::<ChunkReq>(&body) else { return };
     if !shared.contains(&folder) {
@@ -567,7 +604,10 @@ async fn serve_chunks(net: Net, mut send: SendStream, mut recv: RecvStream, shar
         let src = net.inner.chunks.clone();
         let data = tokio::task::spawn_blocking(move || src.get(&folder, &id)).await.ok().flatten();
         let resp = match data {
-            Some(bytes) => ChunkResp::Data { id, bytes },
+            Some(bytes) => {
+                stats.lock().expect("stats").chunk_bytes_out += bytes.len() as u64;
+                ChunkResp::Data { id, bytes }
+            }
             None => ChunkResp::Missing { id },
         };
         if write_frame(&mut send, &wire::encode(&resp)).await.is_err() {

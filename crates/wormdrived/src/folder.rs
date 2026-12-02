@@ -3,46 +3,65 @@
 //!
 //! ```text
 //!  watcher ──Batch──▶ ┌──────────────── folder thread ────────────────┐
-//!                     │ scan → author records → push to peers         │
+//!                     │ scan → guard → author records → push to peers │
 //!  net ──NetEvent───▶ │ receive → fold → plan jobs ─┐                 │
 //!                     │                             ▼                 │
 //!  staging ─Staged──▶ │ install (trash + rename) → commit → publish   │
 //!   (tokio tasks:     └──────────────────────────────┬────────────────┘
-//!    local chunks,                                   │ chunk fetches, temp files
-//!    peer fetches) ◀─────────────────────────────────┘
+//!    inline, local,                                  │ chunk fetches, temp files
+//!    clone, fetcher) ◀───────────────────────────────┘
 //! ```
+//!
+//! Content for a file being applied comes from, in order (docs/04, "Chunks"):
+//! a whole local copy with the same content hash (cloned), chunks sent inline with
+//! the change, chunks found in local files or in trash, and finally the
+//! [`Fetcher`], which spreads the rest over the connected peers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use wormdrive_chunk::{ChunkId, ChunkKey};
-use wormdrive_core::wire::{ChunkResp, FolderMsg};
-use wormdrive_core::{DeviceId, FileKind, FolderId, Record, ShortId, now_ns};
-use wormdrive_index::Index;
+use wormdrive_core::wire::{FolderMsg, INLINE_MAX};
+use wormdrive_core::{DeviceId, FileKind, Record, RelPath, ShortId, now_ns};
+use wormdrive_index::{Held, Index, LocalState, TransferStats};
 use wormdrive_net::{Net, NetEvent};
 use wormdrive_scan::{ChangeKind, LiveScanner, ScanReport};
-use wormdrive_sync::apply::{Applier, Check, Staged, read_chunk};
+use wormdrive_sync::apply::{Applier, Check, Staged, local_copy, read_chunk};
 use wormdrive_sync::{Folder, Job, Outcome, Written};
 use wormdrive_watch::{Batch, DirtyPath, Sink};
 
+use crate::fetch::{Fetcher, Got};
+use crate::guard::{Guard, GuardConfig, under};
 use crate::log::{Log, bytes, ms};
 
 /// Jobs staging at once.
 const MAX_INFLIGHT: usize = 128;
-/// Chunk ids per fetch request.
-const FETCH_BATCH: usize = 64;
 /// Retry delay for jobs whose content no peer had.
 const RETRY: Duration = Duration::from_secs(2);
 /// Frontier consistency check.
 const RESYNC_EVERY: Duration = Duration::from_secs(300);
+/// Held directories (the CLI may change them), stats.
+const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(2);
+/// Re-check paths blocked by a case collision.
+const COLLISIONS_EVERY: Duration = Duration::from_secs(10);
+/// Expire old trash.
+const TRASH_EVERY: Duration = Duration::from_secs(3600);
+/// Files at least this big are cloned from an identical local copy, if there is
+/// one, instead of copied chunk by chunk.
+const CLONE_MIN: u64 = 1024 * 1024;
+/// Inline content kept for staging.
+const INLINE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+pub type StageResult = Result<(HashMap<String, Staged>, Vec<Written>, TransferStats), StageFail>;
 
 pub enum Ev {
     Batch { batch: Batch, reply: SyncSender<Vec<DirtyPath>> },
     Net(NetEvent),
-    Staged { id: u64, result: Result<(HashMap<String, Staged>, Vec<Written>), StageFail> },
+    Staged { id: u64, result: StageResult },
     Stop,
 }
 
@@ -73,15 +92,56 @@ impl Sink for ChannelSink {
     }
 }
 
+/// Small files' content that arrived inline with their records (FIFO, bounded).
+#[derive(Default)]
+pub struct InlineCache {
+    map: HashMap<ChunkId, Vec<u8>>,
+    order: VecDeque<ChunkId>,
+    bytes: usize,
+}
+
+impl InlineCache {
+    pub fn insert(&mut self, id: ChunkId, data: Vec<u8>) {
+        if self.map.contains_key(&id) {
+            return;
+        }
+        self.bytes += data.len();
+        self.map.insert(id, data);
+        self.order.push_back(id);
+        while self.bytes > INLINE_CACHE_BYTES
+            && let Some(old) = self.order.pop_front()
+        {
+            if let Some(d) = self.map.remove(&old) {
+                self.bytes -= d.len();
+            }
+        }
+    }
+
+    pub fn get(&self, id: &ChunkId) -> Option<&Vec<u8>> {
+        self.map.get(id)
+    }
+}
+
 /// What staging tasks need, shared across them.
 pub struct StageCtx {
     pub root: PathBuf,
-    pub folder: FolderId,
+    pub trash: PathBuf,
     pub key: ChunkKey,
     /// Read-only connection for finding local chunks (dedup) off the folder thread.
     pub ro: Arc<Mutex<Index>>,
     pub applier: Arc<Applier>,
-    pub net: Net,
+    pub fetcher: Fetcher,
+    pub inline: Mutex<InlineCache>,
+    /// Chunk bytes served to peers (counted by the chunk server).
+    pub served: Arc<AtomicU64>,
+}
+
+/// Per-folder settings from the config.
+#[derive(Debug, Clone, Copy)]
+pub struct FolderOpts {
+    pub verbose: bool,
+    pub guard: GuardConfig,
+    pub trash_days: u64,
 }
 
 pub struct FolderActor {
@@ -95,21 +155,34 @@ pub struct FolderActor {
     pub tx: Sender<Ev>,
     pub log: Log,
     pub verbose: bool,
+    opts: FolderOpts,
     inflight: HashMap<u64, Job>,
     busy: HashSet<String>,
     next_job: u64,
     retry_at: Option<Instant>,
     next_resync: Instant,
+    next_housekeeping: Instant,
+    next_collisions: Instant,
+    next_trash: Instant,
     peer_names: HashMap<DeviceId, String>,
     /// Applies since the last progress line (bulk sync).
     progress: Progress,
     scanned: bool,
+    guard: Guard,
+    /// Directories the guard holds (and ones the user allowed), as in the index.
+    held: Vec<Held>,
+    transfer: TransferStats,
+    transfer_saved: TransferStats,
+    served_seen: u64,
+    /// Fetched bytes counted before this run (the fetcher counts this run's).
+    fetched_base: u64,
 }
 
 #[derive(Default)]
 struct Progress {
     files: u64,
     bytes: u64,
+    fetched: u64,
     since: Option<Instant>,
 }
 
@@ -125,8 +198,11 @@ impl FolderActor {
         rt: tokio::runtime::Handle,
         tx: Sender<Ev>,
         log: Log,
-        verbose: bool,
+        opts: FolderOpts,
     ) -> Self {
+        let held = scanner.index().held().unwrap_or_default();
+        let transfer = scanner.index().transfer_stats().unwrap_or_default();
+        let now = Instant::now();
         FolderActor {
             label,
             scanner,
@@ -137,15 +213,25 @@ impl FolderActor {
             rt,
             tx,
             log,
-            verbose,
+            verbose: opts.verbose,
+            opts,
             inflight: HashMap::new(),
             busy: HashSet::new(),
             next_job: 0,
             retry_at: None,
-            next_resync: Instant::now() + RESYNC_EVERY,
+            next_resync: now + RESYNC_EVERY,
+            next_housekeeping: now + HOUSEKEEPING_EVERY,
+            next_collisions: now + COLLISIONS_EVERY,
+            next_trash: now + Duration::from_secs(60),
             peer_names: HashMap::new(),
             progress: Progress::default(),
             scanned: false,
+            guard: Guard::new(opts.guard),
+            held,
+            transfer,
+            transfer_saved: transfer,
+            served_seen: 0,
+            fetched_base: transfer.fetched,
         }
     }
 
@@ -156,7 +242,7 @@ impl FolderActor {
             let first = match rx.recv_timeout(wait.min(Duration::from_secs(1))) {
                 Ok(ev) => Some(ev),
                 Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => return self.save_stats(),
             };
             let mut evs: Vec<Ev> = first.into_iter().collect();
             while evs.len() < 4096
@@ -167,7 +253,7 @@ impl FolderActor {
             let mut outcomes = Vec::new();
             for ev in evs {
                 match ev {
-                    Ev::Stop => return,
+                    Ev::Stop => return self.save_stats(),
                     Ev::Batch { batch, reply } => {
                         let retry = self.on_batch(&batch);
                         let _ = reply.send(retry);
@@ -186,10 +272,24 @@ impl FolderActor {
             if self.retry_at.is_some_and(|t| t <= Instant::now()) {
                 self.retry_at = None;
             }
-            if Instant::now() >= self.next_resync {
-                self.next_resync = Instant::now() + RESYNC_EVERY;
+            let now = Instant::now();
+            if now >= self.next_resync {
+                self.next_resync = now + RESYNC_EVERY;
                 let out = self.folder.resync();
                 self.send(out);
+            }
+            if now >= self.next_housekeeping {
+                self.next_housekeeping = now + HOUSEKEEPING_EVERY;
+                self.reload_held();
+                self.save_stats();
+            }
+            if now >= self.next_collisions {
+                self.next_collisions = now + COLLISIONS_EVERY;
+                self.check_collisions();
+            }
+            if now >= self.next_trash {
+                self.next_trash = now + TRASH_EVERY;
+                self.expire_trash();
             }
             if self.scanned && self.retry_at.is_none() {
                 self.pump();
@@ -217,6 +317,10 @@ impl FolderActor {
         match res {
             Ok(r) => {
                 self.log_scan(batch, &r, done);
+                // The startup scan sees everything as new; the guard is for bursts.
+                if !batch.subtrees.iter().any(|s| s.is_root()) {
+                    self.run_guard(&r);
+                }
                 self.publish(batch.burst);
             }
             Err(e) => self.log.line(&format!("{}: scan failed: {e}", self.label)),
@@ -230,9 +334,107 @@ impl FolderActor {
         retry
     }
 
-    /// Publish local changes (rows the scanner marked) and push them.
+    /// Hold directories that just gained too many new files (docs/02, "Big-directory
+    /// guard").
+    fn run_guard(&mut self, r: &ScanReport) {
+        let added: Vec<(String, bool, u64)> = {
+            let idx = self.scanner.index();
+            r.changes
+                .iter()
+                .filter(|c| c.kind == ChangeKind::Added)
+                .filter_map(|c| {
+                    let row = idx.get_file(&c.path).ok()??;
+                    Some((c.path.clone(), row.kind == FileKind::Dir, row.size))
+                })
+                .collect()
+        };
+        if added.is_empty() {
+            return;
+        }
+        let held = self.held.clone();
+        let tripped =
+            self.guard.observe(Instant::now(), &added, &|d| held.iter().any(|h| under(d, &h.path) || under(&h.path, d)));
+        if tripped.is_empty() {
+            return;
+        }
+        let now = now_ns();
+        let res = self.scanner.index_mut().write(|w| {
+            for t in &tripped {
+                w.held_upsert(&Held { path: t.path.clone(), files: t.files, bytes: t.bytes, since_ns: now, allowed: false })?;
+            }
+            Ok(())
+        });
+        if let Err(e) = res {
+            return self.log.line(&format!("{}: holding directories failed: {e}", self.label));
+        }
+        for t in &tripped {
+            self.log.line(&format!(
+                "{}: holding {}/: it gained {} files ({}) in under {} s. Not syncing it until you run \
+                 `worm ignore {}` or `worm allow {}`",
+                self.label,
+                t.path,
+                t.files,
+                bytes(t.bytes),
+                self.opts.guard.window.as_secs(),
+                self.abs_display(&t.path),
+                self.abs_display(&t.path),
+            ));
+        }
+        self.held = self.scanner.index().held().unwrap_or_default();
+    }
+
+    fn abs_display(&self, rel: &str) -> String {
+        self.ctx.root.join(rel).display().to_string()
+    }
+
+    /// Pick up changes the CLI made to held directories; drop holds on directories
+    /// that are gone or now ignored.
+    fn reload_held(&mut self) {
+        let Ok(mut now) = self.scanner.index().held() else { return };
+        let mut gone = Vec::new();
+        for h in &now {
+            if h.allowed {
+                continue;
+            }
+            let abs = self.ctx.root.join(&h.path);
+            let ignored = RelPath::new(&h.path).is_ok_and(|r| self.applier_tree_ignored(&r));
+            if ignored || std::fs::symlink_metadata(&abs).map(|m| !m.is_dir()).unwrap_or(true) {
+                gone.push(h.path.clone());
+            }
+        }
+        if !gone.is_empty() {
+            let _ = self.scanner.index_mut().write(|w| {
+                for p in &gone {
+                    w.held_remove(p)?;
+                }
+                Ok(())
+            });
+            now.retain(|h| !gone.contains(&h.path));
+        }
+        let was_holding: Vec<&str> = self.held.iter().filter(|h| !h.allowed).map(|h| h.path.as_str()).collect();
+        let holding: Vec<&str> = now.iter().filter(|h| !h.allowed).map(|h| h.path.as_str()).collect();
+        let released: Vec<String> =
+            was_holding.iter().filter(|p| !holding.contains(p)).map(|p| p.to_string()).collect();
+        self.held = now;
+        for p in &released {
+            let why = if self.held.iter().any(|h| &h.path == p) { "allowed" } else { "no longer held" };
+            self.log.line(&format!("{}: {p}/ {why}: syncing it", self.label));
+        }
+        if !released.is_empty() {
+            self.publish(false);
+        }
+    }
+
+    fn applier_tree_ignored(&self, rel: &RelPath) -> bool {
+        self.scanner.tree().lookup(rel, true).is_ignored()
+    }
+
+    /// Publish local changes (rows the scanner marked) and push them, with the
+    /// content of small files inline.
     fn publish(&mut self, burst: bool) {
-        let envs = match self.folder.replica.author_local(self.scanner.index_mut(), burst) {
+        let holding: Vec<String> = self.held.iter().filter(|h| !h.allowed).map(|h| h.path.clone()).collect();
+        let hold = |p: &str| holding.iter().any(|h| under(p, h));
+        let envs = match self.folder.replica.author_local_except(self.scanner.index_mut(), burst, &hold) {
             Ok(e) => e,
             Err(e) => return self.log.line(&format!("{}: publishing failed: {e}", self.label)),
         };
@@ -240,11 +442,43 @@ impl FolderActor {
             return;
         }
         let out = self.folder.push(&envs, None);
-        let peers = out.iter().map(|(p, _)| *p).collect::<HashSet<_>>().len();
+        let peers: Vec<DeviceId> = {
+            let mut p: Vec<DeviceId> = out.iter().map(|(p, _)| *p).collect();
+            p.sort();
+            p.dedup();
+            p
+        };
+        if !peers.is_empty() {
+            let inline = self.inline_content(&envs);
+            if !inline.is_empty() {
+                for p in &peers {
+                    self.net.send(p, self.folder.replica.folder(), FolderMsg::Inline(inline.clone()));
+                }
+            }
+        }
         self.send(out);
         if self.verbose {
-            self.log.line(&format!("{}: published {} record(s) to {peers} peer(s)", self.label, envs.len()));
+            self.log.line(&format!("{}: published {} record(s) to {} peer(s)", self.label, envs.len(), peers.len()));
         }
+    }
+
+    /// The content of small files among `envs`, read back and checked against the
+    /// record (the file may have changed again since it was scanned).
+    fn inline_content(&self, envs: &[wormdrive_core::Envelope]) -> Vec<(ChunkId, Vec<u8>)> {
+        let mut out = Vec::new();
+        for e in envs {
+            let Ok(r) = e.open() else { continue };
+            if r.kind != FileKind::File || r.size == 0 || r.size > INLINE_MAX || r.chunks.len() != 1 {
+                continue;
+            }
+            let Ok(rel) = RelPath::new(&r.path) else { continue };
+            let Ok(data) = std::fs::read(rel.to_path(&self.ctx.root)) else { continue };
+            let (id, len) = r.chunks[0];
+            if data.len() as u64 == r.size && data.len() == len as usize && self.ctx.key.id(&data) == id {
+                out.push((id, data));
+            }
+        }
+        out
     }
 
     fn log_scan(&self, batch: &Batch, r: &ScanReport, done: Instant) {
@@ -299,6 +533,7 @@ impl FolderActor {
                 let path = self.net.peer_stats(&peer).map(|s| s.path).unwrap_or_default();
                 self.log.line(&format!("{}: connected to {name} ({})", self.label, path));
                 let out = self.folder.connected(peer);
+                self.ctx.fetcher.set_peers(self.folder.peers().copied().collect());
                 self.send(out);
             }
             NetEvent::Disconnected { peer, reason } => {
@@ -307,11 +542,20 @@ impl FolderActor {
                     self.log.line(&format!("{}: disconnected from {name}: {reason}", self.label));
                 }
                 self.folder.disconnected(&peer);
+                self.ctx.fetcher.set_peers(self.folder.peers().copied().collect());
+            }
+            NetEvent::Folder { msg: FolderMsg::Inline(chunks), .. } => {
+                let mut cache = self.ctx.inline.lock().expect("inline cache");
+                for (id, data) in chunks {
+                    if data.len() as u64 <= INLINE_MAX && self.ctx.key.id(&data) == id {
+                        cache.insert(id, data);
+                    }
+                }
             }
             NetEvent::Folder { peer, msg, .. } => {
                 let idx = self.scanner.index_mut();
                 match self.folder.on_msg(idx, peer, msg) {
-                    Ok((out, new, stats)) => {
+                    Ok((out, _new, stats)) => {
                         self.send(out);
                         if self.verbose && (stats.new > 0 || stats.invalid > 0) {
                             self.log.line(&format!(
@@ -321,7 +565,6 @@ impl FolderActor {
                                 if stats.invalid > 0 { format!(", {} invalid", stats.invalid) } else { String::new() }
                             ));
                         }
-                        let _ = new;
                     }
                     Err(e) => self.log.line(&format!("{}: receive failed: {e}", self.label)),
                 }
@@ -341,7 +584,7 @@ impl FolderActor {
             let mut skip = self.busy.clone();
             skip.extend(tried.iter().cloned());
             let room = MAX_INFLIGHT - self.inflight.len();
-            let jobs = {
+            let mut jobs = {
                 let idx = self.scanner.index_mut();
                 match self.folder.replica.plan(idx, &skip, room.min(256)) {
                     Ok(j) => j,
@@ -351,6 +594,9 @@ impl FolderActor {
             if jobs.is_empty() {
                 return;
             }
+            // Deletions and other jobs without content first: what they move to
+            // trash is then there to copy from (the old side of a rename).
+            jobs.sort_by_key(needs_content);
             let mut outcomes = Vec::new();
             for job in jobs {
                 tried.insert(job.path.clone());
@@ -374,13 +620,8 @@ impl FolderActor {
                 return Some(Outcome::Stale { job });
             }
             Check::Ignored => return Some(Outcome::Ignored { job }),
-            Check::Collision(p) => {
-                self.log.line(&format!(
-                    "{}: not writing {p}: a name differing only in case is already there; rename one of them",
-                    self.label
-                ));
-                return Some(Outcome::Ignored { job });
-            }
+            Check::Collision(p) if p == job.path => return Some(Outcome::Collision { job }),
+            Check::Collision(_) => return Some(Outcome::Unavailable { job }),
         }
         let mut files: Vec<Record> = Vec::new();
         if job.write && job.target.kind == FileKind::File {
@@ -392,7 +633,9 @@ impl FolderActor {
             }
         }
         if files.is_empty() {
-            return Some(self.applier.install(self.scanner.index(), job, HashMap::new(), Vec::new()));
+            let o = self.applier.install(self.scanner.index(), job, HashMap::new(), Vec::new());
+            self.record_trash();
+            return Some(o);
         }
         self.next_job += 1;
         let id = self.next_job;
@@ -400,36 +643,63 @@ impl FolderActor {
         for c in &job.copies {
             self.busy.insert(c.record.path.clone());
         }
-        let peers: Vec<DeviceId> = self.folder.peers().copied().collect();
         let origin = job.from.and_then(|(o, _)| self.folder.replica.device_of(o));
-        let peers = order_peers(peers, origin);
         self.inflight.insert(id, job);
         let ctx = self.ctx.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let result = stage_files(&ctx, files, &peers).await;
+            let result = stage_files(&ctx, files, origin).await;
             let _ = tx.send(Ev::Staged { id, result });
         });
         None
     }
 
-    fn on_staged(
-        &mut self,
-        id: u64,
-        result: Result<(HashMap<String, Staged>, Vec<Written>), StageFail>,
-    ) -> Option<Outcome> {
+    /// Note in the index what the applier just moved to trash, with the chunk layout
+    /// of what was at each path (still in the index until the outcome commits).
+    fn record_trash(&mut self) {
+        let trashed = self.applier.take_trashed();
+        if trashed.is_empty() {
+            return;
+        }
+        let res = (|| {
+            let idx = self.scanner.index_mut();
+            let tx = idx.tx()?;
+            for mut e in trashed {
+                let row = tx.get_file(&e.path)?;
+                let tracked = row.filter(|r| {
+                    r.kind == FileKind::File
+                        && e.kind == FileKind::File
+                        && r.local_state != LocalState::Ignored
+                        && r.size == e.size
+                });
+                e.content_hash = tracked.as_ref().and_then(|r| r.content_hash);
+                tx.w().trash_add(&e, tracked.is_some())?;
+            }
+            tx.commit()
+        })();
+        if let Err(e) = res {
+            self.log.line(&format!("{}: recording trash failed: {e}", self.label));
+        }
+    }
+
+    fn on_staged(&mut self, id: u64, result: StageResult) -> Option<Outcome> {
         let job = self.inflight.remove(&id)?;
         self.busy.remove(&job.path);
         for c in &job.copies {
             self.busy.remove(&c.record.path);
         }
         Some(match result {
-            Ok((staged, created)) => {
+            Ok((staged, created, stats)) => {
                 let o = self.applier.install(self.scanner.index(), job, staged, created);
+                self.record_trash();
                 if let Outcome::Stale { job } = &o {
                     let mut paths = vec![job.path.clone()];
                     paths.extend(job.copies.iter().map(|c| c.record.path.clone()));
                     self.rescan(&paths);
+                }
+                if matches!(o, Outcome::Done { .. }) {
+                    self.transfer.add(&TransferStats { fetched: 0, ..stats });
+                    self.progress.fetched += stats.fetched;
                 }
                 o
             }
@@ -445,7 +715,7 @@ impl FolderActor {
     /// Scan paths that turned out to differ from the index, and publish.
     fn rescan(&mut self, paths: &[String]) {
         let now = Instant::now();
-        let ps: Vec<_> = paths.iter().filter_map(|p| wormdrive_core::RelPath::new(p).ok()).map(|p| (p, now)).collect();
+        let ps: Vec<_> = paths.iter().filter_map(|p| RelPath::new(p).ok()).map(|p| (p, now)).collect();
         if let Err(e) = self.scanner.scan(&ps, &[]) {
             self.log.line(&format!("{}: rescan failed: {e}", self.label));
         }
@@ -467,6 +737,11 @@ impl FolderActor {
                     }
                 }
                 Outcome::Unavailable { .. } => unavailable = true,
+                Outcome::Collision { job } => lines.push(format!(
+                    "not writing {}: a name differing only in case is already there on this filesystem; \
+                     rename one of them and it will sync",
+                    job.path
+                )),
                 Outcome::Stale { .. } | Outcome::Ignored { .. } => {}
             }
         }
@@ -504,10 +779,11 @@ impl FolderActor {
         if self.progress.files > 3 || !idle {
             let pending = self.scanner.index().pending_count().unwrap_or(0);
             self.log.line(&format!(
-                "{}: ← applied {} changes ({}) in {}{}",
+                "{}: ← applied {} changes ({}, {} fetched) in {}{}",
                 self.label,
                 self.progress.files,
                 bytes(self.progress.bytes),
+                bytes(self.progress.fetched),
                 ms(since.elapsed()),
                 if pending > 0 { format!(", {pending} pending") } else { String::new() }
             ));
@@ -550,6 +826,57 @@ impl FolderActor {
         }
         s
     }
+
+    // ---- housekeeping ----
+
+    /// Persist transfer counters for `worm status`.
+    fn save_stats(&mut self) {
+        let served = self.ctx.served.load(Ordering::Relaxed);
+        self.transfer.served += served - self.served_seen;
+        self.served_seen = served;
+        self.transfer.fetched = self.fetched_base + self.ctx.fetcher.received();
+        if self.transfer != self.transfer_saved && self.scanner.index().set_transfer_stats(&self.transfer).is_ok() {
+            self.transfer_saved = self.transfer;
+        }
+    }
+
+    /// Retry paths blocked by a case collision once the other name is gone.
+    fn check_collisions(&mut self) {
+        let Ok(paths) = self.scanner.index().collisions() else { return };
+        let clear: Vec<String> = paths.into_iter().filter(|p| !self.applier.still_collides(p)).collect();
+        if clear.is_empty() {
+            return;
+        }
+        let _ = self.scanner.index_mut().write(|w| {
+            for p in &clear {
+                w.collision_remove(p)?;
+            }
+            Ok(())
+        });
+        for p in &clear {
+            self.log.line(&format!("{}: {p}: no longer collides; syncing it", self.label));
+        }
+    }
+
+    fn expire_trash(&mut self) {
+        let cutoff = now_ns() - (self.opts.trash_days as i64) * 86_400 * 1_000_000_000;
+        let trash = self.ctx.trash.clone();
+        match wormdrive_sync::trash::expire(self.scanner.index_mut(), &trash, cutoff) {
+            Ok(e) if e.entries > 0 => self.log.line(&format!(
+                "{}: trash: removed {} entries ({}) older than {} days",
+                self.label,
+                e.entries,
+                bytes(e.bytes),
+                self.opts.trash_days
+            )),
+            Ok(_) => {}
+            Err(e) => self.log.line(&format!("{}: expiring trash failed: {e}", self.label)),
+        }
+    }
+}
+
+fn needs_content(j: &Job) -> bool {
+    (j.write && j.target.kind == FileKind::File) || j.copies.iter().any(|c| c.record.kind == FileKind::File)
 }
 
 fn change_label(k: ChangeKind) -> &'static str {
@@ -562,93 +889,158 @@ fn change_label(k: ChangeKind) -> &'static str {
     }
 }
 
-/// Ask the record's origin first, then everyone else.
-fn order_peers(mut peers: Vec<DeviceId>, origin: Option<DeviceId>) -> Vec<DeviceId> {
-    if let Some(o) = origin {
-        peers.sort_by_key(|p| *p != o);
-    }
-    peers
-}
-
-/// Assemble each file into a temp file: chunks found locally first (dedup), the
-/// rest from peers.
-async fn stage_files(
-    ctx: &Arc<StageCtx>,
-    files: Vec<Record>,
-    peers: &[DeviceId],
-) -> Result<(HashMap<String, Staged>, Vec<Written>), StageFail> {
+/// Assemble each file into a temp file.
+async fn stage_files(ctx: &Arc<StageCtx>, files: Vec<Record>, origin: Option<DeviceId>) -> StageResult {
     let mut staged = HashMap::new();
     let mut created = Vec::new();
+    let mut stats = TransferStats::default();
     for r in files {
-        let (s, c) = stage_one(ctx, r.clone(), peers).await?;
+        let (s, c, st) = match stage_one(ctx, r.clone(), origin, true).await {
+            // A clone that didn't verify (its source changed since it was scanned):
+            // assemble it chunk by chunk instead.
+            Err(StageFail::Unavailable(why)) if why == CLONE_MISMATCH => stage_one(ctx, r.clone(), origin, false).await?,
+            other => other?,
+        };
         created.extend(c);
+        stats.add(&st);
         staged.insert(r.path.clone(), s);
     }
-    Ok((staged, created))
+    Ok((staged, created, stats))
 }
 
-async fn stage_one(ctx: &Arc<StageCtx>, r: Record, peers: &[DeviceId]) -> Result<(Staged, Vec<Written>), StageFail> {
-    // Local part: create the temp file and fill in chunks we already have.
+const CLONE_MISMATCH: &str = "cloned copy didn't match";
+
+async fn stage_one(
+    ctx: &Arc<StageCtx>,
+    r: Record,
+    origin: Option<DeviceId>,
+    allow_clone: bool,
+) -> Result<(Staged, Vec<Written>, TransferStats), StageFail> {
+    let io = |e: std::io::Error| StageFail::Io(e.to_string());
+    // Local part: create the temp file; clone a whole local copy, or fill in the
+    // chunks we already have.
     let c2 = ctx.clone();
     let r2 = r.clone();
-    let (staging, created, missing) = tokio::task::spawn_blocking(move || {
+    let (mut st, created, missing, mut stats, cloned) = tokio::task::spawn_blocking(move || {
         let mut created = Vec::new();
-        let mut st = c2.applier.stage(&r2, &mut created).map_err(|e| StageFail::Io(e.to_string()))?;
+        let mut st = c2.applier.stage(&r2, &mut created).map_err(io)?;
+        let mut stats = TransferStats::default();
+        if allow_clone
+            && r2.size >= CLONE_MIN
+            && let Some(hash) = &r2.content_hash
+        {
+            let src = {
+                let ro = c2.ro.lock().expect("ro index");
+                local_copy(&c2.root, &c2.trash, &ro, hash, r2.size)
+            };
+            if let Some(src) = src
+                && st.clone_from(&src).is_ok()
+            {
+                stats.cloned = r2.size;
+                return Ok::<_, StageFail>((st, created, Vec::new(), stats, true));
+            }
+        }
+        // An edit to a big file: start from a clone of the current version and
+        // write only the chunks that differ (same id at the same offset is the same
+        // bytes; the final hash check covers a base that changed meanwhile).
+        let mut base: HashMap<u64, (ChunkId, u32)> = HashMap::new();
+        let mut based = false;
+        if allow_clone && r2.size >= CLONE_MIN {
+            let (layout, abs) = {
+                let ro = c2.ro.lock().expect("ro index");
+                let row = ro.get_file(&r2.path).ok().flatten();
+                let layout = match row {
+                    Some(row) if row.kind == FileKind::File && row.local_state != LocalState::Ignored => {
+                        ro.chunks_of(&r2.path).unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                };
+                (layout, RelPath::new(&r2.path).ok().map(|p| p.to_path(&c2.root)))
+            };
+            if !layout.is_empty()
+                && let Some(abs) = abs
+                && st.clone_from(&abs).is_ok()
+            {
+                based = true;
+                base = layout.into_iter().map(|c| (c.offset, (c.id, c.len))).collect();
+            }
+        }
         let mut missing: Vec<(u64, ChunkId, u32)> = Vec::new();
         let mut off = 0u64;
-        let ro = c2.ro.lock().expect("ro index");
         for (id, len) in &r2.chunks {
-            match read_chunk(&c2.root, &ro, &c2.key, id) {
-                Some(b) if b.len() == *len as usize => {
-                    st.write_at(off, &b).map_err(|e| StageFail::Io(e.to_string()))?
+            if base.get(&off) == Some(&(*id, *len)) {
+                stats.cloned += *len as u64;
+                off += *len as u64;
+                continue;
+            }
+            let inline = c2.inline.lock().expect("inline cache").get(id).filter(|b| b.len() == *len as usize).cloned();
+            if let Some(b) = inline {
+                st.write_at(off, &b).map_err(io)?;
+                stats.inline += *len as u64;
+            } else {
+                let local = {
+                    let ro = c2.ro.lock().expect("ro index");
+                    read_chunk(&c2.root, &c2.trash, &ro, &c2.key, id)
+                };
+                match local {
+                    Some(b) if b.len() == *len as usize => {
+                        st.write_at(off, &b).map_err(io)?;
+                        stats.local += *len as u64;
+                    }
+                    _ => missing.push((off, *id, *len)),
                 }
-                _ => missing.push((off, *id, *len)),
             }
             off += *len as u64;
         }
-        Ok::<_, StageFail>((st, created, missing))
+        Ok((st, created, missing, stats, based))
     })
     .await
     .map_err(|e| StageFail::Io(e.to_string()))??;
 
     // Network part.
-    let mut st = staging;
-    let mut missing = missing;
-    for peer in peers {
-        if missing.is_empty() {
-            break;
+    if !missing.is_empty() {
+        let mut at: HashMap<ChunkId, Vec<(u64, u32)>> = HashMap::new();
+        let mut want: Vec<(ChunkId, u32)> = Vec::new();
+        for (off, id, len) in &missing {
+            let e = at.entry(*id).or_default();
+            if e.is_empty() {
+                want.push((*id, *len));
+            }
+            e.push((*off, *len));
         }
-        let mut still = Vec::new();
-        for batch in missing.chunks(FETCH_BATCH) {
-            let ids: Vec<ChunkId> = batch.iter().map(|(_, id, _)| *id).collect();
-            let resp = match ctx.net.get_chunks(peer, ctx.folder, ids).await {
-                Ok(r) => r,
-                Err(_) => {
-                    still.extend_from_slice(batch);
-                    continue;
-                }
-            };
-            for ((off, id, len), resp) in batch.iter().zip(resp) {
-                match resp {
-                    ChunkResp::Data { id: got, bytes }
-                        if got == *id && bytes.len() == *len as usize && ctx.key.id(&bytes) == *id =>
-                    {
-                        if let Err(e) = st.write_at(*off, &bytes) {
-                            return Err(StageFail::Io(e.to_string()));
-                        }
+        let mut rx = ctx.fetcher.fetch(&want, r.size, origin);
+        let mut left = want.len();
+        while left > 0 {
+            match rx.recv().await {
+                Some(Got::Chunk(id, data)) => {
+                    let Some(offs) = at.remove(&id) else { continue };
+                    for (off, _) in offs {
+                        st.write_at(off, &data).map_err(io)?;
+                        stats.fetched += data.len() as u64;
                     }
-                    _ => still.push((*off, *id, *len)),
+                    left -= 1;
                 }
+                Some(Got::Missing(id)) => {
+                    if at.remove(&id).is_some() {
+                        return Err(StageFail::Unavailable(format!(
+                            "{} chunk(s) not found on any connected peer",
+                            left
+                        )));
+                    }
+                }
+                None => return Err(StageFail::Unavailable("fetcher went away".into())),
             }
         }
-        missing = still;
-    }
-    if !missing.is_empty() {
-        return Err(StageFail::Unavailable(format!("{} chunk(s) not found on any connected peer", missing.len())));
     }
     let staged = tokio::task::spawn_blocking(move || st.finish(&r))
         .await
         .map_err(|e| StageFail::Io(e.to_string()))?
-        .map_err(|e| StageFail::Unavailable(e.to_string()))?;
-    Ok((staged, created))
+        .map_err(|e| {
+            if cloned && e.kind() == std::io::ErrorKind::InvalidData {
+                StageFail::Unavailable(CLONE_MISMATCH.into())
+            } else {
+                StageFail::Unavailable(e.to_string())
+            }
+        })?;
+    Ok((staged, created, stats))
 }

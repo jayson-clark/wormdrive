@@ -79,6 +79,10 @@ pub enum Outcome {
     Unavailable { job: Job },
     /// The path is ignored on this device: drop the remote records.
     Ignored { job: Job },
+    /// A name differing only in case (or normalization) is in the way on this
+    /// filesystem. The records stay pending, and the path is skipped until the
+    /// driver sees the other name gone (docs/04, "Case collisions").
+    Collision { job: Job },
 }
 
 /// Counters for one [`Replica::receive`].
@@ -189,7 +193,19 @@ impl Replica {
     /// Publish every locally changed path as a record of ours. `burst` groups them
     /// under one batch id (docs/04, "Batches").
     pub fn author_local(&mut self, idx: &mut Index, burst: bool) -> Result<Vec<Envelope>, Error> {
-        let rows = idx.local_newer()?;
+        self.author_local_except(idx, burst, &|_| false)
+    }
+
+    /// [`Replica::author_local`], leaving paths for which `hold` is true unpublished
+    /// (the big-directory guard). They stay marked as local changes.
+    pub fn author_local_except(
+        &mut self,
+        idx: &mut Index,
+        burst: bool,
+        hold: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<Envelope>, Error> {
+        let mut rows = idx.local_newer()?;
+        rows.retain(|(r, _)| !hold(&r.path));
         if rows.is_empty() {
             return Ok(Vec::new());
         }
@@ -357,6 +373,9 @@ impl Replica {
             Some((row, sync)) => (Some(row), sync),
             None => (None, SyncState::default()),
         };
+        if idx.is_collision(path)? {
+            return Ok(Plan::Wait);
+        }
         if let Some(r) = &row {
             match r.local_state {
                 // Publish the local change first; it may conflict.
@@ -604,6 +623,9 @@ impl Replica {
                     for k in tx.pending_for(&job.path)? {
                         tx.w().pending_remove(&job.path, k.0, k.1)?;
                     }
+                }
+                Outcome::Collision { job } => {
+                    tx.w().collision_add(&job.path, now_ns())?;
                 }
                 Outcome::Stale { .. } | Outcome::Unavailable { .. } => {}
             }

@@ -18,12 +18,12 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use wormdrive_chunk::{ChunkId, ChunkKey, ChunkRef, ContentHash};
 use wormdrive_core::{FileKind, Record, RelPath};
 use wormdrive_ignore::IgnoreTree;
-use wormdrive_index::{FileRow, Index, LocalState};
+use wormdrive_index::{FileRow, Index, LocalState, TrashEntry};
 
 use crate::replica::{Base, Job, Outcome, Written};
 
@@ -45,6 +45,10 @@ pub struct Applier {
     tree: Arc<IgnoreTree>,
     trash: PathBuf,
     case_insensitive: bool,
+    /// What [`Applier::install`] moved to trash since the last
+    /// [`Applier::take_trashed`]: the caller records it in the index (before
+    /// committing the outcomes, while the old chunk rows are still there).
+    trashed: Mutex<Vec<TrashEntry>>,
 }
 
 /// A temp file being filled with a record's content. Removed if dropped unfinished.
@@ -78,11 +82,27 @@ impl Applier {
     pub fn new(tree: Arc<IgnoreTree>, trash: PathBuf) -> Applier {
         let root = tree.engine().root().to_path_buf();
         let case_insensitive = probe_case_insensitive(&root);
-        Applier { root, tree, trash, case_insensitive }
+        Applier { root, tree, trash, case_insensitive, trashed: Mutex::new(Vec::new()) }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn trash_dir(&self) -> &Path {
+        &self.trash
+    }
+
+    /// Entries moved to trash since the last call (kind and size from disk; content
+    /// hash unknown: the index row for the path has it).
+    pub fn take_trashed(&self) -> Vec<TrashEntry> {
+        std::mem::take(&mut *self.trashed.lock().expect("trashed lock"))
+    }
+
+    /// Is a remote record for `path` still blocked by a name differing only in
+    /// case (or normalization)?
+    pub fn still_collides(&self, path: &str) -> bool {
+        fs::symlink_metadata(self.abs(path)).is_ok() && !self.exact_name_exists(path)
     }
 
     pub fn case_insensitive(&self) -> bool {
@@ -233,12 +253,9 @@ impl Applier {
             Check::Ok => {}
             Check::Stale(_) => return Outcome::Stale { job },
             Check::Ignored => return Outcome::Ignored { job },
-            Check::Collision(p) => {
-                eprintln!(
-                    "wormdrive: not writing {p}: another name differing only in case is already there; rename one of them"
-                );
-                return Outcome::Ignored { job };
-            }
+            Check::Collision(p) if p == job.path => return Outcome::Collision { job },
+            // A conflict copy's name collides: rare enough to just try again later.
+            Check::Collision(_) => return Outcome::Unavailable { job },
         }
         let stamp = wormdrive_core::record::utc_minute(wormdrive_core::now_ns()).replace('-', "T");
         let trash = self.trash.join(stamp);
@@ -395,6 +412,23 @@ impl Applier {
             fs::create_dir_all(p)?;
         }
         let dest = unique(dest);
+        if let (Ok(md), Ok(rel_trash)) = (fs::symlink_metadata(abs), dest.strip_prefix(&self.trash)) {
+            let kind = if md.is_dir() {
+                FileKind::Dir
+            } else if md.file_type().is_symlink() {
+                FileKind::Symlink
+            } else {
+                FileKind::File
+            };
+            self.trashed.lock().expect("trashed lock").push(TrashEntry {
+                trash_path: rel_trash.to_string_lossy().into_owned(),
+                path: rel.to_string(),
+                at_ns: wormdrive_core::now_ns(),
+                kind,
+                size: if kind == FileKind::File { md.len() } else { 0 },
+                content_hash: None,
+            });
+        }
         if remove {
             match fs::rename(abs, &dest) {
                 Ok(()) => return Ok(()),
@@ -420,6 +454,18 @@ enum Place {
 }
 
 impl Staging {
+    /// Fill the temp file with a copy of `src` (a local file with the same
+    /// content): a copy-on-write clone where the filesystem supports it (APFS,
+    /// btrfs, XFS), else an in-kernel copy. [`Staging::finish`] still verifies it.
+    pub fn clone_from(&mut self, src: &Path) -> io::Result<()> {
+        fs::remove_file(&self.tmp)?;
+        let res = fs::copy(src, &self.tmp);
+        // Whatever happened, keep an open temp file at our name.
+        let reopen = OpenOptions::new().read(true).write(true).create(true).truncate(res.is_err()).open(&self.tmp);
+        self.file = reopen?;
+        res.map(|_| ())
+    }
+
     pub fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         self.file.write_all_at(data, offset)
     }
@@ -451,15 +497,38 @@ impl Staging {
     }
 }
 
-/// Read a chunk from wherever the index says it is in the working tree, verifying
-/// its id (the file may have changed since it was scanned).
-pub fn read_chunk(root: &Path, idx: &Index, key: &ChunkKey, id: &ChunkId) -> Option<Vec<u8>> {
-    for (path, off, len) in idx.chunk_locations(id).ok()? {
-        let Ok(rel) = RelPath::new(&path) else { continue };
-        let Ok(f) = File::open(rel.to_path(root)) else { continue };
+/// Read a chunk from wherever the index says it is: in the working tree, else in
+/// the folder's trash (what sync replaced or deleted, e.g. the old side of a
+/// rename). Verified against its id, since a file may have changed since it was
+/// scanned.
+pub fn read_chunk(root: &Path, trash: &Path, idx: &Index, key: &ChunkKey, id: &ChunkId) -> Option<Vec<u8>> {
+    let live = idx.chunk_locations(id).ok().unwrap_or_default();
+    let live = live.into_iter().filter_map(|(p, off, len)| Some((RelPath::new(&p).ok()?.to_path(root), off, len)));
+    let trashed = idx.trash_chunk_locations(id).ok().unwrap_or_default();
+    let trashed = trashed.into_iter().filter_map(|(p, off, len)| Some((trash_file(trash, &p)?, off, len)));
+    for (abs, off, len) in live.chain(trashed) {
+        let Ok(f) = File::open(&abs) else { continue };
         let mut buf = vec![0u8; len as usize];
         if f.read_exact_at(&mut buf, off).is_ok() && key.id(&buf) == *id {
             return Some(buf);
+        }
+    }
+    None
+}
+
+/// A trash entry's file, refusing anything that would leave the trash directory.
+pub fn trash_file(trash: &Path, trash_path: &str) -> Option<PathBuf> {
+    let p = Path::new(trash_path);
+    p.components().all(|c| matches!(c, std::path::Component::Normal(_))).then(|| trash.join(p))
+}
+
+/// A local file (tracked, or in trash) whose content is `hash`, to clone instead
+/// of assembling chunk by chunk.
+pub fn local_copy(root: &Path, trash: &Path, idx: &Index, hash: &ContentHash, size: u64) -> Option<PathBuf> {
+    for (p, in_trash) in idx.copies_of(hash, 8).ok()? {
+        let abs = if in_trash { trash_file(trash, &p)? } else { RelPath::new(&p).ok()?.to_path(root) };
+        if fs::symlink_metadata(&abs).is_ok_and(|m| m.is_file() && m.len() == size) {
+            return Some(abs);
         }
     }
     None

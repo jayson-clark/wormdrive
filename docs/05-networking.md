@@ -142,7 +142,7 @@ Concurrency per peer is capped (e.g. 16 in-flight streams). When several peers h
 
 ### Small-change fast path
 
-Most saves are small source files. When the content of a record is ≤ 8 KiB, the sender includes the chunk inline with the `Entries` push to trusted peers. That saves one round trip, which barely matters on a LAN but helps noticeably over a relay.
+Most saves are small source files. When the content of a record is ≤ 8 KiB, the sender includes the chunk inline with the `Entries` push to trusted peers (as a `FolderMsg::Inline` message just before it, protocol version 2). That saves one round trip, which barely matters on a LAN but helps noticeably over a relay.
 
 ## Blind peers
 

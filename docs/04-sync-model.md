@@ -76,7 +76,7 @@ Logs grow forever unless compacted. Periodically (e.g. every 10k records), a dev
 
 - Chunk IDs are **keyed BLAKE3** of the plaintext chunk, so identical content dedupes within a folder without leaking equality to outsiders.
 - After applying a record's metadata, the receiver needs the chunks it doesn't already have:
-  1. **Local dedup first:** look up each `ChunkId` in the local `chunks` table. If it exists in any local file, copy it from there. This makes renames and moves of large files nearly free: the receiver sees delete + create and finds all the chunks locally.
+  1. **Local dedup first:** look up each `ChunkId` in the local `chunks` table. If it exists in any local file, copy it from there. This makes renames and moves of large files nearly free: the receiver sees delete + create and finds all the chunks locally. The deleted side is in trash by then, so trash entries keep their chunk layout too, and deletions are applied before the jobs that need content. A file of ≥ 1 MiB whose whole content exists locally is cloned (copy-on-write where the filesystem supports it); an edit to a big file starts from a clone of the current version and writes only the chunks that changed.
   2. **Fetch the rest** from peers, in parallel, preferring the lowest-latency peer that has them. Trusted peers serve from their working tree. Blind peers serve encrypted chunks they stored.
 - On a trusted device, chunks are encrypted only when sent to a **blind peer** (or fetched from one). Between trusted peers, the QUIC/TLS session already encrypts and authenticates, so chunks go as plaintext inside the session. That saves a layer of AEAD on the hot LAN path.
 
@@ -120,7 +120,7 @@ Edit-vs-delete conflicts: **the edit wins**, and the file comes back. Losing an 
 
 If `README.md` and `readme.md` both exist remotely and this device's filesystem is case-insensitive, the second one gets marked `conflict` in the index and isn't written. A notification asks the user to rename one of them. The other devices are unaffected.
 
-*M2:* the applier detects the collision, logs a warning and skips the record (it isn't marked in the index yet, and is retried only when a newer record for that path arrives).
+*M3:* the path goes into the index's `collisions` table (not `files`, so a scan never mistakes it for a deletion) and its records stay pending. The daemon re-checks every 10 s and applies them once the other name is gone. `worm status` lists them.
 
 ## What's synced per entry
 

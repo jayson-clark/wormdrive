@@ -4168,6 +4168,7 @@ dependencies = [
  "wormdrive-index",
  "wormdrive-net",
  "wormdrive-scan",
+ "wormdrive-sync",
  "wormdrive-watch",
 ]
 

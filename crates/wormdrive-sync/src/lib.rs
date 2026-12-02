@@ -9,6 +9,7 @@ pub mod apply;
 pub mod replica;
 pub mod session;
 pub mod sim;
+pub mod trash;
 
 pub use replica::{Base, Copy, Job, Outcome, Received, Replica, Written};
 pub use session::{Folder, Outbox};

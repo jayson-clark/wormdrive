@@ -33,6 +33,10 @@ impl LiveScanner {
         &self.index
     }
 
+    pub fn tree(&self) -> &Arc<IgnoreTree> {
+        &self.tree
+    }
+
     pub fn index_mut(&mut self) -> &mut Index {
         &mut self.index
     }
