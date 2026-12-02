@@ -1,0 +1,102 @@
+# 01 — Overview & architecture
+
+## Core concepts
+
+| Term | Meaning |
+| --- | --- |
+| **Device** | One installation of wormdrive. Identified by an Ed25519 keypair (its `DeviceId` is the public key). |
+| **Folder** | A directory tree synced between devices. Has a random `FolderId` and a 256-bit **folder key**. A device can sync many folders. |
+| **Trusted device** | A device that holds the folder key. It can read and write the folder's plaintext. Your laptop, desktop, dev box. |
+| **Blind peer** | A device that participates in a folder *without* the folder key. It stores and forwards encrypted records and chunks so trusted devices don't need to be online at the same time. |
+| **Record** | One signed, encrypted entry describing a change to a path (new content, deletion, metadata). See [04](04-sync-model.md). |
+| **Chunk** | A content-defined piece of a file's content, addressed by a keyed BLAKE3 hash. |
+| **Log** | Each device's append-only sequence of records it authored. Sync is exchanging logs. |
+
+## Topology
+
+Every device is a full peer, and any two devices that can reach each other sync directly. There's no coordinator.
+
+```mermaid
+graph LR
+  L[Laptop<br/>trusted] <-- LAN, direct QUIC --> D[Desktop<br/>trusted]
+  L <-- internet, hole-punched or relayed --> B[(Blind peer<br/>VPS / NAS)]
+  D <--> B
+  R[Remote dev box<br/>trusted] <--> B
+  R <-.-> L
+```
+
+- **Both online:** devices sync directly, so latency is bounded by the network RTT.
+- **Only one online:** changes go to the blind peer (if one is configured) and the other device picks them up when it comes online.
+- **No blind peer:** works like Syncthing. Changes propagate when two devices are online at the same time.
+
+Changes travel transitively. If the laptop and remote box never meet, they still converge through the desktop or blind peer, because every peer stores and forwards every device's log.
+
+## Components
+
+```
+┌────────────────────────────── wormdrived (daemon) ──────────────────────────────┐
+│                                                                                 │
+│  ┌──────────┐   ┌────────────┐   ┌──────────┐   ┌───────────┐   ┌────────────┐  │
+│  │ Watcher  │──▶│  Ignore    │──▶│ Scanner  │──▶│  Index    │──▶│ Sync       │  │
+│  │ (OS      │   │  engine    │   │ (stat,   │   │ (SQLite)  │   │ engine     │  │
+│  │ events)  │   └────────────┘   │ hash,    │   └───────────┘   │ (logs, VVs,│  │
+│  └──────────┘                    │ chunk)   │         ▲         │ conflicts) │  │
+│                                  └──────────┘         │         └─────┬──────┘  │
+│  ┌──────────┐   ┌────────────┐                        │               │         │
+│  │ Applier  │◀──│  Crypto    │◀───────────────────────┴───────────────┤         │
+│  │ (temp +  │   │            │                                        ▼         │
+│  │ rename,  │   └────────────┘                                 ┌────────────┐   │
+│  │ trash)   │                                                  │ Net (iroh) │◀──┼──▶ peers
+│  └──────────┘                                                  └────────────┘   │
+│                                                                                 │
+│  Control socket (Unix domain socket / named pipe) ◀──── `worm` CLI, tray app    │
+└─────────────────────────────────────────────────────────────────────────────────┘
+```
+
+A single long-running daemon (`wormdrived`) per user owns all folders. The `worm` CLI and any future GUI talk to it over a local control socket.
+
+## Crate layout (Cargo workspace)
+
+```
+crates/
+  wormdrive-core/     # data model: paths, records, version vectors, folder config
+  wormdrive-ignore/   # layered ignore engine (wraps the `ignore` crate)
+  wormdrive-watch/    # platform watchers + debounce/settle pipeline
+  wormdrive-index/    # SQLite-backed local index + log storage
+  wormdrive-chunk/    # FastCDC chunking + BLAKE3 hashing
+  wormdrive-crypto/   # key hierarchy, AEAD, signing, pairing (SPAKE2)
+  wormdrive-net/      # iroh endpoint, wire protocol, peer sessions
+  wormdrive-sync/     # sync engine: log exchange, reconciliation, conflict handling, applier
+  wormdrive-git/      # git-aware .git handling
+  wormdrived/         # daemon binary
+  worm/               # CLI binary
+```
+
+Each crate should be testable on its own. In particular, `wormdrive-sync` must run against an in-memory transport and filesystem so the reconciliation logic can be fuzzed and simulation-tested (lots of devices, random partitions, random edits, then check that everything converges).
+
+## Technology choices
+
+| Concern | Choice | Why |
+| --- | --- | --- |
+| Language | Rust | Performance, memory safety, good OS integration |
+| Async runtime | `tokio` | Ecosystem standard; required by iroh |
+| Transport | `iroh` (QUIC) | Dial by public key, hole punching, relay fallback, local discovery |
+| Hashing | `blake3` | Very fast, SIMD and multithreaded, has a built-in keyed mode |
+| Chunking | `fastcdc` | Fast content-defined chunking |
+| AEAD | XChaCha20-Poly1305 (`chacha20poly1305`) | Random nonces are safe, fast without AES-NI |
+| Signatures | Ed25519 (`ed25519-dalek`) | Same keys iroh uses for node identity |
+| Key derivation | HKDF-SHA256 (`hkdf`), Argon2id for passphrases | Standard |
+| Pairing | SPAKE2 (`spake2`) | Short human-typable codes, same approach as magic-wormhole |
+| Ignore matching | `ignore` crate (from ripgrep) | Correct, fast gitignore semantics |
+| Watching | `notify` on macOS and Windows, custom inotify backend on Linux | See [03](03-change-detection.md) |
+| Local DB | SQLite (`rusqlite`, WAL mode) | Battle-tested, easy to inspect when debugging |
+| Serialization | `postcard` (serde) with explicit versioning | Compact, fast, pure Rust |
+
+## Where state lives
+
+- **Inside the synced folder:** only things the user owns: their files, `.wormignore`, `.gitignore`. wormdrive puts **no** hidden metadata directory in the tree, apart from short-lived temp files during writes (see [04](04-sync-model.md#applying-remote-changes)).
+- **Per-device state:** `$XDG_DATA_HOME/wormdrive/` (Linux), `~/Library/Application Support/wormdrive/` (macOS), `%LOCALAPPDATA%\wormdrive\` (Windows):
+  - `device.key`: device identity key (OS keychain where available)
+  - `folders/<FolderId>/index.db`: index and logs
+  - `folders/<FolderId>/trash/`: versions replaced or deleted by sync
+- **Config:** `$XDG_CONFIG_HOME/wormdrive/config.toml`: folders, peers, global ignore rules.

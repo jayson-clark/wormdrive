@@ -1,0 +1,129 @@
+# 03 — Change detection
+
+How a file save becomes a committed change in the local index, fast.
+
+## Pipeline
+
+```
+ OS events ──▶ normalize ──▶ ignore filter ──▶ dirty set ──▶ settle ──▶ scan ──▶ commit ──▶ announce
+ (FSEvents,    (abs→rel,     (prune ignored)   (dedupe by    (quiet     (stat,     (index +   (to connected
+  inotify,      NFC, case)                      path)         window)    hash,      log)       peers)
+  RDCW)                                                                 chunk)
+```
+
+Latency budget for a typical source-file save on a LAN, end to end (details in [08](08-roadmap.md#performance-targets)):
+
+| Stage | Budget |
+| --- | --- |
+| OS event delivery | ≤ 10 ms |
+| Settle window | 15–30 ms (adaptive) |
+| Stat + hash + chunk (< 1 MB file) | ≤ 2 ms |
+| Index commit | ≤ 2 ms |
+| Network + remote apply | ≤ 10 ms |
+| **Total** | **≈ 25–50 ms** |
+
+## Platform watchers
+
+| Platform | Mechanism | Notes |
+| --- | --- | --- |
+| macOS | FSEvents with `kFSEventStreamCreateFlagFileEvents` | One recursive stream per folder root, cheap. Set stream latency to ~5 ms (not the common 1 s default). Ignored paths still produce events, so they're filtered in user space. |
+| Linux | inotify, **custom backend** | inotify isn't recursive: one watch per directory. We add watches only to *non-ignored* directories, which keeps us well below `max_user_watches` even in big monorepos. `notify`'s recursive mode would watch `node_modules` too, hence the custom backend. fanotify with `FAN_REPORT_DFID_NAME` can watch a whole filesystem but needs `CAP_SYS_ADMIN`, so it's opt-in only. |
+| Windows | `ReadDirectoryChangesW` (via `notify`) | Recursive per root. Use a large buffer (≥ 1 MB) to reduce overflows. |
+
+All backends emit one internal event type: `{ path, kind: Created | Modified | Removed | Renamed{from} | Overflow{subtree} }`. Treat events as **hints only**: the scanner always reads the true state from disk. That makes the pipeline tolerant of the platforms' quirks (merged, reordered or missing event flags).
+
+### Overflow and lost events
+
+- inotify `IN_Q_OVERFLOW`, FSEvents `MustScanSubDirs`/`UserDropped`/`KernelDropped`, or an RDCW buffer overflow → schedule a **rescan of the affected subtree** (or the whole folder if unknown).
+- **Periodic safety-net scan** every 60 min (configurable). Thanks to the stat-based index this is cheap: a `lstat` per tracked file and no hashing unless something changed.
+- **Startup scan:** a full stat walk against the index. A folder with 100k tracked files should finish in ~1 s on an SSD.
+
+## Normalization
+
+- Paths are stored and sent as **relative, `/`-separated, NFC-normalized UTF-8**.
+- On macOS (APFS preserves normalization but compares insensitively; HFS+ stores NFD), the on-disk name is kept in the index so we can map NFC ⇄ on-disk exactly.
+- **Case-insensitive filesystems** (default macOS and Windows) are detected per folder at startup by probing. If two remote paths differ only in case, the second one becomes a conflict on that device and isn't written (see [04](04-sync-model.md#case-collisions)).
+- Non-UTF-8 filenames (possible on Linux) aren't synced in v1. They're reported in `worm status`.
+
+## Settling (debounce)
+
+Goal: never sync a half-written file, and never add delay we don't need.
+
+- **Per-path quiet window**, default **15 ms** after the last event for that path.
+- **Atomic-rename fast path:** many editors (Vim, JetBrains, VS Code in some modes) write a temp file and `rename()` it over the target. A rename *onto* a tracked path means the file is complete, so it skips the quiet window.
+- **Burst detection:** if more than ~200 events arrive within 50 ms (a `git checkout`, `npm install` in a non-ignored dir, a codegen run), switch to *batch mode*. The window grows to a maximum of **300 ms** of folder-wide quiet, then the whole batch is scanned and committed as one index transaction and announced as one batch. Peers apply it as a unit, which avoids thousands of tiny network round trips.
+- **Stability check during scan:** `lstat` before and after hashing. If size, mtime or inode changed during the hash, the file is still being written. Push it back into the dirty set and retry with backoff (max ~2 s, then sync whatever is there and let the next event correct it).
+
+## Scanning a dirty path
+
+```
+lstat(path)
+├─ missing ─────────────▶ if tracked: commit deletion (tombstone)
+├─ symlink ─────────────▶ read link target; commit if changed
+├─ directory ───────────▶ ensure tracked; if new, walk its children (with ignore pruning)
+└─ regular file
+     ├─ (size, mtime_ns, inode, mode) == index ─▶ no-op   ← the common case for echo events
+     └─ else ─▶ hash + chunk (one pass, see below) ─▶ if content hash == index: metadata-only update
+                                                    └▶ else: commit new content
+```
+
+### Hash + chunk in one pass
+
+The file is read once (mmap for files > 1 MB, buffered read otherwise). In that single pass:
+
+- **FastCDC** finds chunk boundaries (min 16 KiB, avg 64 KiB, max 256 KiB).
+- Each chunk gets a **keyed BLAKE3 hash** → `ChunkId` (key derived from the folder key, see [06](06-security.md)).
+- The whole file is hashed with plain BLAKE3 → `ContentHash` (stored only inside encrypted records).
+
+Files smaller than the minimum chunk size are a single chunk. Hashing runs on a dedicated `rayon` pool so big files don't block the async runtime. Large files use `blake3`'s multithreaded hashing.
+
+### mtime granularity and "racy" writes
+
+A file modified twice within the filesystem's timestamp resolution, with the same size, looks unchanged to a stat comparison. That's the same problem git calls "racy git". Mitigation: if a file's mtime is within 2 s of the time we last scanned it, the index marks it **racy**, and the next scan re-hashes it even if its stat matches.
+
+## The local index
+
+SQLite, one database per folder, WAL mode, `synchronous=NORMAL`.
+
+```sql
+-- Current view of every known path (local and remote state, folded)
+CREATE TABLE files (
+  path         TEXT PRIMARY KEY,   -- normalized relative path
+  disk_name    BLOB,               -- exact on-disk bytes, if different from path
+  kind         INTEGER,            -- file / dir / symlink / tombstone
+  size         INTEGER,
+  mtime_ns     INTEGER,
+  inode        INTEGER,
+  mode         INTEGER,            -- only exec bit is synced
+  content_hash BLOB,
+  version      BLOB,               -- version vector (postcard)
+  origin_dev   INTEGER,            -- short id of the device that authored the winning record
+  origin_seq   INTEGER,
+  local_state  INTEGER,            -- in_sync / local_newer / pending_apply / ignored / conflict
+  racy         INTEGER
+);
+
+-- Chunk layout of files we have on disk, so we can serve chunks and dedupe
+CREATE TABLE chunks (
+  chunk_id  BLOB,                  -- keyed BLAKE3
+  path      TEXT,
+  offset    INTEGER,
+  len       INTEGER,
+  PRIMARY KEY (chunk_id, path, offset)
+);
+CREATE INDEX chunks_by_path ON chunks(path);
+
+-- Append-only logs (ours and every peer's), see 04-sync-model.md
+CREATE TABLE log (
+  origin_dev INTEGER,
+  seq        INTEGER,
+  envelope   BLOB,                 -- signed + encrypted record, exactly as received
+  PRIMARY KEY (origin_dev, seq)
+);
+```
+
+**The working tree is the chunk store** on trusted devices. We don't keep a second copy of file content. To serve chunk `X` to a peer, look up `(path, offset, len)`, read it, and **re-verify its hash** before sending (the file may have changed since). On a mismatch, mark the path dirty and try another location or peer.
+
+## Echo suppression
+
+When the applier writes a file received from a peer, the OS reports that write as a change. Before the atomic rename, the applier records the expected `(size, mtime_ns, inode)` in the index. When the event arrives, the scan sees a stat match and does nothing. No special "ignore next event" bookkeeping, which would be racy.

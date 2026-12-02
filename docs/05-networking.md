@@ -1,0 +1,165 @@
+# 05 — Networking
+
+## Transport: iroh
+
+[iroh](https://iroh.computer) gives us most of what a P2P sync tool needs:
+
+- **Dial by public key.** A device's iroh `NodeId` *is* its Ed25519 public key, so there are no IP addresses in config and no separate identity layer.
+- **QUIC.** Multiplexed streams, encrypted and mutually authenticated with TLS 1.3, connection migration when you switch from Wi-Fi to Ethernet, and no head-of-line blocking between streams.
+- **NAT traversal.** Hole punching, with a fallback to **relay servers** when it fails. Relays only see QUIC ciphertext.
+- **Discovery.** Local network discovery (mDNS-style) and global discovery (DNS/pkarr) that maps a NodeId to its current addresses and home relay.
+
+We pin the iroh version and wrap it in `wormdrive-net`, so API changes stay in one crate.
+
+### Relays
+
+- Default: iroh's public relays (fine for an MVP; they only see ciphertext).
+- Config option to use self-hosted `iroh-relay` servers. A blind peer on a VPS can also run a relay, so a user with one VPS covers both relaying and store-and-forward.
+
+## Discovery and connection management
+
+- On startup, the daemon tries to reach every known peer (from `config.toml`): LAN discovery first, then global discovery.
+- **Connections stay open.** A connected peer gets changes pushed to it within the same event-loop tick. QUIC keepalives (~15 s) keep NAT mappings alive.
+- Reconnect uses exponential backoff (1 s → 60 s max). Network-change events (interface up/down) reset the backoff.
+- `worm peers` shows each peer's path type (direct LAN / direct hole-punched / relayed) and RTT. Relayed connections periodically try to upgrade to direct, which iroh handles.
+
+## Tailscale and other overlay networks
+
+Many developers already have their machines on a tailnet (Tailscale or Headscale), or on WireGuard, ZeroTier or Nebula. Those networks already solve reachability, so wormdrive should use them.
+
+### Principle: the overlay is a path, not an identity
+
+A tailnet address is just one more **candidate address** for a peer. Every connection is still QUIC/TLS, authenticated by the peer's `NodeId`. Being on the same tailnet grants **no** trust. Membership comes only from pairing. That means:
+
+- A compromised or shared tailnet node can't impersonate one of your devices.
+- Running wormdrive over the tailnet means double encryption (WireGuard + QUIC). The CPU cost is negligible next to the simplicity of having a single trust model.
+- iroh measures every candidate path and uses the fastest. If Tailscale itself is relaying through DERP and iroh can hole-punch a direct path, iroh's path wins. If the tailnet path is direct, it's usually picked.
+
+### Fixed listen port
+
+By default the daemon binds a **fixed UDP port** (configurable, default TBD, e.g. `7464`) on all interfaces, instead of a random one. Overlay addresses then stay stable and can be written into config by hand or allowed through ACLs.
+
+### Static peer addresses (works with any overlay)
+
+Any peer can be given extra addresses or hostnames to try:
+
+```toml
+[[peer]]
+name = "desktop"
+id   = "k51qzi5uqu5dl..."                # NodeId
+addrs = ["desktop.tail1234.ts.net:7464",  # MagicDNS name
+         "100.101.102.103:7464",          # tailnet IP
+         "10.8.0.2:7464"]                 # plain WireGuard, etc.
+```
+
+These are fed to iroh as direct addresses for that `NodeId`, alongside whatever LAN and global discovery find. Hostnames are re-resolved on every reconnect attempt.
+
+### Automatic Tailscale integration
+
+If `tailscaled` is running, the daemon detects it through the Tailscale LocalAPI (the same thing `tailscale status --json` uses) and:
+
+1. **Advertises its own tailnet addresses** (100.x / fd7a:115c:a1e0::/48 and its MagicDNS name) to paired peers inside the `Hello` exchange. After pairing once, devices learn each other's tailnet addresses with no config.
+2. Uses a **`TailscaleDiscovery`** source (an iroh `Discovery` implementation) that maps known `NodeId`s to their last-advertised tailnet addresses, checked against `tailscale status` to see whether that machine is currently online.
+3. **Pairing over the tailnet:** `worm pair --tailnet` lists online tailnet machines that answer on the wormdrive port. Picking one starts the normal SPAKE2 pairing directly to that address, with no rendezvous lookup needed.
+
+If `tailscaled` isn't available or the LocalAPI isn't accessible, this layer stays inactive. Static `addrs` still work.
+
+### Tailnet-only mode
+
+For people who want **zero third-party infrastructure** in the path:
+
+```toml
+[network]
+mode = "tailnet-only"     # "default" | "tailnet-only" | "lan-only"
+```
+
+| Mode | LAN discovery | Global discovery (DNS/pkarr) | iroh relays | Listens on |
+| --- | --- | --- | --- | --- |
+| `default` | ✓ | ✓ | ✓ | all interfaces |
+| `tailnet-only` | ✗ | ✗ | ✗ | tailnet interface only |
+| `lan-only` | ✓ | ✗ | ✗ | all interfaces |
+
+In `tailnet-only` mode, nothing about the device (not even its `NodeId`) is published outside the tailnet. Tailscale's own DERP relays become the fallback path. A blind peer can sit on the tailnet as well (e.g. a home NAS), so you get store-and-forward with no public exposure at all.
+
+### Notes
+
+- **MTU:** tailnet interfaces use a 1280-byte MTU. QUIC (quinn) starts at 1200-byte datagrams and does path MTU discovery, so this needs no special handling.
+- **ACLs:** document the one rule users need: allow UDP `7464` between their own devices (`autogroup:self` covers this in typical Tailscale ACLs).
+- `worm peers` shows the path in use, e.g. `desktop  direct (tailnet 100.101.102.103)  2.1 ms`.
+
+## Wire protocol
+
+ALPN: `wormdrive/1`. All messages are `postcard`-encoded, with a length prefix.
+
+### Streams
+
+| Stream | Direction | Purpose |
+| --- | --- | --- |
+| **Control** (one, bidirectional, opened by dialer) | both | Hello, frontier exchange, log entries (push), acks |
+| **Chunk request** (one per request batch, bidirectional) | requester-initiated | `GetChunks` → stream of `ChunkData` |
+
+Each chunk request batch gets its own QUIC stream, so a large file transfer can never delay a small metadata update on the control stream, and requests for small files can't queue behind a 2 GB file.
+
+### Messages
+
+```rust
+// Control stream
+enum Control {
+    Hello { protocol: u16, device: DeviceId, name: String, folders: Vec<FolderHello> },
+    Frontier { folder: FolderId, frontier: BTreeMap<ShortId, u64> },
+    Entries { folder: FolderId, envelopes: Vec<Envelope> },   // push or reply to Frontier
+    Ack { folder: FolderId, frontier: BTreeMap<ShortId, u64> },
+    Bye { reason: String },
+}
+
+struct FolderHello {
+    folder: FolderId,
+    role: Role,                  // Trusted | Blind
+    key_epoch: u32,              // see 06-security.md (rotation)
+}
+
+// Chunk stream
+enum ChunkReq { Get { folder: FolderId, ids: Vec<ChunkId> } }
+enum ChunkResp {
+    Data { id: ChunkId, bytes: Bytes },               // plaintext (trusted ↔ trusted)
+    Sealed { id: ChunkId, bytes: Bytes },             // ciphertext (to/from blind peer)
+    Missing { id: ChunkId },
+}
+```
+
+- **Authorization.** After `Hello`, each side checks that the remote `DeviceId` (already authenticated by TLS) is a member of each announced folder with the claimed role. Unknown devices are disconnected.
+- **Versioning.** `protocol` is the minimum shared version. Messages are additive. Unknown enum variants are a protocol error before v1.0 and get ignored after.
+
+### Prioritization
+
+The chunk fetcher keeps a priority queue:
+
+1. Chunks for records in the most recent batch / most recently modified files.
+2. Smaller files before larger ones.
+3. `.git` batches are applied as a unit, so all their chunks are fetched before any of the batch is applied.
+
+Concurrency per peer is capped (e.g. 16 in-flight streams). When several peers have the same chunk, the fetcher prefers the one with the lowest RTT and spreads requests across peers to use their combined bandwidth.
+
+### Small-change fast path
+
+Most saves are small source files. When the content of a record is ≤ 8 KiB, the sender includes the chunk inline with the `Entries` push to trusted peers. That saves one round trip, which barely matters on a LAN but helps noticeably over a relay.
+
+## Blind peers
+
+A blind peer runs the same daemon in `--blind` mode:
+
+- **Stores:** every envelope for its folders (it verifies signatures, can't decrypt), and every **sealed chunk** pushed to it.
+- **Serves:** the frontier, entries and sealed chunks, like any peer.
+- **Trusted devices push sealed chunks to it proactively** after committing changes. Otherwise a trusted device that goes offline right after a change leaves the blind peer with metadata but no content.
+
+### Garbage collection on blind peers
+
+A blind peer can't tell which chunks are still referenced. A trusted device periodically sends a signed **live set**: the list of `ChunkId`s referenced by the current folder state plus the trash window. The blind peer deletes chunks that aren't in the latest live set and are older than a grace period (7 days). This reveals the number of live chunks, which is roughly the size of the folder. That leak is accepted; see [06](06-security.md#threat-model).
+
+### Storage format
+
+Sealed chunks are packed into append-only pack files (~64 MiB) with an index, rather than stored one file per chunk. That avoids millions of tiny files on the blind peer's disk. Compaction rewrites packs once more than 50% of their content is garbage.
+
+### Future: object-storage backend
+
+The blind peer protocol is narrow (store/serve envelopes and sealed chunks), so a later "blind peer" could be a stateless adapter over S3-compatible storage. That would mean store-and-forward with no server to run.
