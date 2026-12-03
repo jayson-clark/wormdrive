@@ -60,8 +60,8 @@ impl Device {
         let mut idx = Index::open(&self.index_path(folder)).unwrap();
         idx.write(|w| {
             for d in std::iter::once(self).chain(peers.iter().copied()).chain(std::iter::once(root)) {
-                let id = DeviceKey::from_secret(&d.secret).id();
-                w.member_put(&sign_member(&root_key, *folder, id, d.name, Role::Trusted, 1))?;
+                let id = DeviceKey::from_secret(&d.secret).identity();
+                w.member_put(&sign_member(&root_key, *folder, &id, d.name, Role::Trusted, 1))?;
             }
             Ok(())
         })
@@ -70,8 +70,10 @@ impl Device {
             r#"[device]
 name = "{name}"
 port = {port}
-internet = false
 mdns = false
+
+[network]
+mode = "lan-only"
 
 [guard]
 files = 100
@@ -86,7 +88,7 @@ path = "{path}"
             name = self.name,
             port = self.port,
             fid = folder.to_hex(),
-            root = root.id,
+            root = root_key.root_id(),
             path = self.folder.display(),
         );
         for p in peers {

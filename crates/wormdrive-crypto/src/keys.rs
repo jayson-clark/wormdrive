@@ -2,14 +2,16 @@
 //! "Constructions").
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use wormdrive_chunk::{ChunkId, ChunkKey};
-use wormdrive_core::{DeviceId, Envelope, FolderId, Record, ShortId};
+use wormdrive_core::{DeviceId, DeviceKeys, Envelope, FolderId, Identity, Record, RootId, ShortId};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::pq::{self, PqSecret};
 use crate::{CryptoError, random};
 
 const ENVELOPE_SIG: &[u8] = b"wormdrive/v1/envelope";
@@ -18,14 +20,17 @@ const TAG: usize = 16;
 /// Record plaintext is padded to a multiple of this (docs/06, "Padding").
 pub const PAD: usize = 256;
 
-/// A device's identity key (Ed25519). Its public half is the [`DeviceId`] and the
-/// iroh endpoint id.
+/// A device's identity key: Ed25519, whose public half is the [`DeviceId`] and the
+/// iroh endpoint id, and the post-quantum keys derived from the same secret.
 #[derive(Clone)]
-pub struct DeviceKey(SigningKey);
+pub struct DeviceKey {
+    ed: SigningKey,
+    pq: Arc<PqSecret>,
+}
 
 impl DeviceKey {
     pub fn from_secret(secret: &[u8; 32]) -> DeviceKey {
-        DeviceKey(SigningKey::from_bytes(secret))
+        DeviceKey { ed: SigningKey::from_bytes(secret), pq: Arc::new(PqSecret::derive(secret)) }
     }
 
     pub fn generate() -> DeviceKey {
@@ -35,17 +40,47 @@ impl DeviceKey {
     }
 
     pub fn id(&self) -> DeviceId {
-        DeviceId(self.0.verifying_key().to_bytes())
+        DeviceId(self.ed.verifying_key().to_bytes())
     }
 
+    /// What someone who broke this device's Ed25519 key could build: its id, with
+    /// post-quantum keys of their own.
+    #[cfg(test)]
+    pub(crate) fn quantum_forger(&self) -> DeviceKey {
+        DeviceKey { ed: self.ed.clone(), pq: DeviceKey::generate().pq }
+    }
+
+    /// The public half of everything.
+    pub fn identity(&self) -> Identity {
+        Identity { device: self.id(), keys: self.pq.public.clone() }
+    }
+
+    /// This device as a folder's membership root.
+    pub fn root_id(&self) -> RootId {
+        self.identity().root_id()
+    }
+
+    /// Ed25519 only: log entries. Those are also encrypted under the folder key,
+    /// which keeps anyone without it from forging one (docs/06).
     pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
-        self.0.sign(msg).to_bytes()
+        self.ed.sign(msg).to_bytes()
+    }
+
+    /// Ed25519 and ML-DSA-87: everything that decides who is trusted.
+    pub fn sign_hybrid(&self, msg: &[u8]) -> Vec<u8> {
+        let mut sig = self.sign(msg).to_vec();
+        sig.extend(self.pq.sign(msg));
+        sig
+    }
+
+    pub(crate) fn decapsulate(&self, ct: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+        self.pq.decapsulate(ct)
     }
 
     /// The X25519 secret that goes with this key (the Ed25519 scalar), for
     /// unwrapping folder keys sent to this device.
     pub(crate) fn x25519_secret(&self) -> Zeroizing<[u8; 32]> {
-        Zeroizing::new(self.0.to_scalar_bytes())
+        Zeroizing::new(self.ed.to_scalar_bytes())
     }
 }
 
@@ -56,6 +91,18 @@ pub fn verify(device: &DeviceId, msg: &[u8], sig: &[u8]) -> bool {
     // Strict: rejects small-order keys and non-canonical signatures, so a signature
     // can't be malleated into a second valid one.
     vk.verify_strict(msg, &Signature::from_bytes(&sig)).is_ok()
+}
+
+/// Check a hybrid signature: both halves must be `device`'s, whose post-quantum keys
+/// are `keys`.
+pub fn verify_hybrid(device: &DeviceId, keys: &DeviceKeys, msg: &[u8], sig: &[u8]) -> bool {
+    verify_classical_half(device, msg, sig) && pq::verify(&keys.sign, msg, &sig[64..])
+}
+
+/// The Ed25519 half of a hybrid signature: what can be checked before the signer's
+/// post-quantum keys are known. Never enough to trust anything.
+pub(crate) fn verify_classical_half(device: &DeviceId, msg: &[u8], sig: &[u8]) -> bool {
+    sig.len() > 64 && verify(device, msg, &sig[..64])
 }
 
 /// A 256-bit folder key for one epoch.

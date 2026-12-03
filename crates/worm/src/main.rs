@@ -85,24 +85,19 @@ enum Cmd {
     /// Manage synced folders.
     #[command(subcommand)]
     Folder(FolderCmd),
-    /// Let a new device join this device's folders: shows a one-time code to type
+    /// Let a new device join this device's folders: shows a one-time code to paste
     /// into `worm join` on the other device.
     Pair {
         /// Only share these folders (default: all).
         #[arg(long = "folder")]
         folders: Vec<PathBuf>,
-        /// Show a copy-paste token with a full-strength secret and this device's
-        /// addresses, instead of a short code.
-        #[arg(long)]
-        token: bool,
-        /// Like --token, also shown as a QR code.
+        /// Also show the code as a QR code.
         #[arg(long)]
         qr: bool,
         /// TCP port to wait on (default: the device's port, 7464).
         #[arg(long)]
         port: Option<u16>,
         /// Wait only on the tailnet address (the default in tailnet-only mode).
-        /// `worm join <code>` on another tailnet machine finds this one by itself.
         #[arg(long)]
         tailnet: bool,
         /// Give up when the program that started this is gone (the menu bar app).
@@ -111,10 +106,10 @@ enum Cmd {
     },
     /// Join the folders of another device, with the code `worm pair` shows there.
     Join {
-        /// `7-word-word-word`, or a `wd1:` token.
+        /// The whole code.
         code: String,
-        /// The other device: `host`, `host:port` or an IP (LAN, tailnet, …). Not
-        /// needed with a token, or when both are on a tailnet.
+        /// Where the other device is, if not at the code's addresses: `host`,
+        /// `host:port` or an IP.
         #[arg(long)]
         from: Option<String>,
         /// Where to put the folder (default: the same path as on the other device,
@@ -285,9 +280,7 @@ fn main() {
         Cmd::Id => cmd_id(),
         Cmd::Folder(c) => cmd_folder(c),
         Cmd::Peer(c) => cmd_peer(c),
-        Cmd::Pair { folders, token, qr, port, tailnet, attached } => {
-            pair::pair(&folders, token, qr, port, tailnet, attached)
-        }
+        Cmd::Pair { folders, qr, port, tailnet, attached } => pair::pair(&folders, qr, port, tailnet, attached),
         Cmd::Join { code, from, to, blind } => pair::join(&code, from.as_deref(), to.as_deref(), blind),
         Cmd::Device(DeviceCmd::List) => device::list(),
         Cmd::Device(DeviceCmd::Remove { device, folder }) => device::remove(&device, folder.as_deref()),
@@ -910,7 +903,8 @@ fn cmd_folder(c: FolderCmd) -> Result<()> {
                 service::config_changed();
                 return Ok(());
             }
-            let root = canonical_dir(&dir)?;
+            // The directory itself may be gone.
+            let root = canonical_dir(&dir).or_else(|_| std::path::absolute(&dir))?;
             let before = cfg.folders.len();
             cfg.folders.retain(|f| f.path != root);
             if cfg.folders.len() == before {
@@ -1023,7 +1017,7 @@ fn cmd_status(verbose: bool) -> Result<()> {
             num(s.symlinks),
             bytes(s.bytes)
         );
-        if let Ok(root) = f.root_device() {
+        if let Ok(root) = f.root_id() {
             let mut m = wormdrive_crypto::Membership::new(id, root);
             m.add(idx.members().unwrap_or_default());
             m.add_removals(idx.removals().unwrap_or_default());
@@ -1050,8 +1044,6 @@ fn cmd_status(verbose: bool) -> Result<()> {
             {
                 println!("  key       epoch {e} (rotated)");
             }
-        } else {
-            println!("  set up before pairing existed (M4): `worm folder remove` it and set it up again");
         }
         let names: std::collections::HashMap<_, _> =
             idx.devices()?.into_iter().map(|(s, _, n)| (s, n.unwrap_or_else(|| s.to_string()))).collect();
@@ -1122,7 +1114,6 @@ fn cmd_status(verbose: bool) -> Result<()> {
                 }
             }
         }
-        // Tables from schema 3; an index a pre-M3 daemon still has open lacks them.
         if let Ok(held) = idx.held() {
             let holding: Vec<_> = held.iter().filter(|h| !h.allowed).collect();
             if !holding.is_empty() {

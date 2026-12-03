@@ -101,11 +101,11 @@ pub fn remove(who: &str, only: Option<&Path>) -> Result<()> {
         let mut entries: Vec<MemberEntry> = Vec::new();
         if !after.is_trusted(&me.id()) {
             let mine = m.get(&me.id()).expect("trusted");
-            entries.push(sign_member(&me, id, me.id(), &mine.name, Role::Trusted, at));
+            entries.push(sign_member(&me, id, &me.identity(), &mine.name, Role::Trusted, at));
         }
         for e in m.entries().filter(|e| e.device != target.device && e.device != me.id()) {
             if after.get(&e.device).is_none() {
-                entries.push(sign_member(&me, id, e.device, &e.name, e.role, at));
+                entries.push(sign_member(&me, id, &e.identity(), &e.name, e.role, at));
             }
         }
         after.add(entries.clone());
@@ -118,7 +118,7 @@ pub fn remove(who: &str, only: Option<&Path>) -> Result<()> {
             let e = keys.current_epoch() + 1;
             let k = *FolderKey::generate().bytes();
             for m in after.entries().filter(|m| m.role == Role::Trusted) {
-                grants.push(grant_key(&me, id, e, &k, &m.device, at)?);
+                grants.push(grant_key(&me, id, e, &k, &m.identity(), at)?);
                 granted.push(m.name.clone());
             }
             config::save_folder_keys(&id, &keys.with_key(e, k).export())?;

@@ -211,7 +211,7 @@ impl BlindActor {
             self.log.line(&format!("{}: this device was removed from the folder; not serving it any more", self.label));
             self.book.access.remove_folder(&folder);
         } else {
-            self.book.access.set_folder(folder, 0, m.entries().map(|e| (e.device, e.role, e.name.clone())));
+            self.book.access.set_folder(folder, 0, m.entries());
         }
         for d in m.removed_devices() {
             if self.net.is_connected(d) {
@@ -235,7 +235,7 @@ impl BlindActor {
             || l.part >= MAX_PARTS
             || l.ids.len() > LIVESET_PART
             || !self.folder.replica.members().is_trusted(&peer)
-            || !wormdrive_crypto::verify_liveset(&l)
+            || !self.folder.replica.members().get(&peer).is_some_and(|m| wormdrive_crypto::verify_liveset(&l, &m.keys))
         {
             return;
         }

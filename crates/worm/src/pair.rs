@@ -2,13 +2,8 @@
 //!
 //! `worm pair` listens on TCP (the device's port, 7464 by default) for one new
 //! device; `worm join` connects to it. The connection itself is untrusted: the
-//! SPAKE2 handshake in `wormdrive-crypto` authenticates both ends by the code. The
-//! daemon isn't involved: `worm pair` writes the new member into each folder's index,
+//! handshake in `wormdrive-crypto` authenticates both ends by the code. The daemon isn't involved: `worm pair` writes the new member into each folder's index,
 //! and the running daemon picks it up within a couple of seconds.
-//!
-//! Without `--from`, `worm join` looks for the inviter on the tailnet: it tries the
-//! pairing port of each online tailnet machine, and only the one showing this code's
-//! nameplate answers (the others turn it away without using their code up).
 //!
 //! `worm join --blind` sets this device up as a blind peer (docs/05): it gets the
 //! folder ids and membership lists, never keys.
@@ -63,7 +58,7 @@ pub fn put_roster(id: &FolderId, entries: &[MemberEntry], removals: &[Removal]) 
 pub fn membership(f: &FolderConfig) -> Result<Membership> {
     let id = f.folder_id()?;
     let idx = index_for(&id)?;
-    let mut m = Membership::new(id, f.root_device()?);
+    let mut m = Membership::new(id, f.root_id()?);
     m.add(idx.members()?);
     m.add_removals(idx.removals()?);
     Ok(m)
@@ -104,12 +99,11 @@ pub fn create_folder(dir: &Path, git: Option<String>) -> Result<()> {
     let id = FolderId::random();
     let keys = FolderKeys::generate(id);
     config::save_folder_keys(&id, &keys.export())?;
-    let genesis = sign_member(&me, id, me.id(), &cfg.device.name, Role::Trusted, now_ns());
+    let genesis = sign_member(&me, id, &me.identity(), &cfg.device.name, Role::Trusted, now_ns());
     put_members(&id, &[genesis])?;
     cfg.folders.push(FolderConfig {
         id: id.to_hex(),
-        root: Some(me.id().to_hex()),
-        key: None,
+        root: me.root_id().to_string(),
         path: root.clone(),
         git,
         blind: false,
@@ -123,15 +117,9 @@ pub fn create_folder(dir: &Path, git: Option<String>) -> Result<()> {
 
 pub use wormdrive_net::local_ips;
 
-fn random_nameplate() -> u16 {
-    let mut b = [0u8; 2];
-    wormdrive_core::ids::getrandom_fill(&mut b);
-    1 + u16::from_le_bytes(b) % 99
-}
-
 /// `worm pair`: let one new device join, with a code. `tailnet`: listen only on
 /// the tailnet (the default in tailnet-only mode).
-pub fn pair(dirs: &[PathBuf], token: bool, qr: bool, port: Option<u16>, tailnet: bool, attached: bool) -> Result<()> {
+pub fn pair(dirs: &[PathBuf], qr: bool, port: Option<u16>, tailnet: bool, attached: bool) -> Result<()> {
     let cfg_path = config::config_path()?;
     let cfg = Config::load(&cfg_path)?;
     let me = device_key()?;
@@ -162,10 +150,9 @@ pub fn pair(dirs: &[PathBuf], token: bool, qr: bool, port: Option<u16>, tailnet:
     }
 
     let want = port.unwrap_or(cfg.device.port);
-    let ts = wormdrive_net::tailscale::status();
     let tailnet_only = tailnet || cfg.net_mode()? == wormdrive_core::config::NetMode::TailnetOnly;
     let bind_ip: std::net::IpAddr = if tailnet_only {
-        let t = ts.as_ref().context("--tailnet: Tailscale isn't running here")?;
+        let t = wormdrive_net::tailscale::status().context("--tailnet: Tailscale isn't running here")?;
         *t.ips.iter().find(|i| i.is_ipv4()).or(t.ips.first()).context("no tailnet address")?
     } else {
         std::net::Ipv4Addr::UNSPECIFIED.into()
@@ -176,34 +163,12 @@ pub fn pair(dirs: &[PathBuf], token: bool, qr: bool, port: Option<u16>, tailnet:
     let port = listener.local_addr()?.port();
     let ips: Vec<std::net::IpAddr> = if tailnet_only { vec![bind_ip] } else { local_ips() };
     let addrs: Vec<String> = ips.iter().map(|ip| SocketAddr::new(*ip, port).to_string()).collect();
-    let nameplate = random_nameplate();
-    let code = if token || qr { Code::new_token(nameplate, addrs.clone()) } else { Code::new_words(nameplate) };
-
+    let code = Code::new(addrs);
     let names: Vec<String> = folders.iter().map(|f| tilde(&f.path)).collect();
     println!("Sharing {} with one new device.", names.join(", "));
-    if code.is_token() {
-        println!("\nOn the new device, run:\n\n  worm join {}\n", code.display());
-        if qr {
-            print_qr(&code.display())?;
-        }
-    } else if ts.is_some() && port == wormdrive_net::DEFAULT_PORT {
-        // On the tailnet, `worm join` finds us by itself.
-        println!("\nOn the new device, run:\n\n  worm join {}\n", code.display());
-        println!("(it finds this device on your tailnet; elsewhere add --from one of: {})", addrs.join(", "));
-    } else {
-        let host = match (&ts, tailnet_only) {
-            (Some(t), true) if !t.dns_name.is_empty() => t.dns_name.trim_end_matches('.').to_string(),
-            // Macs answer to their Bonjour name on the local network, not the bare one.
-            _ if cfg!(target_os = "macos") => {
-                config::hostname().map(|h| format!("{h}.local")).unwrap_or_else(|| "this-host".into())
-            }
-            _ => config::hostname().unwrap_or_else(|| "this-host".into()),
-        };
-        let port_part = if port == wormdrive_net::DEFAULT_PORT { String::new() } else { format!(":{port}") };
-        println!("\nOn the new device, run:\n\n  worm join {} --from {host}{port_part}\n", code.display());
-        if !addrs.is_empty() {
-            println!("(or --from one of: {})", addrs.join(", "));
-        }
+    println!("\nOn the new device, run:\n\n  worm join {}\n", code.display());
+    if qr {
+        print_qr(&code.display())?;
     }
     println!("The code works once and expires in {} minutes. Waiting on TCP port {port}…", pair::CODE_TTL_SECS / 60);
 
@@ -246,7 +211,8 @@ pub fn pair(dirs: &[PathBuf], token: bool, qr: bool, port: Option<u16>, tailnet:
                 println!("A running wormdrived picks it up within a few seconds.");
                 return Ok(());
             }
-            Err(PairError::WrongNameplate(_)) | Err(PairError::NoAttempt) => {}
+            // Not someone with the code: keep waiting.
+            Err(PairError::WrongCode) => {}
             Err(PairError::Version(v)) => eprintln!("ignored a join attempt from {remote}: pairing version {v}"),
             Err(e) => bail!("pairing with {remote} failed: {e}. The code is used up; run `worm pair` again"),
         }
@@ -276,13 +242,13 @@ fn offer(cfg_path: &Path, me: &DeviceKey, folders: &[FolderConfig], j: &Joiner, 
         if membership(f)?.removed(&j.device).is_some() {
             bail!("{} was removed from {}; it can't join again with the same device key", j.name, tilde(&f.path));
         }
-        let entry = sign_member(me, id, j.device, &j.name, role, at);
+        let entry = sign_member(me, id, &j.identity, &j.name, role, at);
         put_members(&id, std::slice::from_ref(&entry))?;
         let m = membership(f)?;
         member_devices.extend(m.entries().map(|e| e.device));
         grants.push(FolderGrant {
             id,
-            root: f.root_device()?,
+            root: f.root_id()?,
             path: home_relative(&f.path),
             git: f.git.clone(),
             keys: if j.blind { Vec::new() } else { config::load_folder_keys(&id)? },
@@ -345,54 +311,17 @@ pub fn join(code: &str, from: Option<&str>, to: Option<&Path>, blind: bool) -> R
     let cfg_path = config::config_path()?;
     let cfg = Config::load(&cfg_path)?;
     let me = device_key()?;
-    let mut targets: Vec<String> = Vec::new();
-    if let Some(f) = from {
-        targets.push(with_port(f.trim()));
+    let targets = from.map(|f| vec![with_port(f.trim())]).unwrap_or_else(|| code.addrs.clone());
+    if targets.is_empty() {
+        bail!("that code has no addresses: enter all of it, or add `--from <host>`");
     }
-    targets.extend(code.addrs.iter().cloned());
     let mut set_up: Vec<(PathBuf, FolderId)> = Vec::new();
-    let attempt = |stream: &mut TcpStream, set_up: &mut Vec<(PathBuf, FolderId)>| {
-        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-        let remote = stream.peer_addr()?;
-        Ok::<_, std::io::Error>(pair::join(stream, &code, &me, &cfg.device.name, cfg.device.port, blind, |g| {
-            accept_grant(&cfg_path, &me, g, to, remote, blind, set_up).map_err(|e| format!("{e:#}"))
-        }))
-    };
-    let result = if targets.is_empty() {
-        // No address: look for the inviter on the tailnet.
-        let Some(ts) = wormdrive_net::tailscale::status() else {
-            bail!("where is the other device? Add `--from <host>` (its name or IP on your LAN or tailnet)");
-        };
-        let candidates = tailnet_listeners(&ts);
-        if candidates.is_empty() {
-            bail!(
-                "no machine on your tailnet is waiting with `worm pair` (port {}). Is it running? Or add `--from \
-                 <host>`",
-                wormdrive_net::DEFAULT_PORT
-            );
-        }
-        let mut found = None;
-        for (host, mut stream) in candidates {
-            match attempt(&mut stream, &mut set_up)? {
-                Err(PairError::WrongNameplate(_)) | Err(PairError::Version(_)) => continue,
-                other => {
-                    found = Some(other);
-                    eprintln!("found it on the tailnet: {host}");
-                    break;
-                }
-            }
-        }
-        found.context("no machine on your tailnet is showing that code. Check it, or add `--from <host>`")?
-    } else {
-        let mut stream = connect(&targets)?;
-        attempt(&mut stream, &mut set_up)?
-    };
-    let grant = result.map_err(|e| match e {
-        PairError::WrongCode => {
-            anyhow::anyhow!("the code didn't match. It's used up now: run `worm pair` again on the other device")
-        }
-        other => anyhow::anyhow!("{other}"),
+    let mut stream = connect(targets)?;
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let remote = stream.peer_addr()?;
+    let grant = pair::join(&mut stream, &code, &me, &cfg.device.name, cfg.device.port, blind, |g| {
+        accept_grant(&cfg_path, &me, g, to, remote, blind, &mut set_up).map_err(|e| format!("{e:#}"))
     })?;
     println!("Paired with {} ({}).", grant.inviter_name, grant.inviter.fmt_short());
     for (p, id) in &set_up {
@@ -404,24 +333,6 @@ pub fn join(code: &str, from: Option<&str>, to: Option<&Path>, blind: bool) -> R
     }
     crate::service::config_changed();
     Ok(())
-}
-
-/// Online tailnet machines with the pairing port open, connected.
-fn tailnet_listeners(ts: &wormdrive_net::tailscale::Tailnet) -> Vec<(String, TcpStream)> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut n = 0;
-    for p in ts.peers.iter().filter(|p| p.online) {
-        for ip in p.ips.iter().filter(|i| i.is_ipv4()).take(1) {
-            let (tx, ip, host) = (tx.clone(), *ip, p.dns_name.clone());
-            n += 1;
-            std::thread::spawn(move || {
-                let a = SocketAddr::new(ip, wormdrive_net::DEFAULT_PORT);
-                let _ = tx.send(TcpStream::connect_timeout(&a, Duration::from_secs(2)).ok().map(|s| (host, s)));
-            });
-        }
-    }
-    drop(tx);
-    (0..n).filter_map(|_| rx.recv().ok().flatten()).collect()
 }
 
 /// `host`, `host:port`, `ip`, `ip:port` or `[ipv6]:port`, with the default port
@@ -439,23 +350,34 @@ fn with_port(s: &str) -> String {
     }
 }
 
-fn connect(targets: &[String]) -> Result<TcpStream> {
-    let mut last = None;
+/// The first of `targets` to answer: some are on networks we aren't on.
+fn connect(targets: Vec<String>) -> Result<TcpStream> {
+    let (tx, rx) = std::sync::mpsc::channel();
     for t in targets {
-        let Ok(addrs) = t.to_socket_addrs() else {
-            last = Some(anyhow::anyhow!("can't resolve {t}"));
-            continue;
-        };
-        for a in addrs {
-            match TcpStream::connect_timeout(&a, Duration::from_secs(5)) {
-                Ok(s) => return Ok(s),
-                Err(e) => last = Some(anyhow::anyhow!("{a}: {e}")),
-            }
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let r = t.to_socket_addrs().with_context(|| format!("can't resolve {t}")).and_then(|addrs| {
+                let mut last = anyhow::anyhow!("no address for {t}");
+                for a in addrs {
+                    match TcpStream::connect_timeout(&a, Duration::from_secs(5)) {
+                        Ok(s) => return Ok(s),
+                        Err(e) => last = anyhow::anyhow!("{a}: {e}"),
+                    }
+                }
+                Err(last)
+            });
+            let _ = tx.send(r);
+        });
+    }
+    drop(tx);
+    let mut last = anyhow::anyhow!("no address");
+    for r in rx {
+        match r {
+            Ok(s) => return Ok(s),
+            Err(e) => last = e,
         }
     }
-    Err(last
-        .unwrap_or_else(|| anyhow::anyhow!("no address"))
-        .context("connecting to the other device (is `worm pair` running there?)"))
+    Err(last.context("connecting to the other device (is `worm pair` running there?)"))
 }
 
 /// Store what the inviter granted: keys, membership, config. Runs before we
@@ -519,8 +441,7 @@ fn accept_grant(
         put_roster(&f.id, &m.all().cloned().collect::<Vec<_>>(), &m.all_removals().cloned().collect::<Vec<_>>())?;
         cfg.folders.push(FolderConfig {
             id: f.id.to_hex(),
-            root: Some(f.root.to_hex()),
-            key: None,
+            root: f.root.to_string(),
             path: path.clone(),
             git: if blind { None } else { f.git.clone() },
             blind,
@@ -572,7 +493,7 @@ pub fn recovery_kit(out: Option<&Path>) -> Result<()> {
     let cfg = Config::load(&config::config_path()?)?;
     let mut folders = Vec::new();
     for f in cfg.folders.iter().filter(|f| !f.blind) {
-        let Ok(root) = f.root_device() else { continue };
+        let Ok(root) = f.root_id() else { continue };
         let id = f.folder_id()?;
         folders.push(KitFolder {
             id,
@@ -638,8 +559,8 @@ pub fn recover(kit: &Path) -> Result<()> {
         let (root, entries, note) = if m.is_trusted(&me.id()) {
             (f.root, m.entries().cloned().collect::<Vec<_>>(), "")
         } else {
-            let g = sign_member(&me, f.id, me.id(), &cfg.device.name, Role::Trusted, now_ns());
-            (me.id(), vec![g], " (new membership list: devices that still have it must pair again)")
+            let g = sign_member(&me, f.id, &me.identity(), &cfg.device.name, Role::Trusted, now_ns());
+            (me.root_id(), vec![g], " (new membership list: devices that still have it must pair again)")
         };
         let path = expand_home(&f.path);
         std::fs::create_dir_all(&path).with_context(|| format!("creating {}", path.display()))?;
@@ -648,8 +569,7 @@ pub fn recover(kit: &Path) -> Result<()> {
         put_members(&f.id, &entries)?;
         cfg.folders.push(FolderConfig {
             id: f.id.to_hex(),
-            root: Some(root.to_hex()),
-            key: None,
+            root: root.to_string(),
             path: path.clone(),
             git: None,
             blind: false,

@@ -20,7 +20,7 @@ use wormdrive_chunk::{ChunkId, ChunkRef, ContentHash};
 use wormdrive_core::wire::Frontier;
 use wormdrive_core::{DeviceId, Envelope, FileKind, KeyGrant, MemberEntry, Record, Removal, ShortId, VersionVector};
 
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -151,7 +151,8 @@ CREATE TABLE IF NOT EXISTS files (
   origin_seq     INTEGER,
   local_state    INTEGER NOT NULL DEFAULT 1,
   racy           INTEGER NOT NULL DEFAULT 0,
-  ctime_ns       INTEGER NOT NULL DEFAULT 0
+  ctime_ns       INTEGER NOT NULL DEFAULT 0,
+  author         INTEGER
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS chunks (
   chunk_id  BLOB NOT NULL,
@@ -165,12 +166,9 @@ CREATE TABLE IF NOT EXISTS log (
   origin_dev INTEGER NOT NULL,
   seq        INTEGER NOT NULL,
   envelope   BLOB NOT NULL,
+  record     BLOB,           -- decrypted, so local reads need no key
   PRIMARY KEY (origin_dev, seq)
 ) WITHOUT ROWID;
-"#;
-
-/// Added in schema 2 (M2: sync state).
-const SCHEMA_V2: &str = r#"
 CREATE INDEX IF NOT EXISTS files_local_newer ON files(path) WHERE local_state = 1;
 CREATE TABLE IF NOT EXISTS frontier (
   origin_dev INTEGER PRIMARY KEY,
@@ -187,11 +185,6 @@ CREATE TABLE IF NOT EXISTS devices (
   device_id BLOB NOT NULL,
   name      TEXT
 );
-"#;
-
-/// Added in schema 3 (M3: trash, local dedup by content, collisions, the
-/// big-directory guard).
-const SCHEMA_V3: &str = r#"
 CREATE INDEX IF NOT EXISTS files_by_hash ON files(content_hash) WHERE content_hash IS NOT NULL;
 CREATE TABLE IF NOT EXISTS trash (
   trash_path   TEXT PRIMARY KEY,
@@ -222,21 +215,7 @@ CREATE TABLE IF NOT EXISTS held (
   since_ns INTEGER NOT NULL,
   allowed  INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
-"#;
-
-/// Added in schema 4 (M4): the decrypted record beside each (sealed) log entry, so
-/// local reads need no key; the folder's membership list.
-const SCHEMA_V4: &str = r#"
-CREATE TABLE IF NOT EXISTS members (
-  device_id BLOB PRIMARY KEY,
-  entry     BLOB NOT NULL
-) WITHOUT ROWID;
-"#;
-
-/// Added in schema 5 (M5): every membership entry (not just one per device: removals
-/// can make another one count), removals, key grants; on blind peers, the sealed
-/// chunk packs and the live set.
-const SCHEMA_V5: &str = r#"
+-- Every membership entry, not just one per device: removals can make another one count.
 CREATE TABLE IF NOT EXISTS member_entries (
   signature BLOB PRIMARY KEY,
   entry     BLOB NOT NULL
@@ -249,6 +228,7 @@ CREATE TABLE IF NOT EXISTS key_grants (
   signature BLOB PRIMARY KEY,
   entry     BLOB NOT NULL
 ) WITHOUT ROWID;
+-- On blind peers: the sealed chunk packs and the live set.
 CREATE TABLE IF NOT EXISTS sealed (
   chunk_id  BLOB PRIMARY KEY,
   pack      INTEGER NOT NULL,
@@ -391,38 +371,11 @@ impl Index {
         conn.execute_batch(SCHEMA)?;
         let idx = Index { conn };
         match idx.meta_i64("schema_version")? {
-            None | Some(1) | Some(2) | Some(3) | Some(4) => {
-                // Schema 1 (M0/M1) only lacks the sync tables; `author` is new too.
-                // Schema 2 (M2) lacks the M3 tables, 3 the M4 ones, 4 the M5 ones.
-                // All of it is additive. (Folders from before M4 are set up again
-                // anyway: their logs hold unsigned entries no peer would accept.)
-                idx.conn.execute_batch(SCHEMA_V2)?;
-                idx.ensure_column("author", "INTEGER")?;
-                idx.conn.execute_batch(SCHEMA_V3)?;
-                idx.set_meta("schema_version", &SCHEMA_VERSION.to_le_bytes())?;
-            }
+            None => idx.set_meta("schema_version", &SCHEMA_VERSION.to_le_bytes())?,
             Some(SCHEMA_VERSION) => {}
             Some(found) => return Err(Error::SchemaVersion { found }),
         }
-        idx.ensure_column("ctime_ns", "INTEGER NOT NULL DEFAULT 0")?;
-        idx.conn.execute_batch(SCHEMA_V4)?;
-        idx.conn.execute_batch(SCHEMA_V5)?;
-        let has_record: bool =
-            idx.conn.prepare("SELECT 1 FROM pragma_table_info('log') WHERE name = 'record'")?.exists([])?;
-        if !has_record {
-            idx.conn.execute_batch("ALTER TABLE log ADD COLUMN record BLOB")?;
-        }
         Ok(idx)
-    }
-
-    /// Add a column to `files` that indexes from before it existed lack.
-    fn ensure_column(&self, name: &str, decl: &str) -> Result<()> {
-        let has: bool =
-            self.conn.prepare("SELECT 1 FROM pragma_table_info('files') WHERE name = ?1")?.exists([name])?;
-        if !has {
-            self.conn.execute_batch(&format!("ALTER TABLE files ADD COLUMN {name} {decl}"))?;
-        }
-        Ok(())
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<Vec<u8>>> {
@@ -717,16 +670,9 @@ impl Index {
         Ok(b.flatten().and_then(|b| Record::from_bytes(&b).ok()))
     }
 
-    /// The folder's membership entries (schema 5's, and the one-per-device ones of
-    /// schema 4).
+    /// The folder's membership entries.
     pub fn members(&self) -> Result<Vec<MemberEntry>> {
-        let mut out: Vec<MemberEntry> = self.blobs("SELECT entry FROM member_entries", MemberEntry::from_bytes)?;
-        for e in self.blobs("SELECT entry FROM members ORDER BY device_id", MemberEntry::from_bytes)? {
-            if !out.iter().any(|o| o.signature == e.signature) {
-                out.push(e);
-            }
-        }
-        Ok(out)
+        self.blobs("SELECT entry FROM member_entries", MemberEntry::from_bytes)
     }
 
     pub fn removals(&self) -> Result<Vec<Removal>> {

@@ -12,10 +12,10 @@ fuzz_target!(|data: &[u8]| {
     let root = DeviceKey::from_secret(&[1; 32]);
     let other = DeviceKey::from_secret(&[3; 32]);
     let f = FolderId([1; 16]);
-    let mut m = Membership::new(f, root.id());
+    let mut m = Membership::new(f, root.root_id());
     m.add([
-        sign_member(&root, f, root.id(), "root", Role::Trusted, 0),
-        sign_member(&root, f, other.id(), "other", Role::Trusted, 1),
+        sign_member(&root, f, &root.identity(), "root", Role::Trusted, 0),
+        sign_member(&root, f, &other.identity(), "other", Role::Trusted, 1),
     ]);
     let parts: Vec<&[u8]> = data.split(|b| *b == 0xff).collect();
     let entries: Vec<MemberEntry> = parts.iter().filter_map(|c| MemberEntry::from_bytes(c).ok()).collect();
@@ -26,7 +26,7 @@ fuzz_target!(|data: &[u8]| {
     assert!(m.is_trusted(&root.id()) && m.is_trusted(&other.id()));
     for c in &parts {
         if let Ok(g) = KeyGrant::from_bytes(c) {
-            assert!(open_grant(&root, &g).is_err());
+            assert!(open_grant(&root, &g, &other.identity().keys).is_err());
         }
     }
 });

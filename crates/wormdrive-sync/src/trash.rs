@@ -24,7 +24,7 @@ pub struct Expired {
 }
 
 /// Delete trash entries older than `cutoff_ns`, plus stamp directories older than
-/// that which the index doesn't know about (trash from before M3), and empty ones.
+/// that which the index doesn't know about, and empty ones.
 pub fn expire(idx: &mut Index, trash: &Path, cutoff_ns: i64) -> Result<Expired, crate::Error> {
     let mut out = Expired::default();
     let old = idx.trash_before(cutoff_ns)?;

@@ -18,7 +18,7 @@
 //!
 //! [[folder]]
 //! id = "…"                    # FolderId (hex)
-//! root = "…"                  # DeviceId of the device that created it (membership root)
+//! root = "…"                  # the device that created it, and its keys' fingerprint (membership root)
 //! path = "/Users/me/code"
 //! git = "sync"                # "sync" | "ignore": whether .git directories sync
 //!
@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DeviceId, FolderId};
+use crate::{DeviceId, FolderId, RootId};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -76,8 +76,7 @@ impl NetMode {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NetworkSettings {
-    /// "default" | "tailnet-only" | "lan-only". Unset: "default", or "lan-only" if
-    /// `device.internet = false` (the M2–M4 setting).
+    /// "default" | "tailnet-only" | "lan-only". Unset: "default".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     /// Self-hosted iroh relay URLs, used instead of iroh's public relays.
@@ -123,9 +122,6 @@ pub struct DeviceConfig {
     pub name: String,
     #[serde(default = "default_port")]
     pub port: u16,
-    /// Before M5: false meant LAN / static addresses only. `[network] mode` now.
-    #[serde(default = "default_true")]
-    pub internet: bool,
     #[serde(default = "default_true")]
     pub mdns: bool,
     #[serde(default = "default_trash_days")]
@@ -134,27 +130,16 @@ pub struct DeviceConfig {
 
 impl Default for DeviceConfig {
     fn default() -> Self {
-        DeviceConfig {
-            name: default_name(),
-            port: default_port(),
-            internet: true,
-            mdns: true,
-            trash_days: default_trash_days(),
-        }
+        DeviceConfig { name: default_name(), port: default_port(), mdns: true, trash_days: default_trash_days() }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FolderConfig {
     pub id: String,
-    /// The device that created the folder: its membership list starts there
-    /// (docs/06, "Membership"). Missing in folders set up before M4.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root: Option<String>,
-    /// Pre-M4 folders kept the folder key here. Keys now live in the keystore
-    /// ([`folder_keys_path`]); a folder with a key here must be set up again.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key: Option<String>,
+    /// The device that created the folder, with its post-quantum keys' fingerprint:
+    /// its membership list starts there (docs/06, "Membership").
+    pub root: String,
     pub path: PathBuf,
     /// Whether `.git` directories sync (docs/07): "sync" (default) or "ignore".
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,20 +175,8 @@ impl FolderConfig {
         self.id.parse().map_err(|_| ConfigError::Invalid(format!("folder id {:?}", self.id)))
     }
 
-    /// The membership root, or an error explaining that a pre-M4 folder must be set
-    /// up again.
-    pub fn root_device(&self) -> Result<DeviceId, ConfigError> {
-        match &self.root {
-            Some(r) => r.parse().map_err(|_| ConfigError::Invalid(format!("root device {r:?} of folder {}", self.id))),
-            None => Err(ConfigError::Invalid(format!(
-                "folder {} ({}) was set up before pairing existed (M4). Set it up again: on one device \
-                 `worm folder remove <dir>` then `worm folder create <dir>`, and on the others `worm folder remove \
-                 <dir>` then `worm join` with the code from `worm pair`. Files stay where they are; identical \
-                 files merge without transfers",
-                &self.id[..self.id.len().min(8)],
-                self.path.display()
-            ))),
-        }
+    pub fn root_id(&self) -> Result<RootId, ConfigError> {
+        self.root.parse().map_err(|_| ConfigError::Invalid(format!("root {:?} of folder {}", self.root, self.id)))
     }
 
     /// Does `.git` sync in this folder?
@@ -263,7 +236,6 @@ impl Config {
 
     pub fn net_mode(&self) -> Result<NetMode, ConfigError> {
         match self.network.mode.as_deref() {
-            None if !self.device.internet => Ok(NetMode::LanOnly),
             None | Some("default") => Ok(NetMode::Default),
             Some("tailnet-only") => Ok(NetMode::TailnetOnly),
             Some("lan-only") => Ok(NetMode::LanOnly),
@@ -475,7 +447,7 @@ mod tests {
             name = "mac"
             [[folder]]
             id = "00112233445566778899aabbccddeeff"
-            root = "0000000000000000000000000000000000000000000000000000000000000003"
+            root = "0000000000000000000000000000000000000000000000000000000000000003:0000000000000000000000000000000000000000000000000000000000000004"
             path = "/tmp/x"
             [[peer]]
             name = "apt"
@@ -485,10 +457,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.device.port, 7464);
-        assert!(c.device.internet);
         assert_eq!(c.net_mode().unwrap(), NetMode::Default);
         assert_eq!(c.folders[0].folder_id().unwrap().0[0], 0x00);
-        assert_eq!(c.folders[0].root_device().unwrap().0[31], 3);
+        let root = c.folders[0].root_id().unwrap();
+        assert_eq!((root.device.0[31], root.keys[31]), (3, 4));
+        assert_eq!(root.to_string().parse(), Ok(root));
         assert_eq!(c.peers[0].device_id().unwrap().0[31], 2);
         let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
         assert_eq!(back.peers[0].addrs, vec!["10.0.0.1:7464"]);
@@ -497,7 +470,7 @@ mod tests {
 
     #[test]
     fn network_modes() {
-        let c: Config = toml::from_str("[device]\ninternet = false\n").unwrap();
+        let c: Config = toml::from_str("[network]\nmode = \"lan-only\"\n").unwrap();
         assert_eq!(c.net_mode().unwrap(), NetMode::LanOnly);
         let c: Config = toml::from_str("[network]\nmode = \"tailnet-only\"\n").unwrap();
         assert_eq!(c.net_mode().unwrap(), NetMode::TailnetOnly);

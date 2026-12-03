@@ -34,7 +34,8 @@ use wormdrive_chunk::ChunkId;
 use wormdrive_core::wire::{
     self, ALPN, ChunkReq, ChunkResp, Control, FolderHello, FolderMsg, MAX_FRAME, PROTOCOL, Role,
 };
-use wormdrive_core::{DeviceId, FolderId, now_ns};
+use wormdrive_core::{DeviceId, FolderId, MemberEntry, now_ns};
+use wormdrive_crypto::DeviceKey;
 
 pub use iroh;
 pub use wormdrive_core::config::NetMode;
@@ -130,7 +131,15 @@ pub enum NetEvent {
 #[derive(Debug, Clone, Default)]
 struct FolderAccess {
     epoch: u32,
-    members: HashMap<DeviceId, (Role, String)>,
+    members: HashMap<DeviceId, Member>,
+}
+
+#[derive(Debug, Clone)]
+struct Member {
+    role: Role,
+    name: String,
+    /// Fingerprint of its post-quantum keys: a connection must prove it holds them.
+    keys: [u8; 32],
 }
 
 /// Our folders and their members, shared with the folder threads, which update it
@@ -151,19 +160,18 @@ impl Access {
         self.folders.write().expect("access lock").remove(folder);
     }
 
-    /// Set a folder's members: `(device, role, name)`.
-    pub fn set_folder(
-        &self,
-        folder: FolderId,
-        key_epoch: u32,
-        members: impl IntoIterator<Item = (DeviceId, Role, String)>,
-    ) {
-        let a = FolderAccess { epoch: key_epoch, members: members.into_iter().map(|(d, r, n)| (d, (r, n))).collect() };
+    /// Set a folder's members.
+    pub fn set_folder<'a>(&self, folder: FolderId, key_epoch: u32, members: impl IntoIterator<Item = &'a MemberEntry>) {
+        let members = members
+            .into_iter()
+            .map(|e| (e.device, Member { role: e.role, name: e.name.clone(), keys: e.keys.fingerprint() }))
+            .collect();
+        let a = FolderAccess { epoch: key_epoch, members };
         self.folders.write().expect("access lock").insert(folder, a);
     }
 
     pub fn role(&self, folder: &FolderId, device: &DeviceId) -> Option<Role> {
-        self.folders.read().expect("access lock").get(folder).and_then(|f| f.members.get(device).map(|m| m.0))
+        self.folders.read().expect("access lock").get(folder).and_then(|f| f.members.get(device).map(|m| m.role))
     }
 
     /// Every device that's a member of one of our folders, with its name.
@@ -171,8 +179,8 @@ impl Access {
         let f = self.folders.read().expect("access lock");
         let mut out: HashMap<DeviceId, String> = HashMap::new();
         for a in f.values() {
-            for (d, (_, n)) in &a.members {
-                out.entry(*d).or_insert_with(|| n.clone());
+            for (d, m) in &a.members {
+                out.entry(*d).or_insert_with(|| m.name.clone());
             }
         }
         let mut v: Vec<_> = out.into_iter().collect();
@@ -185,15 +193,27 @@ impl Access {
         self.folders.read().expect("access lock").values().any(|f| f.members.contains_key(device))
     }
 
-    /// Our folders `peer` is a member of (it needn't learn the ids of the others),
-    /// with our role in each.
-    fn hello_folders(&self, peer: &DeviceId) -> Vec<FolderHello> {
+    /// Does any of our folders have `device` as a member, with these keys?
+    fn knows_keys(&self, device: &DeviceId, keys: &[u8; 32]) -> bool {
+        let f = self.folders.read().expect("access lock");
+        f.values().any(|f| f.members.get(device).is_some_and(|m| m.keys == *keys))
+    }
+
+    /// `device`'s role in a folder, if its keys there are the ones it proved to hold.
+    fn proven_role(&self, folder: &FolderId, device: &DeviceId, keys: &[u8; 32]) -> Option<Role> {
+        let f = self.folders.read().expect("access lock");
+        f.get(folder)?.members.get(device).filter(|m| m.keys == *keys).map(|m| m.role)
+    }
+
+    /// Our folders `peer` (which proved it holds `keys`) is a member of, with our role
+    /// in each. It needn't learn the ids of the others.
+    fn hello_folders(&self, peer: &DeviceId, keys: &[u8; 32]) -> Vec<FolderHello> {
         let f = self.folders.read().expect("access lock");
         let mut v: Vec<FolderHello> = f
             .iter()
-            .filter(|(_, a)| a.members.contains_key(peer))
+            .filter(|(_, a)| a.members.get(peer).is_some_and(|m| m.keys == *keys))
             .filter_map(|(id, a)| {
-                let role = a.members.get(&self.me)?.0;
+                let role = a.members.get(&self.me)?.role;
                 Some(FolderHello { folder: *id, role, key_epoch: a.epoch })
             })
             .collect();
@@ -234,6 +254,7 @@ struct PeerConn {
 struct Inner {
     endpoint: Endpoint,
     me: DeviceId,
+    signer: DeviceKey,
     /// Peers can be found without addresses (global discovery), so stored
     /// addresses are only hints.
     discovery: bool,
@@ -279,6 +300,7 @@ impl Net {
         let inner = Arc::new(Inner {
             endpoint,
             me,
+            signer: DeviceKey::from_secret(&cfg.secret),
             discovery: cfg.mode == NetMode::Default,
             cfg,
             access,
@@ -520,6 +542,35 @@ fn debug() -> bool {
     *ON.get_or_init(|| std::env::var_os("WORMDRIVE_NET_DEBUG").is_some_and(|v| v != "0"))
 }
 
+/// TLS with post-quantum key exchange first. The classical groups stay for relays and
+/// discovery servers, which carry only ciphertext; connections to peers must use the
+/// post-quantum one ([`quantum_safe`]).
+fn tls_provider() -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    let mut p = default_provider();
+    p.kx_groups = vec![kx_group::X25519MLKEM768, kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
+    p
+}
+
+/// Was the connection's key agreed on with X25519 and ML-KEM-768 together?
+fn quantum_safe(conn: &Connection) -> bool {
+    conn.handshake_data()
+        .and_then(|d| d.downcast::<noq::crypto::rustls::HandshakeData>().ok())
+        .is_some_and(|d| d.negotiated_key_exchange_group == Some(rustls::NamedGroup::X25519MLKEM768))
+}
+
+/// What `from` signs to prove it's at its end of this very TLS session: whoever sits
+/// in between has two sessions, with different exported secrets.
+fn auth_msg(conn: &Connection, from: &DeviceId, to: &DeviceId) -> Option<Vec<u8>> {
+    let mut secret = [0u8; 32];
+    conn.export_keying_material(&mut secret, b"EXPORTER-wormdrive-auth", b"").ok()?;
+    let mut m = b"wormdrive/v2/connection-auth".to_vec();
+    m.extend_from_slice(&secret);
+    m.extend_from_slice(&from.0);
+    m.extend_from_slice(&to.0);
+    Some(m)
+}
+
 async fn bind(cfg: &NetConfig, secret: SecretKey, port: u16) -> Result<Endpoint, NetError> {
     let bind_err = |e: iroh::endpoint::InvalidSocketAddr| NetError::Bind(e.to_string());
     let mut b = match cfg.mode {
@@ -540,7 +591,7 @@ async fn bind(cfg: &NetConfig, secret: SecretKey, port: u16) -> Result<Endpoint,
             .relay_mode(RelayMode::Disabled)
             .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled),
     };
-    b = b.secret_key(secret).alpns(vec![ALPN.to_vec()]);
+    b = b.secret_key(secret).alpns(vec![ALPN.to_vec()]).crypto_provider(Arc::new(tls_provider()));
     if cfg.mode == NetMode::TailnetOnly {
         if cfg.tailnet_ips.is_empty() {
             return Err(NetError::Bind("tailnet-only mode, but no tailnet address (is Tailscale running?)".into()));
@@ -589,13 +640,13 @@ async fn read_frame(r: &mut RecvStream) -> Result<Vec<u8>, NetError> {
     Ok(body)
 }
 
-fn hello(inner: &Inner, peer: &DeviceId) -> Control {
+fn hello(inner: &Inner, peer: &DeviceId, keys: &[u8; 32]) -> Control {
     Control::Hello {
         protocol: PROTOCOL,
         device: inner.me,
         name: inner.cfg.name.clone(),
         instance: inner.instance,
-        folders: inner.access.hello_folders(peer),
+        folders: inner.access.hello_folders(peer, keys),
         addrs: inner.advertised.lock().expect("advertised lock").clone(),
     }
 }
@@ -744,7 +795,50 @@ async fn dial_loop(net: Net, id: DeviceId) {
     }
 }
 
-/// Run one connection: Hello exchange, then the control stream, chunk streams and
+/// Both sides prove they hold their post-quantum keys. Returns the fingerprint of the
+/// peer's. Without this, TLS identifies the peer by Ed25519 alone.
+async fn authenticate(
+    inner: &Inner,
+    conn: &Connection,
+    peer: &DeviceId,
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+) -> Result<[u8; 32], &'static str> {
+    if !quantum_safe(conn) {
+        return Err("post-quantum key exchange required");
+    }
+    let mine = auth_msg(conn, &inner.me, peer).ok_or("no session secret")?;
+    let auth = Control::Auth { keys: inner.signer.identity().keys, signature: inner.signer.sign_hybrid(&mine) };
+    write_frame(send, &wire::encode(&auth)).await.map_err(|_| "connection lost")?;
+    let body = match tokio::time::timeout(HELLO_TIMEOUT, read_frame(recv)).await {
+        Ok(Ok(b)) => b,
+        _ => return Err("no authentication"),
+    };
+    match wire::decode::<Control>(&body) {
+        Ok(Control::Auth { keys, signature }) => {
+            let theirs = auth_msg(conn, peer, &inner.me).ok_or("no session secret")?;
+            if !wormdrive_crypto::verify_hybrid(peer, &keys, &theirs, &signature) {
+                return Err("authentication failed");
+            }
+            let keys = keys.fingerprint();
+            // It signed with the keys it sent; are they the member's?
+            if !inner.access.knows_keys(peer, &keys) {
+                return Err("not this member's keys");
+            }
+            Ok(keys)
+        }
+        // Before protocol 6, Hello came first.
+        Ok(Control::Hello { protocol, name, .. }) => {
+            eprintln!(
+                "wormdrive: {name} speaks protocol {protocol}, this device {PROTOCOL}: update wormdrive on both devices"
+            );
+            Err("protocol version mismatch")
+        }
+        _ => Err("bad authentication"),
+    }
+}
+
+/// Run one connection: authentication, Hello exchange, then the control stream, chunk streams and
 /// pings, until it closes.
 async fn run_session(
     net: Net,
@@ -755,8 +849,17 @@ async fn run_session(
     preferred: bool,
 ) {
     let inner = &net.inner;
+    let keys = match authenticate(inner, &conn, &peer, &mut send, &mut recv).await {
+        Ok(k) => k,
+        Err(why) => {
+            if debug() {
+                eprintln!("wormdrive-net: refused {}: {why}", peer.fmt_short());
+            }
+            return conn.close(5u32.into(), why.as_bytes());
+        }
+    };
     // Hello both ways.
-    if write_frame(&mut send, &wire::encode(&hello(inner, &peer))).await.is_err() {
+    if write_frame(&mut send, &wire::encode(&hello(inner, &peer, &keys))).await.is_err() {
         return;
     }
     let their = match tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut recv)).await {
@@ -782,7 +885,8 @@ async fn run_session(
     let shared: Vec<FolderId> = folders
         .iter()
         .filter(|f| {
-            inner.access.role(&f.folder, &peer) == Some(f.role) && inner.access.role(&f.folder, &inner.me).is_some()
+            inner.access.proven_role(&f.folder, &peer, &keys) == Some(f.role)
+                && inner.access.role(&f.folder, &inner.me).is_some()
         })
         .map(|f| f.folder)
         .collect();
@@ -906,7 +1010,7 @@ async fn run_session(
                 }
             }
             Control::Bye { reason } => break reason,
-            Control::Hello { .. } => break "unexpected hello".into(),
+            Control::Hello { .. } | Control::Auth { .. } => break "unexpected hello".into(),
         }
     };
 
@@ -1063,5 +1167,167 @@ mod tests {
         assert!(here.worth_dialing(&sa("173.88.82.20:7464"), true));
         assert!(here.worth_dialing(&sa("[2603:6011:2c01:9618::1]:7464"), true));
         assert!(here.worth_dialing(&sa("100.67.41.82:7464"), true));
+    }
+
+    struct NoChunks;
+    impl ChunkSource for NoChunks {
+        fn get(&self, _: &FolderId, _: &ChunkId) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    const FOLDER: FolderId = FolderId([9; 16]);
+
+    /// A device whose folder has `a` (the root) and `b` as members.
+    async fn device(secret: [u8; 32], peers: Vec<PeerConfig>) -> (Net, std::sync::mpsc::Receiver<NetEvent>) {
+        device_in(NetMode::LanOnly, secret, peers).await
+    }
+
+    async fn device_in(
+        mode: NetMode,
+        secret: [u8; 32],
+        peers: Vec<PeerConfig>,
+    ) -> (Net, std::sync::mpsc::Receiver<NetEvent>) {
+        let (a, b) = (DeviceKey::from_secret(&[1; 32]), DeviceKey::from_secret(&[2; 32]));
+        let access = Arc::new(Access::new(DeviceKey::from_secret(&secret).id()));
+        let members = [&a, &b].map(|d| wormdrive_crypto::sign_member(&a, FOLDER, &d.identity(), "d", Role::Trusted, 1));
+        access.set_folder(FOLDER, 0, &members);
+        let cfg = NetConfig {
+            secret,
+            name: "d".into(),
+            port: 0,
+            peers,
+            mode,
+            relays: Vec::new(),
+            mdns: false,
+            tailnet_ips: Vec::new(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let net = Net::start(cfg, access, Arc::new(NoChunks), move |e| {
+            let _ = tx.send(e);
+        })
+        .await
+        .unwrap();
+        (net, rx)
+    }
+
+    fn local(net: &Net) -> SocketAddr {
+        SocketAddr::new("127.0.0.1".parse().unwrap(), net.bound().iter().find(|a| a.is_ipv4()).unwrap().port())
+    }
+
+    async fn wait_connected(net: &Net, peer: &DeviceId) -> bool {
+        for _ in 0..100 {
+            if net.is_connected(peer) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn members_connect_quantum_safely() {
+        let (a, _ea) = device([1; 32], Vec::new()).await;
+        let peer = PeerConfig { id: a.id(), name: "a".into(), addrs: vec![local(&a).to_string()] };
+        let (b, _eb) = device([2; 32], vec![peer]).await;
+        assert!(wait_connected(&a, &b.id()).await && wait_connected(&b, &a.id()).await);
+        let conn = a.inner.peers.lock().unwrap().get(&b.id()).unwrap().conn.clone();
+        assert!(quantum_safe(&conn));
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// iroh's public relays and discovery still work with our TLS settings, and two
+    /// devices that only know each other's ids connect quantum-safely through them.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the internet"]
+    async fn works_over_the_internet() {
+        let (a, _ea) = device_in(NetMode::Default, [1; 32], Vec::new()).await;
+        for _ in 0..100 {
+            if a.home_relay().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(a.home_relay().is_some(), "no relay");
+        let peer = PeerConfig { id: a.id(), name: "a".into(), addrs: Vec::new() };
+        let (b, _eb) = device_in(NetMode::Default, [2; 32], vec![peer]).await;
+        for _ in 0..3 {
+            if wait_connected(&b, &a.id()).await {
+                break;
+            }
+        }
+        let conn = b.inner.peers.lock().unwrap().get(&a.id()).expect("connected").conn.clone();
+        assert!(quantum_safe(&conn));
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    /// Dial `a` with b's Ed25519 key, as someone who broke it could.
+    async fn dial_as_b(a: &Net, provider: rustls::crypto::CryptoProvider) -> (Endpoint, Connection) {
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(&[2; 32]))
+            .crypto_provider(Arc::new(provider))
+            .bind()
+            .await
+            .unwrap();
+        let addr = EndpointAddr::new(PublicKey::from_bytes(&a.id().0).unwrap()).with_ip_addr(local(a));
+        let conn = ep.connect(addr, ALPN).await.unwrap();
+        (ep, conn)
+    }
+
+    async fn close_reason(conn: &Connection) -> String {
+        tokio::time::timeout(Duration::from_secs(10), conn.closed()).await.expect("should be refused").to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stolen_ed25519_key_is_refused() {
+        let (a, events) = device([1; 32], Vec::new()).await;
+        let (_ep, conn) = dial_as_b(&a, tls_provider()).await;
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let (b, forger) = (DeviceKey::from_secret(&[2; 32]), DeviceKey::generate());
+        let msg = auth_msg(&conn, &b.id(), &a.id()).unwrap();
+        let mut signature = b.sign(&msg).to_vec();
+        signature.extend_from_slice(&forger.sign_hybrid(&msg)[64..]);
+        let auth = Control::Auth { keys: forger.identity().keys, signature };
+        write_frame(&mut send, &wire::encode(&auth)).await.unwrap();
+        let reason = close_reason(&conn).await;
+        assert!(reason.contains("not this member's keys"), "{reason}");
+        // It got a's own proof, and nothing after it.
+        let first = read_frame(&mut recv).await;
+        assert!(first.is_err() || matches!(wire::decode(&first.unwrap()), Ok(Control::Auth { .. })));
+        assert!(read_frame(&mut recv).await.is_err());
+        assert!(events.try_recv().is_err());
+        a.shutdown().await;
+    }
+
+    /// A signature made for another session (a man in the middle passing it on).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relayed_proof_is_refused() {
+        let (a, _events) = device([1; 32], Vec::new()).await;
+        let (_e1, other) = dial_as_b(&a, tls_provider()).await;
+        let (_e2, conn) = dial_as_b(&a, tls_provider()).await;
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        let b = DeviceKey::from_secret(&[2; 32]);
+        let signature = b.sign_hybrid(&auth_msg(&other, &b.id(), &a.id()).unwrap());
+        let auth = Control::Auth { keys: b.identity().keys, signature };
+        write_frame(&mut send, &wire::encode(&auth)).await.unwrap();
+        let reason = close_reason(&conn).await;
+        assert!(reason.contains("authentication failed"), "{reason}");
+        a.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn classical_key_exchange_is_refused() {
+        let (a, _events) = device([1; 32], Vec::new()).await;
+        let mut classical = tls_provider();
+        classical.kx_groups.remove(0);
+        let (_ep, conn) = dial_as_b(&a, classical).await;
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        write_frame(&mut send, &[0]).await.unwrap();
+        let reason = close_reason(&conn).await;
+        assert!(reason.contains("post-quantum key exchange required"), "{reason}");
+        a.shutdown().await;
     }
 }

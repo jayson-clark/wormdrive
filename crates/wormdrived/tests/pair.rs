@@ -2,7 +2,7 @@
 //! it syncs. Runs the real `worm` and `wormdrived` binaries on localhost: `worm
 //! folder create` and `worm pair` on one device (its daemon already running), `worm
 //! join` on a fresh one, then files go both ways. Also: a wrong code fails on both
-//! sides and uses the code up.
+//! sides, and the right one still works after.
 
 mod common;
 
@@ -29,7 +29,6 @@ fn pair_a_fresh_device_and_sync() {
 
     let tcp = free_tcp_port();
     let (mut pair, code) = start_pair(&a, tcp);
-    assert_eq!(code.split('-').count(), 4, "short code: {code}");
     let b_folder = b.folder.to_string_lossy().to_string();
     let from = format!("127.0.0.1:{tcp}");
     let out = b.worm(&["join", &code, "--from", &from, "--to", &b_folder]);
@@ -59,7 +58,7 @@ fn pair_a_fresh_device_and_sync() {
 }
 
 #[test]
-fn wrong_code_is_refused_and_used_up() {
+fn wrong_code_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let a = Dev::new(tmp.path(), "alpha");
     let b = Dev::new(tmp.path(), "beta");
@@ -68,22 +67,20 @@ fn wrong_code_is_refused_and_used_up() {
     assert!(a.worm(&["folder", "create", &a.folder.to_string_lossy()]).status.success());
     let tcp = free_tcp_port();
     let (mut pair, code) = start_pair(&a, tcp);
-    let mut words: Vec<String> = code.split('-').map(String::from).collect();
-    // Change the last word.
-    words[3] = if words[3] == "abandon" { "ability".into() } else { "abandon".into() };
-    let wrong = words.join("-");
+    let wrong = format!("{}{}", if code.starts_with('0') { "1" } else { "0" }, &code[1..]);
     let from = format!("127.0.0.1:{tcp}");
     let out = b.worm(&["join", &wrong, "--from", &from, "--to", &b.folder.to_string_lossy()]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("didn't match"), "{}", String::from_utf8_lossy(&out.stderr));
-    // One guess per code: the inviter gave up.
-    assert!(!wait_exit(&mut pair, Duration::from_secs(10)).success());
-    // The right code doesn't work any more either.
-    let out = c.worm(&["join", &code, "--from", &from, "--to", &c.folder.to_string_lossy()]);
-    assert!(!out.status.success());
-    // Nothing was set up on the joiners.
+    // Nothing was set up on the joiner.
     assert!(!fs::read_to_string(b.home.join("config/config.toml")).unwrap().contains("[[folder]]"));
     assert!(!b.home.join("data/keys").exists());
+    // The right code still works, once.
+    let join =
+        |d: &Dev| d.worm(&["join", &code, "--from", &from, "--to", &d.folder.to_string_lossy()]).status.success();
+    assert!(join(&c));
+    assert!(wait_exit(&mut pair, Duration::from_secs(10)).success());
+    assert!(!join(&b));
 }
 
 #[test]

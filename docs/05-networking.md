@@ -60,7 +60,7 @@ If `tailscaled` is running, the daemon detects it through `tailscale status --js
 
 1. **Advertises its own tailnet addresses** (100.x / fd7a:115c:a1e0::/48 and its MagicDNS name) to paired peers inside the `Hello` exchange. After pairing once, devices learn each other's tailnet addresses with no config.
 2. **Finds members on the tailnet.** Addresses learned from `Hello` are kept in `<data dir>/addrs.toml`; ones on tailnet machines that `tailscale status` says are offline aren't dialed. A member with no address at all (say a blind peer that joined after this device paired) is tried on each online tailnet machine at the default port, up to 32: the QUIC handshake is with the member's key, so a wrong guess fails harmlessly.
-3. **Pairing over the tailnet:** `worm pair --tailnet` waits on the tailnet address only, and `worm join <code>` with no `--from` tries the pairing port (7464) of every online tailnet machine. Only the one showing that code's nameplate takes the attempt; the others turn it away without using their code up. No rendezvous lookup is needed, so the short code is never exposed to an offline guess.
+3. **Pairing over the tailnet:** the code from `worm pair` includes the tailnet address. `worm pair --tailnet` waits on that address only.
 
 If `tailscaled` isn't available or the LocalAPI isn't accessible, this layer stays inactive. Static `addrs` still work.
 
@@ -79,7 +79,7 @@ mode = "tailnet-only"     # "default" | "tailnet-only" | "lan-only"
 | `tailnet-only` | ✗ | ✗ | ✗ | tailnet interface only |
 | `lan-only` | ✓ | ✗ | ✗ | all interfaces |
 
-In `tailnet-only` mode, nothing about the device (not even its `NodeId`) is published outside the tailnet: the endpoint binds the tailnet addresses only, with relays, the port mapper, DNS/pkarr discovery and mDNS off. The daemon refuses to start in this mode if Tailscale isn't running. `lan-only` (also what `device.internet = false` means) keeps mDNS and binds every interface. In `default` mode, `[network] relays = ["https://…"]` replaces iroh's public relays with your own (an `iroh-relay` server). Tailscale's own DERP relays become the fallback path. A blind peer can sit on the tailnet as well (e.g. a home NAS), so you get store-and-forward with no public exposure at all.
+In `tailnet-only` mode, nothing about the device (not even its `NodeId`) is published outside the tailnet: the endpoint binds the tailnet addresses only, with relays, the port mapper, DNS/pkarr discovery and mDNS off. The daemon refuses to start in this mode if Tailscale isn't running. `lan-only` keeps mDNS and binds every interface. In `default` mode, `[network] relays = ["https://…"]` replaces iroh's public relays with your own (an `iroh-relay` server). Tailscale's own DERP relays become the fallback path. A blind peer can sit on the tailnet as well (e.g. a home NAS), so you get store-and-forward with no public exposure at all.
 
 ### Notes
 
@@ -89,7 +89,7 @@ In `tailnet-only` mode, nothing about the device (not even its `NodeId`) is publ
 
 ## Wire protocol
 
-ALPN: `wormdrive/1`, protocol version 3 (M4). All messages are `postcard`-encoded, with a length prefix.
+ALPN: `wormdrive/1`, protocol version 6. All messages are `postcard`-encoded, with a length prefix.
 
 ### Streams
 
@@ -110,6 +110,7 @@ enum Control {
     Ping { id: u64, sent_ns: i64 },
     Pong { id: u64, sent_ns: i64, remote_ns: i64 },
     Bye { reason: String },
+    Auth { keys: DeviceKeys, signature: Vec<u8> },   // each side's first message (06, "Post-quantum cryptography")
 }
 
 enum FolderMsg {

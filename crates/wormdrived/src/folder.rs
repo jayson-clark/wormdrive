@@ -590,7 +590,7 @@ impl FolderActor {
         }
         let epoch = self.folder.replica.keys().current_epoch();
         let before: HashSet<DeviceId> = self.book.access.devices().into_iter().map(|(d, _)| d).collect();
-        self.book.access.set_folder(folder, epoch, m.entries().map(|e| (e.device, e.role, e.name.clone())));
+        self.book.access.set_folder(folder, epoch, m.entries());
         // Removed devices: drop their connections (they're refused from now on).
         for d in m.removed_devices() {
             if self.folder.is_connected(d) || self.net.is_connected(d) {

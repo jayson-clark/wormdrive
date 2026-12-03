@@ -409,7 +409,7 @@ fn run(args: &Args) -> Result<End> {
     };
     for f in &cfg.folders {
         let id = f.folder_id()?;
-        let folder_root = match f.root_device() {
+        let folder_root = match f.root_id() {
             Ok(r) => r,
             Err(e) => {
                 skip(f, e.to_string());
@@ -433,7 +433,7 @@ fn run(args: &Args) -> Result<End> {
                 skip(f, "this device isn't a blind member of it".into());
                 continue;
             }
-            access.set_folder(id, 0, blog.members().entries().map(|m| (m.device, m.role, m.name.clone())));
+            access.set_folder(id, 0, blog.members().entries());
             let packs = PackStore::open(&dir.join("packs"))?;
             let store: SharedStore = Arc::new(Mutex::new(BlindStore { idx, packs }));
             blind_stores.insert(id, store.clone());
@@ -459,11 +459,7 @@ fn run(args: &Args) -> Result<End> {
             skip(f, "this device isn't in the folder's membership list. Pair again with `worm join`".into());
             continue;
         }
-        access.set_folder(
-            id,
-            keys.current_epoch(),
-            replica.members().entries().map(|m| (m.device, m.role, m.name.clone())),
-        );
+        access.set_folder(id, keys.current_epoch(), replica.members().entries());
         let ro = Arc::new(Mutex::new(Index::open_readonly(&index_path)?));
         let served_bytes = Arc::new(AtomicU64::new(0));
         served.insert(

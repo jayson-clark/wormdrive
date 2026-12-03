@@ -30,6 +30,67 @@ impl DeviceId {
     }
 }
 
+/// A device's post-quantum public keys (docs/06, "Keys"). They go with its
+/// [`DeviceId`], whose Ed25519 key a quantum computer could break.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceKeys {
+    /// ML-DSA-87: checks its signatures.
+    pub sign: Vec<u8>,
+    /// ML-KEM-1024: wraps folder keys to it.
+    pub kem: Vec<u8>,
+}
+
+impl DeviceKeys {
+    pub fn fingerprint(&self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new_derive_key("wormdrive 2026-12-03 device keys v1");
+        h.update(&(self.sign.len() as u64).to_le_bytes());
+        h.update(&self.sign);
+        h.update(&self.kem);
+        *h.finalize().as_bytes()
+    }
+}
+
+impl fmt::Debug for DeviceKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DeviceKeys({})", hex(&self.fingerprint()[..5]))
+    }
+}
+
+/// Everything needed to check a device's signatures and wrap keys to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identity {
+    pub device: DeviceId,
+    pub keys: DeviceKeys,
+}
+
+impl Identity {
+    pub fn root_id(&self) -> RootId {
+        RootId { device: self.device, keys: self.keys.fingerprint() }
+    }
+}
+
+/// A folder's membership root, pinned at pairing: the device, and the fingerprint of
+/// its post-quantum keys. Written `<device hex>:<fingerprint hex>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootId {
+    pub device: DeviceId,
+    pub keys: [u8; 32],
+}
+
+impl fmt::Display for RootId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.device, hex(&self.keys))
+    }
+}
+
+impl FromStr for RootId {
+    type Err = ParseIdError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (d, k) = s.split_once(':').ok_or(ParseIdError(128))?;
+        Ok(RootId { device: d.parse()?, keys: parse_hex::<32>(k)? })
+    }
+}
+
 impl FolderId {
     pub fn random() -> FolderId {
         let mut b = [0u8; 16];

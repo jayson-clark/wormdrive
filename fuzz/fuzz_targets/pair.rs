@@ -1,5 +1,5 @@
 //! Arbitrary bytes as what the other side of a pairing sends: never panics, never
-//! gets past the PAKE.
+//! gets in.
 #![no_main]
 
 use std::io::{Cursor, Read, Write};
@@ -27,10 +27,10 @@ impl Write for Stream {
 
 fuzz_target!(|data: &[u8]| {
     let me = DeviceKey::from_secret(&[2; 32]);
-    let code = Code::parse("7-abandon-ability-able").unwrap();
-    let r = pair::invite(&mut Stream(Cursor::new(data.to_vec())), &code, &me, |_| panic!("got past the PAKE"));
+    let code = Code::parse("000102030405060708090a0b0c0d0e0f").unwrap();
+    let r = pair::invite(&mut Stream(Cursor::new(data.to_vec())), &code, &me, |_| panic!("got in"));
     assert!(r.is_err());
-    let r = pair::join(&mut Stream(Cursor::new(data.to_vec())), &code, &me, "x", 1, false, |_| panic!("got past the PAKE"));
+    let r = pair::join(&mut Stream(Cursor::new(data.to_vec())), &code, &me, "x", 1, false, |_| panic!("got in"));
     assert!(r.is_err());
     if let Ok(s) = std::str::from_utf8(data) {
         let _ = Code::parse(s);

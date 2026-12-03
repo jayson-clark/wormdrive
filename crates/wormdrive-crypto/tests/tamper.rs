@@ -150,16 +150,16 @@ fn tampered_chunks_never_open() {
 fn tampered_member_entries_never_verify() {
     let mut rng = Rng(3);
     let a = DeviceKey::generate();
-    let e = sign_member(&a, FolderId([1; 16]), DeviceKey::generate().id(), "laptop", Role::Trusted, 5);
-    let other = sign_member(&a, FolderId([1; 16]), a.id(), "a", Role::Trusted, 1).to_bytes();
+    let e = sign_member(&a, FolderId([1; 16]), &DeviceKey::generate().identity(), "laptop", Role::Trusted, 5);
+    let other = sign_member(&a, FolderId([1; 16]), &a.identity(), "a", Role::Trusted, 1).to_bytes();
     let eb = e.to_bytes();
     for _ in 0..iters(20_000) {
         let m = mutate(&mut rng, &eb, &other);
         let Ok(x) = MemberEntry::from_bytes(&m) else { continue };
-        if verify_member(&x) {
+        if verify_member(&x, &a.identity().keys) {
             assert_eq!(
-                (x.folder, x.device, &x.name, x.role, x.added_by, x.at_ns),
-                (e.folder, e.device, &e.name, e.role, e.added_by, e.at_ns),
+                (x.folder, x.identity(), &x.name, x.role, x.added_by, x.at_ns),
+                (e.folder, e.identity(), &e.name, e.role, e.added_by, e.at_ns),
                 "a tampered member entry verified"
             );
         }
@@ -188,7 +188,7 @@ impl Write for Stream {
 fn pairing_survives_garbage() {
     let mut rng = Rng(4);
     let me = DeviceKey::generate();
-    let code = Code::new_words(7);
+    let code = Code::new(Vec::new());
     // A plausible first message to mutate from.
     let mut valid = Vec::new();
     {
@@ -212,7 +212,7 @@ fn pairing_survives_garbage() {
     for _ in 0..iters(3_000) {
         let input = mutate(&mut rng, &valid, &valid);
         let mut s = Stream(Cursor::new(input.clone()));
-        let r = pair::invite(&mut s, &code, &me, |_| panic!("garbage must not get past the PAKE"));
+        let r = pair::invite(&mut s, &code, &me, |_| panic!("garbage must not get in"));
         assert!(r.is_err());
         let mut s = Stream(Cursor::new(input));
         assert!(pair::join(&mut s, &code, &me, "x", 1, false, |_| panic!("garbage must not be granted")).is_err());

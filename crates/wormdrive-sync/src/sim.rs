@@ -188,14 +188,14 @@ impl Sim {
         let members: Vec<MemberEntry> = signers
             .iter()
             .enumerate()
-            .map(|(i, s)| sign_member(&signers[0], folder, s.id(), &format!("d{i}"), Role::Trusted, i as i64))
+            .map(|(i, s)| sign_member(&signers[0], folder, &s.identity(), &format!("d{i}"), Role::Trusted, i as i64))
             .collect();
         let mut devs = Vec::new();
         for (i, signer) in signers.into_iter().enumerate() {
             let id = signer.id();
             let name = format!("d{i}");
             let mut idx = Index::open_in_memory().expect("in-memory index");
-            let crypto = Crypto { keys: keys.clone(), signer: signer.clone(), root: members[0].device };
+            let crypto = Crypto { keys: keys.clone(), signer: signer.clone(), root: members[0].identity().root_id() };
             let mut replica =
                 Replica::open_seeded(&mut idx, crypto, &name, ShortId(rng.next() as u32)).expect("replica");
             replica.add_members(&mut idx, members.clone()).expect("members");
@@ -312,7 +312,8 @@ impl Sim {
         let fresh = ShortId(self.rng.next() as u32);
         let dev = &mut self.devs[d];
         let mut idx = Index::open_in_memory().expect("in-memory index");
-        let crypto = Crypto { keys: self.keys.clone(), signer: dev.signer.clone(), root: self.members[0].device };
+        let crypto =
+            Crypto { keys: self.keys.clone(), signer: dev.signer.clone(), root: self.members[0].identity().root_id() };
         let mut replica = Replica::open_seeded(&mut idx, crypto, &dev.name, fresh).expect("replica");
         // The membership list is in the folder's config (pairing), not just the
         // index: a reset device still has it.

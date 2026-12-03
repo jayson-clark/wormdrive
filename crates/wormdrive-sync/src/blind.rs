@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use rayon::prelude::*;
 use wormdrive_core::wire::Frontier;
-use wormdrive_core::{DeviceId, Envelope, FolderId, KeyGrant, MemberEntry, Removal, ShortId};
+use wormdrive_core::{DeviceId, Envelope, FolderId, KeyGrant, MemberEntry, Removal, RootId, ShortId};
 use wormdrive_crypto::{FolderKeys, Membership};
 use wormdrive_index::Index;
 
@@ -27,7 +27,7 @@ pub struct BlindLog {
 }
 
 impl BlindLog {
-    pub fn open(idx: &mut Index, folder: FolderId, root: DeviceId, me: DeviceId) -> Result<BlindLog, Error> {
+    pub fn open(idx: &mut Index, folder: FolderId, root: RootId, me: DeviceId) -> Result<BlindLog, Error> {
         let mut members = Membership::new(folder, root);
         members.add(idx.members()?);
         members.add_removals(idx.removals()?);

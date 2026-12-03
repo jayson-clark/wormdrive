@@ -106,6 +106,12 @@ Each milestone ends with something runnable and measurable.
   - A lock file that holds back changes to a repository for 10 s is now logged (open since M6).
   - Not tested: notifications being delivered (only that macOS asks for permission), starting at login (a real logout), `notify-send`, and the Files & Folders prompt for a folder in Documents.
 
+### Post-quantum cryptography
+- Hybrid key agreement and signatures ([06](06-security.md#post-quantum-cryptography)): protocol 6, pairing version 3, recovery kit v2
+- One kind of pairing code, with a 128-bit secret. The three-word codes and SPAKE2 are gone
+- No migrations from earlier formats: nothing used them yet
+- Tests play an attacker who has broken Ed25519: in the membership list, in key grants, and on a real connection
+
 ### M8 — Networking follow-ups
 - Recovery from a blind peer with only the kit, a VPS blind peer with a self-hosted relay, a shorter stall when the network changes
 - Keys in the OS keychain

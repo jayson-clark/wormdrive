@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use serde::{Deserialize, Serialize};
 use wormdrive_chunk::{ChunkId, ContentHash};
 
-use crate::{DeviceId, FileKind, FolderId, ShortId, VersionVector};
+use crate::{DeviceId, DeviceKeys, FileKind, FolderId, Identity, ShortId, VersionVector};
 
 /// One change to one path: its new content and metadata, or its deletion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,18 +82,8 @@ impl Record {
         postcard::to_stdvec(self).expect("serializing a record can't fail")
     }
 
-    /// Decode a record. Records from before protocol 5 end before `batch_end`: they
-    /// decode as if it were `None` (a zero byte). Sealed ones are padded with zeros,
-    /// which already reads that way.
     pub fn from_bytes(b: &[u8]) -> Result<Self, postcard::Error> {
-        match postcard::from_bytes(b) {
-            Err(postcard::Error::DeserializeUnexpectedEnd) => {
-                let mut v = b.to_vec();
-                v.push(0);
-                postcard::from_bytes(&v)
-            }
-            other => other,
-        }
+        postcard::from_bytes(b)
     }
 }
 
@@ -136,14 +126,21 @@ impl Envelope {
 pub struct MemberEntry {
     pub folder: FolderId,
     pub device: DeviceId,
+    /// The device's post-quantum keys: how everyone in the folder learns them.
+    pub keys: DeviceKeys,
     pub name: String,
     pub role: crate::wire::Role,
     pub added_by: DeviceId,
     pub at_ns: i64,
+    /// Ed25519 and ML-DSA-87 by `added_by`.
     pub signature: Vec<u8>,
 }
 
 impl MemberEntry {
+    pub fn identity(&self) -> Identity {
+        Identity { device: self.device, keys: self.keys.clone() }
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         postcard::to_stdvec(self).expect("serializing a member entry can't fail")
     }
@@ -250,16 +247,6 @@ mod tests {
         let r = sample();
         assert_eq!(Record::from_bytes(&r.to_bytes()).unwrap(), r);
     }
-
-    /// A record written before `batch_end` existed still decodes.
-    #[test]
-    fn record_before_batch_end() {
-        let mut r = sample();
-        r.batch_end = None;
-        let mut old = r.to_bytes();
-        assert_eq!(old.pop(), Some(0)); // the `None` tag is the last byte
-        assert_eq!(Record::from_bytes(&old).unwrap(), r);
-    }
 }
 
 /// `by` removes `device` from the folder (docs/06, "Revocation and key rotation").
@@ -286,8 +273,8 @@ impl Removal {
 }
 
 /// The folder key of `epoch`, wrapped to `to` by `by` (docs/06, "Revocation and key
-/// rotation"): X25519 between `ephemeral` and `to`'s device key, then
-/// XChaCha20-Poly1305. Signed by `by`.
+/// rotation"): X25519 between `ephemeral` and `to`'s device key combined with
+/// ML-KEM-1024 to its KEM key, then XChaCha20-Poly1305. Signed by `by`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyGrant {
     pub folder: FolderId,
@@ -296,6 +283,8 @@ pub struct KeyGrant {
     pub by: DeviceId,
     pub at_ns: i64,
     pub ephemeral: [u8; 32],
+    /// ML-KEM-1024 ciphertext.
+    pub kem: Vec<u8>,
     pub sealed: Vec<u8>,
     pub signature: Vec<u8>,
 }

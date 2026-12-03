@@ -21,16 +21,21 @@ wormdrive-crypto = { path = "crates/wormdrive-crypto" }
 wormdrive-git = { path = "crates/wormdrive-git" }
 
 anyhow = "1"
+aws-lc-rs = "1.19"
+aws-lc-sys = "0.47"
 blake3 = { version = "1.8", features = ["rayon", "mmap"] }
 clap = { version = "4.6", features = ["derive"] }
 fastcdc = "5"
 getrandom = "0.4"
 ignore = "0.4.35"
-iroh = "1.5"
+# aws-lc-rs rather than ring: ring has no post-quantum key exchange (docs/06).
+iroh = { version = "1.5", default-features = false, features = ["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs"] }
 iroh-mdns-address-lookup = "0.6"
 libc = "0.2"
+noq = { version = "1.5", default-features = false }
 postcard = { version = "1", features = ["use-std"] }
 rayon = "1.12"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

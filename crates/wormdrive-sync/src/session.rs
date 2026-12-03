@@ -366,7 +366,9 @@ mod tests {
     /// Everyone in the tests is a member, added by device 1.
     fn members() -> Vec<MemberEntry> {
         let root = dev(1);
-        (1..=9).map(|n| sign_member(&root, FOLDER, dev(n).id(), &format!("d{n}"), Role::Trusted, n as i64)).collect()
+        (1..=9)
+            .map(|n| sign_member(&root, FOLDER, &dev(n).identity(), &format!("d{n}"), Role::Trusted, n as i64))
+            .collect()
     }
 
     fn entry(origin: u8, replica: ShortId, seq: u64) -> Envelope {
@@ -393,7 +395,7 @@ mod tests {
 
     fn folder(id: u8, replica: u32) -> (Folder, Index) {
         let mut idx = Index::open_in_memory().unwrap();
-        let crypto = Crypto { keys: keys(), signer: dev(id), root: dev(1).id() };
+        let crypto = Crypto { keys: keys(), signer: dev(id), root: dev(1).root_id() };
         let mut r = Replica::open_seeded(&mut idx, crypto, "x", ShortId(replica)).unwrap();
         r.add_members(&mut idx, members()).unwrap();
         (Folder::new(r), idx)
@@ -474,7 +476,7 @@ mod tests {
         let (_, new, stats) = f.on_msg(&mut idx, peer, FolderMsg::Entries(vec![e.clone()])).unwrap();
         assert!(new.is_empty());
         assert_eq!(stats.unknown, 1);
-        let add = sign_member(&dev(2), FOLDER, newcomer.id(), "new", Role::Trusted, 100);
+        let add = sign_member(&dev(2), FOLDER, &newcomer.identity(), "new", Role::Trusted, 100);
         let (out, _, stats) = f.on_msg(&mut idx, peer, FolderMsg::Members(vec![add])).unwrap();
         assert_eq!(stats.members, 1);
         assert!(out.iter().any(|(p, m)| *p == peer && matches!(m, FolderMsg::Frontier(_))), "asks again");
@@ -503,8 +505,11 @@ mod tests {
         assert_eq!(new.len(), 2);
         let removal = sign_removal(&dev(1), FOLDER, three, vec![(ShortId(30), 2)], 50);
         let k1 = [42u8; 32];
-        let grants: Vec<_> =
-            [one, dev(2).id()].iter().map(|to| grant_key(&dev(1), FOLDER, 1, &k1, to, 50).unwrap()).collect();
+        let grants: Vec<_> = [dev(1), dev(2)]
+            .iter()
+            .map(|d| d.identity())
+            .map(|to| grant_key(&dev(1), FOLDER, 1, &k1, &to, 50).unwrap())
+            .collect();
         let new_keys = keys().with_key(1, k1);
         // An entry under the new key before the key: waits.
         let e_new = new_keys.seal_record(&dev(1), ShortId(10), 1, &rec(ShortId(10), 1));
@@ -537,14 +542,14 @@ mod tests {
         let mut bidx = Index::open_in_memory().unwrap();
         let blind_dev = DeviceKey::from_secret(&[50; 32]);
         let mut entries = members();
-        entries.push(sign_member(&dev(1), FOLDER, blind_dev.id(), "nas", Role::Blind, 60));
-        let log = BlindLog::open(&mut bidx, FOLDER, dev(1).id(), blind_dev.id()).unwrap();
+        entries.push(sign_member(&dev(1), FOLDER, &blind_dev.identity(), "nas", Role::Blind, 60));
+        let log = BlindLog::open(&mut bidx, FOLDER, dev(1).root_id(), blind_dev.id()).unwrap();
         let mut blind = Folder::new(log);
         let (one, two) = (dev(1).id(), dev(2).id());
         blind.connected(one);
         blind.on_msg(&mut bidx, one, FolderMsg::Members(entries.clone())).unwrap();
         assert_eq!(blind.replica.members().role(&blind_dev.id()), Some(Role::Blind));
-        let grant = grant_key(&dev(1), FOLDER, 1, &[1; 32], &two, 1).unwrap();
+        let grant = grant_key(&dev(1), FOLDER, 1, &[1; 32], &dev(2).identity(), 1).unwrap();
         blind.on_msg(&mut bidx, one, FolderMsg::Keys(vec![grant])).unwrap();
         let (_, new, st) = blind
             .on_msg(&mut bidx, one, FolderMsg::Entries(vec![entry(1, ShortId(11), 1), entry(1, ShortId(11), 2)]))

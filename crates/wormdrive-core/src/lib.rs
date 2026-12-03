@@ -9,7 +9,7 @@ pub mod record;
 pub mod vv;
 pub mod wire;
 
-pub use ids::{DeviceId, FolderId, ShortId};
+pub use ids::{DeviceId, DeviceKeys, FolderId, Identity, RootId, ShortId};
 pub use path::{RelPath, RelPathError};
 pub use record::{Envelope, KeyGrant, MemberEntry, Record, Removal, conflict_copy_path, is_conflict_copy};
 pub use vv::{Causal, VersionVector};

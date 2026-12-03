@@ -9,14 +9,15 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use wormdrive_chunk::ChunkId;
 
-use crate::{DeviceId, Envelope, FolderId, KeyGrant, MemberEntry, Removal, ShortId};
+use crate::{DeviceId, DeviceKeys, Envelope, FolderId, KeyGrant, MemberEntry, Removal, ShortId};
 
 pub const ALPN: &[u8] = b"wormdrive/1";
 /// 2 (M3): `FolderMsg::Inline`. 3 (M4): sealed and signed envelopes, membership.
 /// 4 (M5): advertised addresses, blind peers (live sets, sealed chunks), removals
 /// and key rotation. 5 (M6): `Record::batch_end`, `.git` changes applied a
-/// repository at a time. Peers must speak the same version until v1.0.
-pub const PROTOCOL: u16 = 5;
+/// repository at a time. 6: post-quantum keys in the membership list, hybrid
+/// signatures and key grants, `Control::Auth`. Peers must speak the same version until v1.0.
+pub const PROTOCOL: u16 = 6;
 
 /// Files up to this size travel inline with the change that announces them
 /// (docs/05, "Small-change fast path").
@@ -74,6 +75,12 @@ pub enum Control {
     },
     Bye {
         reason: String,
+    },
+    /// Each side's first message: its post-quantum keys, and its signature over this
+    /// TLS session (docs/06, "Connections"). `Hello` follows once it checks out.
+    Auth {
+        keys: DeviceKeys,
+        signature: Vec<u8>,
     },
 }
 

@@ -11,13 +11,16 @@ getrandom.workspace = true
 iroh.workspace = true
 iroh-mdns-address-lookup.workspace = true
 libc.workspace = true
+noq.workspace = true
 postcard.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 wormdrive-chunk.workspace = true
 wormdrive-core.workspace = true
+wormdrive-crypto.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

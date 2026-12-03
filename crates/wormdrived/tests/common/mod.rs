@@ -48,7 +48,7 @@ impl Dev {
         let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         fs::write(
             home.join("config/config.toml"),
-            format!("[device]\nname = \"{name}\"\nport = {port}\ninternet = false\nmdns = false\n"),
+            format!("[device]\nname = \"{name}\"\nport = {port}\nmdns = false\n[network]\nmode = \"lan-only\"\n"),
         )
         .unwrap();
         let folder = home.join("folder");

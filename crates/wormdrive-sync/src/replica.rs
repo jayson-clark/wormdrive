@@ -15,8 +15,8 @@ use rayon::prelude::*;
 use wormdrive_chunk::ChunkRef;
 use wormdrive_core::wire::Frontier;
 use wormdrive_core::{
-    Causal, DeviceId, Envelope, FileKind, FolderId, KeyGrant, MemberEntry, Record, Removal, ShortId, VersionVector,
-    conflict_copy_path, now_ns,
+    Causal, DeviceId, Envelope, FileKind, FolderId, KeyGrant, MemberEntry, Record, Removal, RootId, ShortId,
+    VersionVector, conflict_copy_path, now_ns,
 };
 use wormdrive_crypto::{CryptoError, DeviceKey, FolderKeys, Membership};
 use wormdrive_index::{FileRow, Index, LocalState, SyncState};
@@ -126,7 +126,7 @@ pub struct Crypto {
     /// This device's identity key: signs our log entries.
     pub signer: DeviceKey,
     /// The folder's membership root (docs/06, "Membership").
-    pub root: DeviceId,
+    pub root: RootId,
 }
 
 /// Folder keys a grant gave us: (epoch, key).
@@ -250,7 +250,8 @@ impl Replica {
         let mut keys = Vec::new();
         for g in &fresh {
             if g.to == self.me
-                && let Ok(k) = wormdrive_crypto::open_grant(&self.signer, g)
+                && let Some(by) = self.members.get(&g.by)
+                && let Ok(k) = wormdrive_crypto::open_grant(&self.signer, g, &by.keys)
                 && !self.keys.has_key(g.epoch, &k)
             {
                 self.keys = Arc::new(self.keys.with_key(g.epoch, k));
@@ -1411,9 +1412,9 @@ pub(crate) fn fresh_grants(
     for g in grants {
         if g.folder != folder
             || known.iter().chain(fresh.iter()).any(|k| k.signature == g.signature)
-            || !members.is_trusted(&g.by)
             || !members.role(&g.to).is_some_and(|r| r == wormdrive_core::wire::Role::Trusted)
-            || !wormdrive_crypto::verify_grant(&g)
+            || !members.is_trusted(&g.by)
+            || !members.get(&g.by).is_some_and(|by| wormdrive_crypto::verify_grant(&g, &by.keys))
         {
             continue;
         }

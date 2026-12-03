@@ -95,7 +95,7 @@ struct JoinPage: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("On the other device, choose Add Device or run “worm pair”. Then paste what it shows:")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            TextField("7-sugar-oven-glimpse", text: $code)
+            TextField("Code", text: $code)
                 .textFieldStyle(.roundedBorder).font(.body.monospaced()).onSubmit(join)
             HStack {
                 Button("Join", action: join).buttonStyle(.borderedProminent).disabled(args.isEmpty || joining)
@@ -113,9 +113,7 @@ struct JoinPage: View {
     private var args: [String] {
         var words = code.split(whereSeparator: \.isWhitespace).map(String.init)
         if words.starts(with: ["worm", "join"]) { words.removeFirst(2) }
-        guard let code = words.first, !code.hasPrefix("-") else { return [] }
-        if words.count == 1 { return [code] }
-        return words.count == 3 && words[1] == "--from" ? [code, "--from", words[2]] : []
+        return words.count == 1 && !words[0].hasPrefix("-") ? words : []
     }
 
     private func join() {

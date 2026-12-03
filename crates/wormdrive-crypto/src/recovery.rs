@@ -4,12 +4,12 @@
 //! the kit file anywhere; neither is any use without the other.
 
 use serde::{Deserialize, Serialize};
-use wormdrive_core::{DeviceId, FolderId, MemberEntry};
+use wormdrive_core::{FolderId, MemberEntry, RootId};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{CryptoError, keys, random};
 
-const MAGIC: &str = "wormdrive recovery kit v1";
+const MAGIC: &str = "wormdrive recovery kit v2";
 const AAD: &[u8] = b"wormdrive/v1/recovery-kit";
 
 /// Argon2id cost. The phrase already has 256 bits, so this guards against a
@@ -32,7 +32,7 @@ pub struct KitFolder {
     #[zeroize(skip)]
     pub id: FolderId,
     #[zeroize(skip)]
-    pub root: DeviceId,
+    pub root: RootId,
     /// Where it was, with the home directory as `~`.
     #[zeroize(skip)]
     pub path: String,
@@ -140,7 +140,7 @@ mod tests {
             device: "mac".into(),
             folders: vec![KitFolder {
                 id: FolderId([1; 16]),
-                root: DeviceId([2; 32]),
+                root: RootId { device: wormdrive_core::DeviceId([2; 32]), keys: [3; 32] },
                 path: "~/code".into(),
                 keys: vec![(0, [3; 32]), (1, [4; 32])],
                 members: Vec::new(),

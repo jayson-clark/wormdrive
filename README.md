@@ -22,7 +22,7 @@ worm folder create ~/code                    # a new folder with a fresh key
 worm start                                   # sync in the background, now and at every login
 worm pair                                    # shows a one-time code
 # machine B
-worm join 7-sugar-oven-glimpse --from <A's host or IP>   # same path as on A, or --to <dir>
+worm join <code>                             # same path as on A, or --to <dir>
 worm start
 worm status                                  # members, logs, pending, conflicts, held dirs, trash
 worm peers                                   # connections: path and round-trip time
@@ -30,7 +30,7 @@ worm peers                                   # connections: path and round-trip 
 
 `worm stop` stops syncing until `worm start` or the next login. See [the app and the service](docs/09-app-and-service.md).
 
-On a tailnet, `worm join <code>` finds A by itself. `worm pair --token` (or `--qr`) shows a longer token that carries A's addresses, so `--from` isn't needed. Folders created before M4 have to be set up again this way: `worm folder remove <dir>` on each device, then `worm folder create` on one and `worm pair` / `worm join` for the others. Files stay where they are, and identical files merge without transfers.
+The code carries A's addresses, so B finds A on the same network or tailnet. Elsewhere, add `--from <A's host or IP>`. `worm pair --qr` also shows it as a QR code.
 
 Day to day:
 

@@ -65,7 +65,7 @@ crates/
   wormdrive-index/    # SQLite-backed local index + log storage
   wormdrive-scan/     # ignore-pruned parallel walk; stat compare, hash + chunk, index commit
   wormdrive-chunk/    # FastCDC chunking + BLAKE3 hashing
-  wormdrive-crypto/   # key hierarchy, AEAD, signing, membership, pairing (SPAKE2), recovery kit
+  wormdrive-crypto/   # key hierarchy, AEAD, signing, membership, pairing, recovery kit
   wormdrive-net/      # iroh endpoint, wire protocol, peer sessions
   wormdrive-sync/     # sync engine: log exchange, reconciliation, conflict handling, applier
   wormdrive-git/      # git-aware .git handling
@@ -86,8 +86,8 @@ Each crate should be testable on its own. In particular, `wormdrive-sync` must r
 | Chunking | `fastcdc` | Fast content-defined chunking |
 | AEAD | XChaCha20-Poly1305 (`chacha20poly1305`) | Random nonces are safe, fast without AES-NI |
 | Signatures | Ed25519 (`ed25519-dalek`) | Same keys iroh uses for node identity |
+| Post-quantum | ML-KEM and ML-DSA (`aws-lc-rs`) | Combined with X25519 and Ed25519 ([06](06-security.md#post-quantum-cryptography)) |
 | Key derivation | HKDF-SHA256 (`hkdf`), Argon2id for passphrases | Standard |
-| Pairing | SPAKE2 (`spake2`) | Short human-typable codes, same approach as magic-wormhole |
 | Ignore matching | `ignore` crate (from ripgrep) | Correct, fast gitignore semantics |
 | Watching | `notify` on macOS and Windows, custom inotify backend on Linux | See [03](03-change-detection.md) |
 | Local DB | SQLite (`rusqlite`, WAL mode) | Battle-tested, easy to inspect when debugging |

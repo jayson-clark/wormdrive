@@ -9,6 +9,9 @@
 //! A [`Removal`] takes a device out (docs/06, "Revocation and key rotation"). The
 //! list is recomputed from everything known, the same way on every device:
 //!
+//! Entries carry their device's post-quantum keys, and are signed with the signer's.
+//! The root's are pinned by fingerprint ([`RootId`]), so the whole tree is.
+//!
 //! 1. The devices ever added: the tree from the root, ignoring removals.
 //! 2. Removals in a fixed order (the root's first, then by time and signature).
 //!    One counts if its signer was ever a trusted member and isn't removed by one
@@ -23,9 +26,10 @@
 use std::collections::{BTreeMap, HashSet};
 
 use wormdrive_core::wire::Role;
-use wormdrive_core::{DeviceId, FolderId, MemberEntry, Removal, ShortId};
+use wormdrive_core::{DeviceId, DeviceKeys, FolderId, Identity, MemberEntry, Removal, RootId, ShortId};
 
-use crate::DeviceKey;
+use crate::keys::verify_classical_half;
+use crate::{DeviceKey, pq, verify_hybrid};
 
 const MEMBER_SIG: &[u8] = b"wormdrive/v1/member";
 const REMOVAL_SIG: &[u8] = b"wormdrive/v1/removal";
@@ -50,27 +54,28 @@ fn removal_bytes(r: &Removal) -> Vec<u8> {
 pub fn sign_member(
     signer: &DeviceKey,
     folder: FolderId,
-    device: DeviceId,
+    device: &Identity,
     name: &str,
     role: Role,
     at_ns: i64,
 ) -> MemberEntry {
     let mut e = MemberEntry {
         folder,
-        device,
+        device: device.device,
+        keys: device.keys.clone(),
         name: name.to_string(),
         role,
         added_by: signer.id(),
         at_ns,
         signature: Vec::new(),
     };
-    e.signature = signer.sign(&signed_bytes(&e)).to_vec();
+    e.signature = signer.sign_hybrid(&signed_bytes(&e));
     e
 }
 
-/// Is the entry signed by the device it names as `added_by`?
-pub fn verify_member(e: &MemberEntry) -> bool {
-    crate::verify(&e.added_by, &signed_bytes(e), &e.signature)
+/// Is the entry signed by the device it names as `added_by`, whose keys are `keys`?
+pub fn verify_member(e: &MemberEntry, keys: &DeviceKeys) -> bool {
+    verify_hybrid(&e.added_by, keys, &signed_bytes(e), &e.signature)
 }
 
 /// `signer` removes `device` from `folder`; of `device`'s log, entries up to `keep`
@@ -83,18 +88,19 @@ pub fn sign_removal(
     at_ns: i64,
 ) -> Removal {
     let mut r = Removal { folder, device, by: signer.id(), at_ns, keep, signature: Vec::new() };
-    r.signature = signer.sign(&removal_bytes(&r)).to_vec();
+    r.signature = signer.sign_hybrid(&removal_bytes(&r));
     r
 }
 
-pub fn verify_removal(r: &Removal) -> bool {
-    crate::verify(&r.by, &removal_bytes(r), &r.signature)
+/// `keys`: those of `r.by`.
+pub fn verify_removal(r: &Removal, keys: &DeviceKeys) -> bool {
+    verify_hybrid(&r.by, keys, &removal_bytes(r), &r.signature)
 }
 
 #[derive(Debug, Clone)]
 pub struct Membership {
     folder: FolderId,
-    root: DeviceId,
+    root: RootId,
     /// Every verified entry in the tree of devices ever added (by signature).
     known: BTreeMap<Vec<u8>, MemberEntry>,
     /// Verified removals (by signature).
@@ -108,7 +114,7 @@ pub struct Membership {
 }
 
 impl Membership {
-    pub fn new(folder: FolderId, root: DeviceId) -> Membership {
+    pub fn new(folder: FolderId, root: RootId) -> Membership {
         Membership {
             folder,
             root,
@@ -124,7 +130,7 @@ impl Membership {
         self.folder
     }
 
-    pub fn root(&self) -> DeviceId {
+    pub fn root(&self) -> RootId {
         self.root
     }
 
@@ -133,7 +139,11 @@ impl Membership {
     pub fn add(&mut self, entries: impl IntoIterator<Item = MemberEntry>) -> Vec<MemberEntry> {
         let mut fresh = Vec::new();
         for e in entries {
-            if e.folder != self.folder || self.known.contains_key(&e.signature) || !verify_member(&e) {
+            if e.folder != self.folder || self.known.contains_key(&e.signature) || !pq::well_formed(&e.keys) {
+                continue;
+            }
+            // The rest of the signature is checked once the signer's keys are known.
+            if !verify_classical_half(&e.added_by, &signed_bytes(&e), &e.signature) {
                 continue;
             }
             if !self.orphans.contains(&e) {
@@ -149,16 +159,21 @@ impl Membership {
         pending.extend(fresh);
         let mut added = Vec::new();
         loop {
-            let ever = tree(self.root, self.known.values(), &HashSet::new());
-            let (ready, rest): (Vec<_>, Vec<_>) = pending.into_iter().partition(|e| {
-                (e.device == self.root && e.added_by == self.root && e.role == Role::Trusted)
-                    || ever.get(&e.added_by).is_some_and(|m| m.role == Role::Trusted)
-            });
+            let ever = self.ever();
+            let (ready, rest): (Vec<_>, Vec<_>) = pending
+                .into_iter()
+                .partition(|e| self.is_genesis(e) || ever.get(&e.added_by).is_some_and(|m| m.role == Role::Trusted));
             pending = rest;
             if ready.is_empty() {
                 break;
             }
             for e in ready {
+                let signer = if self.is_genesis(&e) { Some(&e.keys) } else { ever.get(&e.added_by).map(|m| &m.keys) };
+                // A device's keys never change, so an entry giving it other ones is
+                // an attempt to take over its identity.
+                if !signer.is_some_and(|k| verify_member(&e, k)) || self.keys_conflict(&e) {
+                    continue;
+                }
                 self.known.insert(e.signature.clone(), e.clone());
                 added.push(e);
             }
@@ -174,13 +189,12 @@ impl Membership {
     /// Add removals. Returns the ones new and correctly signed by a device that was
     /// ever a trusted member (to store and pass on).
     pub fn add_removals(&mut self, removals: impl IntoIterator<Item = Removal>) -> Vec<Removal> {
-        let ever = tree(self.root, self.known.values(), &HashSet::new());
+        let ever = self.ever();
         let mut added = Vec::new();
         for r in removals {
             if r.folder != self.folder
                 || self.removals.contains_key(&r.signature)
-                || !ever.get(&r.by).is_some_and(|m| m.role == Role::Trusted)
-                || !verify_removal(&r)
+                || !ever.get(&r.by).is_some_and(|m| m.role == Role::Trusted && verify_removal(&r, &m.keys))
             {
                 continue;
             }
@@ -193,11 +207,29 @@ impl Membership {
         added
     }
 
+    /// The devices ever added, removals ignored.
+    fn ever(&self) -> BTreeMap<DeviceId, MemberEntry> {
+        tree(self.root.device, self.known.values(), &HashSet::new())
+    }
+
+    /// The root adding itself, with the keys pinned for it.
+    fn is_genesis(&self, e: &MemberEntry) -> bool {
+        e.device == self.root.device
+            && e.added_by == self.root.device
+            && e.role == Role::Trusted
+            && crate::ct_eq(&e.keys.fingerprint(), &self.root.keys)
+    }
+
+    fn keys_conflict(&self, e: &MemberEntry) -> bool {
+        (e.device == self.root.device && e.keys.fingerprint() != self.root.keys)
+            || self.known.values().any(|k| k.device == e.device && k.keys != e.keys)
+    }
+
     fn recompute(&mut self) {
-        let ever = tree(self.root, self.known.values(), &HashSet::new());
+        let ever = self.ever();
         let mut order: Vec<&Removal> = self.removals.values().collect();
         order.sort_by(|a, b| {
-            (a.by != self.root, a.at_ns, &a.signature).cmp(&(b.by != self.root, b.at_ns, &b.signature))
+            (a.by != self.root.device, a.at_ns, &a.signature).cmp(&(b.by != self.root.device, b.at_ns, &b.signature))
         });
         let mut removed: BTreeMap<DeviceId, Removal> = BTreeMap::new();
         for r in order {
@@ -211,7 +243,7 @@ impl Membership {
             removed.insert(r.device, r.clone());
         }
         let out: HashSet<DeviceId> = removed.keys().copied().collect();
-        let root = removed.get(&self.root).map(|r| r.by).unwrap_or(self.root);
+        let root = removed.get(&self.root.device).map(|r| r.by).unwrap_or(self.root.device);
         self.members = tree(root, self.known.values(), &out);
         self.removed = removed;
     }
@@ -320,10 +352,10 @@ mod tests {
     #[test]
     fn tree_from_root_in_any_order() {
         let (a, b, c) = (DeviceKey::generate(), DeviceKey::generate(), DeviceKey::generate());
-        let ga = sign_member(&a, F, a.id(), "a", Role::Trusted, 1);
-        let ab = sign_member(&a, F, b.id(), "b", Role::Trusted, 2);
-        let bc = sign_member(&b, F, c.id(), "c", Role::Trusted, 3);
-        let mut m = Membership::new(F, a.id());
+        let ga = sign_member(&a, F, &a.identity(), "a", Role::Trusted, 1);
+        let ab = sign_member(&a, F, &b.identity(), "b", Role::Trusted, 2);
+        let bc = sign_member(&b, F, &c.identity(), "c", Role::Trusted, 3);
+        let mut m = Membership::new(F, a.root_id());
         // c's entry first: its signer isn't known yet.
         assert!(m.add([bc.clone()]).is_empty());
         assert!(m.add([ab.clone()]).is_empty(), "the root itself isn't known yet");
@@ -338,25 +370,25 @@ mod tests {
     #[test]
     fn outsiders_and_forgeries_are_rejected() {
         let (a, x, y) = (DeviceKey::generate(), DeviceKey::generate(), DeviceKey::generate());
-        let mut m = Membership::new(F, a.id());
-        m.add([sign_member(&a, F, a.id(), "a", Role::Trusted, 1)]);
+        let mut m = Membership::new(F, a.root_id());
+        m.add([sign_member(&a, F, &a.identity(), "a", Role::Trusted, 1)]);
         // An outsider adding itself, or someone else.
-        assert!(m.add([sign_member(&x, F, x.id(), "x", Role::Trusted, 2)]).is_empty());
-        assert!(m.add([sign_member(&x, F, y.id(), "y", Role::Trusted, 2)]).is_empty());
+        assert!(m.add([sign_member(&x, F, &x.identity(), "x", Role::Trusted, 2)]).is_empty());
+        assert!(m.add([sign_member(&x, F, &y.identity(), "y", Role::Trusted, 2)]).is_empty());
         // An entry claiming the root added x, signed by x.
-        let mut forged = sign_member(&x, F, x.id(), "x", Role::Trusted, 2);
+        let mut forged = sign_member(&x, F, &x.identity(), "x", Role::Trusted, 2);
         forged.added_by = a.id();
         assert!(m.add([forged]).is_empty());
         // A real entry, altered.
-        let mut altered = sign_member(&a, F, y.id(), "y", Role::Trusted, 2);
+        let mut altered = sign_member(&a, F, &y.identity(), "y", Role::Trusted, 2);
         altered.device = x.id();
         assert!(m.add([altered]).is_empty());
         // Another folder's entry.
-        assert!(m.add([sign_member(&a, FolderId([2; 16]), y.id(), "y", Role::Trusted, 2)]).is_empty());
+        assert!(m.add([sign_member(&a, FolderId([2; 16]), &y.identity(), "y", Role::Trusted, 2)]).is_empty());
         // A blind member can't add anyone, or remove anyone.
-        m.add([sign_member(&a, F, y.id(), "nas", Role::Blind, 3)]);
+        m.add([sign_member(&a, F, &y.identity(), "nas", Role::Blind, 3)]);
         assert_eq!(m.role(&y.id()), Some(Role::Blind));
-        assert!(m.add([sign_member(&y, F, x.id(), "x", Role::Trusted, 4)]).is_empty());
+        assert!(m.add([sign_member(&y, F, &x.identity(), "x", Role::Trusted, 4)]).is_empty());
         assert!(m.get(&x.id()).is_none());
         assert!(m.add_removals([sign_removal(&y, F, a.id(), vec![], 5)]).is_empty());
         assert_eq!(m.len(), 2);
@@ -371,13 +403,13 @@ mod tests {
     #[test]
     fn duplicate_entries_converge() {
         let (a, b, c) = (DeviceKey::generate(), DeviceKey::generate(), DeviceKey::generate());
-        let ga = sign_member(&a, F, a.id(), "a", Role::Trusted, 1);
-        let ab = sign_member(&a, F, b.id(), "b", Role::Trusted, 2);
-        let ac = sign_member(&a, F, c.id(), "c", Role::Trusted, 3);
-        let bc = sign_member(&b, F, c.id(), "c2", Role::Trusted, 4);
-        let mut m1 = Membership::new(F, a.id());
+        let ga = sign_member(&a, F, &a.identity(), "a", Role::Trusted, 1);
+        let ab = sign_member(&a, F, &b.identity(), "b", Role::Trusted, 2);
+        let ac = sign_member(&a, F, &c.identity(), "c", Role::Trusted, 3);
+        let bc = sign_member(&b, F, &c.identity(), "c2", Role::Trusted, 4);
+        let mut m1 = Membership::new(F, a.root_id());
         m1.add([ga.clone(), ab.clone(), ac.clone(), bc.clone()]);
-        let mut m2 = Membership::new(F, a.id());
+        let mut m2 = Membership::new(F, a.root_id());
         m2.add([bc, ab, ga]);
         m2.add([ac]);
         assert_eq!(m1.get(&c.id()).unwrap().name, "c");
@@ -391,15 +423,15 @@ mod tests {
     fn removal_takes_out_the_device_and_what_only_it_vouched_for() {
         let (a, b, c, d) = (DeviceKey::generate(), DeviceKey::generate(), DeviceKey::generate(), DeviceKey::generate());
         let entries = vec![
-            sign_member(&a, F, a.id(), "a", Role::Trusted, 1),
-            sign_member(&a, F, b.id(), "b", Role::Trusted, 2),
-            sign_member(&b, F, c.id(), "c", Role::Trusted, 3),
-            sign_member(&b, F, d.id(), "d", Role::Trusted, 4),
+            sign_member(&a, F, &a.identity(), "a", Role::Trusted, 1),
+            sign_member(&a, F, &b.identity(), "b", Role::Trusted, 2),
+            sign_member(&b, F, &c.identity(), "c", Role::Trusted, 3),
+            sign_member(&b, F, &d.identity(), "d", Role::Trusted, 4),
         ];
-        let mut m = Membership::new(F, a.id());
+        let mut m = Membership::new(F, a.root_id());
         assert_eq!(m.add(entries.clone()).len(), 4);
         let rm = sign_removal(&a, F, b.id(), vec![(ShortId(7), 10)], 10);
-        let keep_c = sign_member(&a, F, c.id(), "c", Role::Trusted, 10);
+        let keep_c = sign_member(&a, F, &c.identity(), "c", Role::Trusted, 10);
         // Removal first, re-endorsement later: c drops out for a moment, then is back.
         assert_eq!(m.add_removals([rm.clone()]).len(), 1);
         assert!(!m.is_trusted(&b.id()) && !m.is_trusted(&c.id()) && !m.is_trusted(&d.id()));
@@ -412,12 +444,16 @@ mod tests {
         assert!(!m.accepts_entry(&b.id(), ShortId(7), 11));
         assert!(!m.accepts_entry(&b.id(), ShortId(8), 1));
         // b can't add anyone back, or remove a.
-        assert_eq!(m.add([sign_member(&b, F, d.id(), "d", Role::Trusted, 20)]).len(), 1, "stored (b was a member)");
+        assert_eq!(
+            m.add([sign_member(&b, F, &d.identity(), "d", Role::Trusted, 20)]).len(),
+            1,
+            "stored (b was a member)"
+        );
         assert!(!m.is_trusted(&d.id()));
         m.add_removals([sign_removal(&b, F, a.id(), vec![], 5)]);
         assert!(m.is_trusted(&a.id()));
         // Another device, in another order, ends up the same.
-        let mut m2 = Membership::new(F, a.id());
+        let mut m2 = Membership::new(F, a.root_id());
         m2.add_removals([rm.clone()]);
         m2.add([keep_c.clone()]);
         m2.add(entries.into_iter().rev());
@@ -432,15 +468,18 @@ mod tests {
     #[test]
     fn removing_the_root_reroots() {
         let (a, b, c) = (DeviceKey::generate(), DeviceKey::generate(), DeviceKey::generate());
-        let mut m = Membership::new(F, a.id());
+        let mut m = Membership::new(F, a.root_id());
         m.add([
-            sign_member(&a, F, a.id(), "a", Role::Trusted, 1),
-            sign_member(&a, F, b.id(), "b", Role::Trusted, 2),
-            sign_member(&a, F, c.id(), "c", Role::Trusted, 3),
+            sign_member(&a, F, &a.identity(), "a", Role::Trusted, 1),
+            sign_member(&a, F, &b.identity(), "b", Role::Trusted, 2),
+            sign_member(&a, F, &c.identity(), "c", Role::Trusted, 3),
         ]);
         m.add_removals([sign_removal(&b, F, a.id(), vec![], 10)]);
         assert!(m.is_empty(), "b hasn't re-signed anyone yet");
-        m.add([sign_member(&b, F, b.id(), "b", Role::Trusted, 10), sign_member(&b, F, c.id(), "c", Role::Trusted, 10)]);
+        m.add([
+            sign_member(&b, F, &b.identity(), "b", Role::Trusted, 10),
+            sign_member(&b, F, &c.identity(), "c", Role::Trusted, 10),
+        ]);
         assert!(m.is_trusted(&b.id()) && m.is_trusted(&c.id()));
         assert!(!m.is_trusted(&a.id()));
     }
@@ -449,10 +488,37 @@ mod tests {
     #[test]
     fn root_removals_come_first() {
         let (a, b) = (DeviceKey::generate(), DeviceKey::generate());
-        let mut m = Membership::new(F, a.id());
-        m.add([sign_member(&a, F, a.id(), "a", Role::Trusted, 1), sign_member(&a, F, b.id(), "b", Role::Trusted, 2)]);
+        let mut m = Membership::new(F, a.root_id());
+        m.add([
+            sign_member(&a, F, &a.identity(), "a", Role::Trusted, 1),
+            sign_member(&a, F, &b.identity(), "b", Role::Trusted, 2),
+        ]);
         m.add_removals([sign_removal(&b, F, a.id(), vec![], 1), sign_removal(&a, F, b.id(), vec![], 100)]);
         assert!(m.is_trusted(&a.id()));
         assert!(!m.is_trusted(&b.id()));
+    }
+
+    /// Someone who broke the members' Ed25519 keys still can't add or remove anyone,
+    /// or take over a member's identity.
+    #[test]
+    fn broken_ed25519_is_not_enough() {
+        let (a, b, x) = (DeviceKey::generate(), DeviceKey::generate(), DeviceKey::generate());
+        let (fa, fb) = (a.quantum_forger(), b.quantum_forger());
+        assert_eq!(fa.id(), a.id());
+        // Before the real root entry is known, and after.
+        let mut m = Membership::new(F, a.root_id());
+        assert!(m.add([sign_member(&fa, F, &fa.identity(), "a", Role::Trusted, 0)]).is_empty());
+        m.add([
+            sign_member(&a, F, &a.identity(), "a", Role::Trusted, 1),
+            sign_member(&a, F, &b.identity(), "b", Role::Trusted, 2),
+        ]);
+        assert_eq!(m.len(), 2);
+        assert!(m.add([sign_member(&fa, F, &x.identity(), "x", Role::Trusted, 0)]).is_empty());
+        assert!(m.add([sign_member(&fb, F, &fb.identity(), "b", Role::Trusted, 0)]).is_empty());
+        assert!(m.add_removals([sign_removal(&fa, F, b.id(), vec![], 5)]).is_empty());
+        // A real member (say, one that's removed later) can't give b other keys either.
+        assert!(m.add([sign_member(&a, F, &fb.identity(), "b", Role::Trusted, 0)]).is_empty());
+        assert_eq!(m.get(&b.id()).unwrap().keys, b.identity().keys);
+        assert_eq!(m.len(), 2);
     }
 }

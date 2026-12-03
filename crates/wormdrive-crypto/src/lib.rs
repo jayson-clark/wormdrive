@@ -1,18 +1,20 @@
 //! wormdrive's cryptography (docs/06-security.md): device and folder keys, sealed
 //! and signed record envelopes, sealed chunks, the membership list (with removals),
-//! key rotation, pairing with a short code (SPAKE2), and the recovery kit.
+//! key rotation, pairing with a one-time code, and the recovery kit.
 //!
-//! Only standard constructions from audited crates: Ed25519 (ed25519-dalek),
-//! XChaCha20-Poly1305, HKDF-SHA256, keyed BLAKE3, SPAKE2 and Argon2id (RustCrypto).
+//! Only standard constructions from established libraries: Ed25519 (ed25519-dalek),
+//! XChaCha20-Poly1305, HKDF-SHA256, keyed BLAKE3 and Argon2id (RustCrypto),
+//! ML-KEM-1024 and ML-DSA-87 (AWS-LC).
 //! Every signature, KDF and AEAD input carries a `wormdrive/v1/…` domain string.
 
 mod keys;
 pub mod members;
 pub mod pair;
+mod pq;
 pub mod recovery;
 pub mod rotate;
 
-pub use keys::{DeviceKey, FolderKey, FolderKeys, PAD, verify};
+pub use keys::{DeviceKey, FolderKey, FolderKeys, PAD, verify, verify_hybrid};
 pub use members::{Membership, sign_member, sign_removal, verify_member, verify_removal};
 pub use rotate::{grant_key, open_grant, sign_liveset, verify_grant, verify_liveset};
 

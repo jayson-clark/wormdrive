@@ -8,7 +8,7 @@
 
 | An untrusted party … | can learn | cannot |
 | --- | --- | --- |
-| Network observer / relay | that two `DeviceId`s are talking, timing, traffic volume | read or modify anything (QUIC/TLS 1.3, mutually authenticated) |
+| Network observer / relay | that two `DeviceId`s are talking, timing, traffic volume | read or modify anything (QUIC/TLS 1.3, mutually authenticated, post-quantum) |
 | Discovery (DNS/pkarr) | a `DeviceId`'s current addresses | anything about folders |
 | Blind peer | number and size of chunks, number of records per device, timing of changes, which devices are in a folder, rough total folder size | file names, paths, directory structure, contents, which chunks belong to which file, content equality with anything outside the folder |
 | Blind peer (malicious) | the above | forge or alter records (Ed25519 signatures), alter chunks (AEAD + keyed ID verification). **Can** withhold or delay data (availability isn't guaranteed by crypto). |
@@ -18,10 +18,12 @@ Local data on trusted devices (working tree, index DB, trash) is **plaintext**. 
 ## Keys
 
 ```
-Device identity key   (Ed25519, per device, never leaves the device)
-  ├─ NodeId for iroh / TLS authentication
-  ├─ signs this device's log envelopes
-  └─ X25519 conversion → receives wrapped folder keys
+Device secret         (32 random bytes, per device, never leaves the device)
+  ├─ Ed25519 key: NodeId for iroh / TLS authentication, signs everything below
+  ├─ X25519 conversion → receives wrapped folder keys
+  └─ HKDF-SHA256(secret, info=…) →
+       ML-DSA-87 key    "wormdrive/v2/device/ml-dsa-87"    signs with Ed25519 (see below)
+       ML-KEM-1024 key  "wormdrive/v2/device/ml-kem-1024"  receives wrapped folder keys with X25519
 
 Folder key FK         (256-bit random, per folder, per epoch)
   └─ HKDF-SHA256(FK, info=…) →
@@ -33,6 +35,28 @@ Folder key FK         (256-bit random, per folder, per epoch)
 
 - The chunk-id key comes from the folder's **first** epoch and stays for the folder's life. Rotating it would change every chunk id, which means re-hashing every file and losing dedup across epochs. The other keys follow the current epoch.
 - The device identity key is meant to live in the OS keychain (macOS Keychain, Windows DPAPI, Secret Service on Linux), with folder keys wrapped by a device-local key from the same keychain. *M4 ships the file fallback only:* `device.key` and `keys/<FolderId>` (one `<epoch> <key>` line each) in the data dir, mode `0600`, outside `config.toml`. Keychain storage moves to M8, where macOS can tie keychain access to the app's identity.
+
+## Post-quantum cryptography
+
+A large quantum computer would break X25519 and Ed25519; symmetric encryption and hashes with 256-bit keys hold. Traffic recorded today could be decrypted then, so key agreement is hybrid everywhere: an attacker has to break the elliptic curve **and** the lattice scheme.
+
+| Where | Classical | Post-quantum |
+| --- | --- | --- |
+| Connections between devices | X25519 | ML-KEM-768 (`X25519MLKEM768`; anything else is refused) |
+| Who's at the other end | Ed25519 (TLS) | ML-DSA-87 |
+| Membership entries, removals, key grants, live sets | Ed25519 | ML-DSA-87 (both must verify) |
+| Folder keys wrapped for a device | X25519 | ML-KEM-1024 |
+| Pairing channel (also needs the code's 128-bit secret) | X25519 (one-time key) | ML-KEM-1024 (one-time key) |
+| Records and chunks | XChaCha20-Poly1305, 256-bit keys | the same |
+
+- **Device keys** come from the device secret. The Ed25519 scalar is a hash of that secret, so getting the scalar from the public key doesn't give the secret. Their public halves travel in the device's membership entry. The root's are pinned by fingerprint in each device's config, next to its `DeviceId`. A device's keys never change: an entry that gives a known device other keys is refused.
+- **Connections:** after the TLS handshake, each side's first message (`Control::Auth`) is its post-quantum public keys and a hybrid signature over a secret exported from that TLS session and both `DeviceId`s. Someone in between has two sessions with different secrets, so a signature can't be passed on. Nothing else is sent until the peer's checks out.
+- **Library:** AWS-LC (`aws-lc-rs`), for TLS too. Its deterministic ML-KEM key generation has no safe wrapper, so `pq.rs` calls it directly.
+
+Not covered:
+
+- **Record signatures are Ed25519 only** (ML-DSA would add 4.6 KB to every record). Forging a record also takes the folder key. That leaves a removed device that still has an old key, can break Ed25519, and gets a malicious blind peer to deliver what it forged under another member's name.
+- **Relays and discovery** use whatever TLS their servers offer. They only see ciphertext, `DeviceId`s and addresses.
 
 ## Constructions
 
@@ -61,40 +85,38 @@ Signatures matter even though all trusted devices share FK. Without them, any me
 
 ## Pairing a new device
 
-Goal: add a device with a short code, no copy-pasting keys around. This uses the same approach as magic-wormhole: a PAKE over a short code.
+Goal: add a device with one code, no copying keys around.
 
 ```
 Existing device A                                   New device B
-  $ worm pair                                        $ worm join 7-sugar-oven-glimpse --from laptop
-  → code "7-sugar-oven-glimpse",
+  $ worm pair                                        $ worm join 3f9c…@192.168.1.20:7464,100.64.0.2:7464
+  → a code: 128-bit secret @ A's addresses,
     waits on TCP <device port> (7464)
-    (7 = nameplate; words = 3 × 11 bits)
               ──────── B connects over TCP (LAN, tailnet, any path) ────────
-  ◀── Hello { version, nameplate, SPAKE2 msg B }
-      Reply { SPAKE2 msg A } ──────────────────────────▶
-  shared key K, only if both typed the same code
+  ◀── Hello { version, one-time X25519 and ML-KEM keys }
+      Reply { one-time X25519 key, ML-KEM ciphertext } ─▶
+  shared key K = code's secret || X25519 secret || ML-KEM secret
   per-direction keys = HKDF(K, salt = transcript hash); ChaCha20-Poly1305, counter nonces
-  ◀── sealed: Join { B's DeviceId, name, port, Sign_B(proof) }
+  ◀── sealed: Join { B's DeviceId and keys, name, port, Sign_B(proof) }
   A adds B to each folder's membership (signed), stores it, notes B's address
-      sealed: Grant { A's DeviceId, name, Sign_A(proof), folders, peers } ──▶
+      sealed: Grant { A's DeviceId and keys, name, Sign_A(proof), folders, peers } ──▶
         folders: id, membership root, path (as ~/…), git mode, keys (all epochs), member list
         peers:   DeviceIds, names, addresses of the folders' other members
   ◀── sealed: Done                        B stores keys, membership and config
 ```
 
-- The connection is plain TCP and untrusted: the PAKE is what authenticates both ends. Each side signs `"wormdrive/v1/pair-proof/<role>" || HKDF(K, "…/exporter") || its DeviceId` with its device key, so each learns the other's real `DeviceId` bound to this session.
-- The code is single-use and expires after 10 minutes. Any attempt with the right nameplate that fails (wrong words, garbage, a dropped connection after the PAKE) ends the session, so an attacker gets **one** online guess per code: 1 in 2³³. The cost is that someone on the network can burn a code (a denial of service, not a compromise). Attempts with another nameplate are turned away without using the code up.
-- Words come from the BIP-39 English list; they can be typed with spaces instead of dashes, in any case, or shortened to their first four letters.
-- **Finding A.** The joiner gives A's address with `--from <host[:port]>` (a LAN name or IP, a tailnet name, …). On a tailnet, `worm join <code>` alone finds A: it tries the pairing port of each online tailnet machine, and only the one with the code's nameplate goes on (see [05](05-networking.md#automatic-tailscale-integration)). There's deliberately no public rendezvous for short codes: a lookup keyed by the code would let anyone watching it guess the 33-bit secret offline. Off the tailnet, use `--from` or a token.
-- **Token / QR variant:** `worm pair --token` (or `--qr`, which also prints it as a QR code) shows `wd1:<nameplate>:<128-bit secret>@<A's addresses>`. Same protocol, but the secret is full strength, and the token carries A's addresses, so no `--from` is needed on the same network.
+- The connection is plain TCP and untrusted: the code's secret is what authenticates both ends. Each side signs `"wormdrive/v1/pair-proof/<role>" || HKDF(K, "…/exporter") || its DeviceId` with its device key, so each learns the other's real `DeviceId` bound to this session.
+- The code works once and expires after 10 minutes. With 128 random bits it can't be guessed, live or from a recording, so a wrong attempt doesn't use it up. The one-time keys keep a recording closed even if the code leaks later (say, from shell history).
+- There are no short codes to type by hand: those need a PAKE, and there's no standard post-quantum one.
+- **Finding A.** The code carries A's LAN and tailnet addresses; B tries them all at once. `--from <host[:port]>` overrides them.
 - `worm pair` runs on its own, next to the daemon: it writes the new member into each folder's index, and the running daemon picks it up within about 2 s, dials the new device and accepts it. On the new device, `worm join` sets everything up and `wormdrived` is (re)started.
-- Adding a **blind peer** (`worm join <code> --blind`) uses the same flow but sends no keys. The blind peer only gets the folder ID, the member list and removals. Pairing is version 2 from M5 (`Join.blind`, `FolderGrant.removals`).
+- Adding a **blind peer** (`worm join <code> --blind`) uses the same flow but sends no keys. The blind peer only gets the folder ID, the member list and removals.
 
 ### Membership
 
 The folder's member list (`DeviceId`, name, role) is a set of signed entries kept in each device's index and exchanged on connect (`FolderMsg::Members`, before the frontier) and whenever it grows.
 
-- The list starts at the folder's **root**: the device that created the folder, which signs an entry adding itself. The root's `DeviceId` is pinned in each device's config at pairing.
+- The list starts at the folder's **root**: the device that created the folder, which signs an entry adding itself. The root's `DeviceId` and the fingerprint of its post-quantum keys are pinned in each device's config at pairing.
 - Any other entry counts only if it's signed by a device that's already a trusted member, so the valid entries form a tree from the root whatever order they arrive in. Entries whose signer isn't known yet wait (up to 1024). Blind members can't add anyone.
 - One entry per device, picked the same way everywhere (earliest, then smallest signature), so device names agree on every device. Conflict copies are named from them.
 - Removals are signed entries too (`Removal`: folder, device, by, time, and `keep`, see below). The valid list is computed in two steps: the tree of every entry ever made, then removals in order (the root's first, then by time and signature), each counted only if its signer is still a trusted member at that point. Removed devices drop out of the tree along with the entries they signed; if the root itself is removed, its remover becomes the root. `worm device remove` re-signs the members the removed device had vouched for, so they stay in.
@@ -117,13 +139,13 @@ If every trusted device is lost, the data on blind peers is unrecoverable withou
 2. **Rotate the folder key:** generate FK′ (epoch + 1) and distribute it to remaining trusted devices, wrapped to each device.
 3. New records and chunks use FK′. Old chunks aren't re-encrypted (that would mean rewriting everything).
 
-As built (M5): the new key goes to each remaining trusted member, this device included, in a signed **key grant**: an ephemeral X25519 key agreement with the recipient's device key (its Ed25519 key in Montgomery form), HKDF-SHA256 (`"wormdrive/v1/key-wrap"`, salt = ephemeral || recipient), XChaCha20-Poly1305 bound to folder, epoch, recipient and granter. Grants travel like membership (`FolderMsg::Keys`), including through blind peers, and a device takes one only from a currently trusted member. If two devices rotate at once, both keys of the epoch are kept and the one with the smallest SHA-256 fingerprint is used for writing, so everyone converges. A device that finds itself removed stops syncing the folder (its files stay). A removed blind peer needs no rotation, since it never had a key. Chunk ids stay keyed from the first epoch's key, so identical content still dedups across epochs.
+As built (M5): the new key goes to each remaining trusted member, this device included, in a signed **key grant**: an ephemeral X25519 key agreement with the recipient's device key (its Ed25519 key in Montgomery form) combined with ML-KEM-1024 to its KEM key, HKDF-SHA256 (`"wormdrive/v2/key-wrap"`, salt = ephemeral || recipient || ciphertext || KEM key), XChaCha20-Poly1305 bound to folder, epoch, recipient and granter. Grants travel like membership (`FolderMsg::Keys`), including through blind peers, and a device takes one only from a currently trusted member. If two devices rotate at once, both keys of the epoch are kept and the one with the smallest SHA-256 fingerprint is used for writing, so everyone converges. A device that finds itself removed stops syncing the folder (its files stay). A removed blind peer needs no rotation, since it never had a key. Chunk ids stay keyed from the first epoch's key, so identical content still dedups across epochs.
 
 Limitation, documented plainly: a removed device keeps whatever plaintext it already had, and can still decrypt **old** sealed chunks if it gets them from a blind peer. Re-encrypting historical data is a possible later "deep rotate" operation. For a lost laptop, the real protection is full-disk encryption.
 
 ## Implementation rules
 
-- Only audited, widely used RustCrypto / dalek / BLAKE3 crates. No hand-rolled primitives.
+- Only widely used, reviewed libraries: RustCrypto, dalek, BLAKE3, AWS-LC. No hand-rolled primitives.
 - All key material in `zeroize`-on-drop types.
 - Constant-time comparison for MACs and IDs (`subtle`).
 - Domain-separation strings on every hash, KDF and signature (`"wormdrive/v1/…"`).
