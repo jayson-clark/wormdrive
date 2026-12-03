@@ -53,7 +53,7 @@ Changes travel transitively. If the laptop and remote box never meet, they still
 └─────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-A single long-running daemon (`wormdrived`) per user owns all folders. The `worm` CLI and any future GUI talk to it over a local control socket.
+A single long-running daemon (`wormdrived`) per user owns all folders. The `worm` CLI and the menu bar app talk to it over a local control socket ([09](09-app-and-service.md)).
 
 ## Crate layout (Cargo workspace)
 

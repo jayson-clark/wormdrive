@@ -3,9 +3,10 @@
 //!
 //! Peers are the members of our folders (docs/06, "Membership"), added by `worm
 //! pair` / `worm join`; the `[[peer]]` entries in the config are only an address
-//! book. Records are sealed and signed (M4). There's no control socket yet: `worm
-//! pair` and `worm device remove` write into the folder's index, and each folder
-//! thread picks the change up within a couple of seconds.
+//! book. Records are sealed and signed (M4). `worm pair` and `worm device remove`
+//! write into the folder's index, and each folder thread picks the change up within
+//! a couple of seconds. Changes to the config take a reload over the control socket
+//! ([`hub`], docs/09): the process finishes what it's doing and starts itself again.
 //!
 //! Folders this device is a blind peer for (M5, `worm join --blind`) run a
 //! [`blind::BlindActor`] instead: sealed log and sealed chunks only, no keys.
@@ -16,6 +17,7 @@ mod blind;
 mod fetch;
 mod folder;
 mod guard;
+mod hub;
 mod log;
 
 use std::collections::HashMap;
@@ -28,7 +30,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use wormdrive_chunk::{ChunkId, ChunkKey};
 use wormdrive_core::config::{self, Config};
-use wormdrive_core::config::{LearnedAddrs, NetMode};
+use wormdrive_core::config::{FolderConfig, LearnedAddrs, NetMode};
+use wormdrive_core::control::{self, FolderState, FolderStatus, Request};
 use wormdrive_core::{DeviceId, FolderId};
 use wormdrive_crypto::{DeviceKey, FolderKeys};
 use wormdrive_ignore::{GitMode, IgnoreConfig, IgnoreEngine, IgnoreTree};
@@ -46,6 +49,7 @@ use crate::blind::{BlindActor, BlindStore, SharedStore};
 use crate::fetch::Fetcher;
 use crate::folder::{ChannelSink, Ev, FolderActor, FolderOpts, InlineCache, StageCtx};
 use crate::guard::GuardConfig;
+use crate::hub::Hub;
 use crate::log::Log;
 
 /// How often to ask Tailscale for its view of the tailnet.
@@ -105,17 +109,72 @@ impl ChunkSource for Chunks {
     }
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!(
-            "usage: wormdrived [-v|--verbose] [--blind]\n\nSyncs the folders in {} with the configured peers.\n\n  \
-             --blind   run only the folders this device is a blind peer for; refuse to start if it holds keys",
-            config::config_path().map(|p| p.display().to_string()).unwrap_or_default()
-        );
-        return;
+/// How often to see whether a folder that couldn't be read at startup (an unmounted
+/// disk, a permission not granted yet) can be read now.
+const RETRY_FOLDERS: Duration = Duration::from_secs(15);
+
+/// Exit status when a service was told to terminate by anything but `worm stop` or
+/// the service manager: launchd and systemd start it again.
+const TERMINATED: i32 = 143;
+
+const USAGE: &str = "usage: wormdrived [-v|--verbose] [--blind] [--service] [--log <file>]";
+
+struct Args {
+    verbose: bool,
+    blind_only: bool,
+    /// Run by launchd or systemd (`worm start`).
+    service: bool,
+    log: Option<PathBuf>,
+}
+
+/// Why the daemon is stopping.
+enum End {
+    /// `worm stop`, Ctrl-C.
+    Stop,
+    Terminated,
+    Reload,
+}
+
+fn parse_args() -> Result<Option<Args>> {
+    let mut a = Args { verbose: false, blind_only: false, service: false, log: None };
+    let mut it = std::env::args_os().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.to_str() {
+            Some("-h" | "--help") => return Ok(None),
+            Some("-v" | "--verbose") => a.verbose = true,
+            Some("--blind") => a.blind_only = true,
+            Some("--service") => a.service = true,
+            Some("--log") => a.log = Some(it.next().context("--log needs a file")?.into()),
+            _ => bail!("unknown argument {}\n{USAGE}", arg.display()),
+        }
     }
-    let verbose = args.iter().any(|a| a == "-v" || a == "--verbose");
+    Ok(Some(a))
+}
+
+fn main() {
+    let args = match parse_args() {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            println!(
+                "{USAGE}\n\nSyncs the folders in {} with the configured peers. `worm start` runs it in the \
+                 background.\n\n  \
+                 --blind     run only the folders this device is a blind peer for; refuse to start if it holds keys\n  \
+                 --service   run by launchd or systemd (set by `worm start`)\n  \
+                 --log       write the log to a file",
+                config::config_path().map(|p| p.display().to_string()).unwrap_or_default()
+            );
+            return;
+        }
+        Err(e) => {
+            eprintln!("wormdrived: {e:#}");
+            std::process::exit(2);
+        }
+    };
+    if let Some(path) = &args.log
+        && let Err(e) = log::to_file(path, true)
+    {
+        eprintln!("wormdrived: can't log to {}: {e}", path.display());
+    }
     // `RUST_LOG=iroh=debug` etc. for transport-level debugging.
     if std::env::var_os("RUST_LOG").is_some() {
         tracing_subscriber::fmt()
@@ -123,10 +182,78 @@ fn main() {
             .with_writer(std::io::stderr)
             .init();
     }
-    let blind_only = args.iter().any(|a| a == "--blind");
-    if let Err(e) = run(verbose, blind_only) {
-        eprintln!("wormdrived: {e:#}");
-        std::process::exit(1);
+    // Before anything can replace the binary: a reload starts whatever is there then.
+    let exe = std::env::current_exe();
+    // One daemon per data directory. Held until the process ends (or replaces itself).
+    let _lock = match lock() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("wormdrived: {e:#}");
+            std::process::exit(1);
+        }
+    };
+    let last_error = control::last_error_path().ok();
+    let end = run(&args);
+    if let Some(p) = &last_error {
+        let _ = match &end {
+            Err(e) => std::fs::write(p, format!("{e:#}\n")),
+            Ok(_) => std::fs::remove_file(p),
+        };
+    }
+    match end {
+        Ok(End::Reload) => {
+            use std::os::unix::process::CommandExt;
+            let err = match exe {
+                Ok(exe) => std::process::Command::new(exe).args(std::env::args_os().skip(1)).exec(),
+                Err(e) => e,
+            };
+            eprintln!("wormdrived: can't start again: {err}");
+            std::process::exit(1);
+        }
+        Ok(End::Terminated) if args.service => std::process::exit(TERMINATED),
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("wormdrived: {e:#}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn lock() -> Result<std::fs::File> {
+    let dir = config::data_dir()?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join("daemon.lock");
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(std::fs::TryLockError::WouldBlock) => bail!("already running (`worm status`, `worm stop`)"),
+        Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("locking {}", path.display())),
+    }
+}
+
+/// Can the folder's files be listed? If not, why, in words for the user.
+fn readable(path: &std::path::Path) -> Result<()> {
+    match std::fs::read_dir(path).and_then(|mut d| d.next().transpose()) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!("{} isn't there. If it's on another disk, connect it", path.display())
+        }
+        Err(e) if cfg!(target_os = "macos") && e.kind() == std::io::ErrorKind::PermissionDenied => bail!(
+            "macOS doesn't let wormdrive read {}. Allow it in System Settings → Privacy & Security → Files & Folders",
+            path.display()
+        ),
+        Err(e) => bail!("can't read {}: {e}", path.display()),
+    }
+}
+
+fn folder_status(f: &FolderConfig) -> FolderStatus {
+    let name = f.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.id[..8].into());
+    FolderStatus {
+        id: f.id.clone(),
+        name: if f.blind { format!("blind-{}", &f.id[..8]) } else { name },
+        path: f.path.display().to_string(),
+        blind: f.blind,
+        ..FolderStatus::default()
     }
 }
 
@@ -237,16 +364,14 @@ fn advertised(port: u16, tailnet: Option<&Tailnet>, mode: NetMode) -> Vec<String
     out
 }
 
-fn run(verbose: bool, blind_only: bool) -> Result<()> {
+fn run(args: &Args) -> Result<End> {
+    let &Args { verbose, blind_only, .. } = args;
     let cfg_path = config::config_path()?;
     let cfg = Config::load(&cfg_path)?;
-    if cfg.folders.is_empty() {
-        bail!("no folders in {}; add one with `worm folder create <dir>`", cfg_path.display());
-    }
     let secret = config::device_secret()?;
     let signer = DeviceKey::from_secret(&secret);
     let me = signer.id();
-    let log = Log::new();
+    let log = Log::new(args.service);
     log.line(&format!("wormdrived: device {} ({me})", cfg.device.name));
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -258,6 +383,9 @@ fn run(verbose: bool, blind_only: bool) -> Result<()> {
         let _rt = rt.enter();
         signal(SignalKind::terminate())?
     };
+    let (requests, mut requested) = tokio::sync::mpsc::unbounded_channel();
+    let hub = Hub::new(requests);
+    hub.set_device(&cfg.device.name, &me);
     let access = Arc::new(Access::new(me));
     let mode = cfg.net_mode()?;
     let mut routes: HashMap<FolderId, Sender<Ev>> = HashMap::new();
@@ -273,15 +401,28 @@ fn run(verbose: bool, blind_only: bool) -> Result<()> {
             f.path.display()
         );
     }
+    // Folders that couldn't be read: look again later.
+    let mut unreadable: Vec<PathBuf> = Vec::new();
+    let skip = |f: &FolderConfig, why: String| {
+        log.line(&format!("wormdrived: skipping {}: {why}", f.path.display()));
+        hub.set_folder(FolderStatus { state: FolderState::Error, error: Some(why), ..folder_status(f) });
+    };
     for f in &cfg.folders {
         let id = f.folder_id()?;
         let folder_root = match f.root_device() {
             Ok(r) => r,
             Err(e) => {
-                log.line(&format!("wormdrived: skipping {}: {e}", f.path.display()));
+                skip(f, e.to_string());
                 continue;
             }
         };
+        if !f.blind
+            && let Err(e) = readable(&f.path)
+        {
+            skip(f, e.to_string());
+            unreadable.push(f.path.clone());
+            continue;
+        }
         if f.blind {
             let dir = config::folder_dir(&id)?;
             std::fs::create_dir_all(&dir)?;
@@ -289,10 +430,7 @@ fn run(verbose: bool, blind_only: bool) -> Result<()> {
             let mut idx = Index::open(&index_path).with_context(|| format!("opening {}", index_path.display()))?;
             let blog = BlindLog::open(&mut idx, id, folder_root, me)?;
             if blog.members().role(&me) != Some(wormdrive_core::wire::Role::Blind) {
-                log.line(&format!(
-                    "wormdrived: skipping blind folder {}: this device isn't a blind member of it",
-                    &id.to_hex()[..8]
-                ));
+                skip(f, "this device isn't a blind member of it".into());
                 continue;
             }
             access.set_folder(id, 0, blog.members().entries().map(|m| (m.device, m.role, m.name.clone())));
@@ -301,6 +439,7 @@ fn run(verbose: bool, blind_only: bool) -> Result<()> {
             blind_stores.insert(id, store.clone());
             let (tx, rx) = std::sync::mpsc::channel();
             routes.insert(id, tx);
+            hub.set_folder(FolderStatus { state: FolderState::UpToDate, ..folder_status(f) });
             blind_starts.push((id, blog, store, rx));
             continue;
         }
@@ -317,12 +456,7 @@ fn run(verbose: bool, blind_only: bool) -> Result<()> {
         let crypto = Crypto { keys: keys.clone(), signer: signer.clone(), root: folder_root };
         let replica = Replica::open(&mut index, crypto, &cfg.device.name)?;
         if !replica.members().is_trusted(&me) {
-            log.line(&format!(
-                "wormdrived: skipping {}: this device isn't in the folder's membership list (index {}). Pair again \
-                 with `worm join`",
-                f.path.display(),
-                index_path.display()
-            ));
+            skip(f, "this device isn't in the folder's membership list. Pair again with `worm join`".into());
             continue;
         }
         access.set_folder(
@@ -344,11 +478,18 @@ fn run(verbose: bool, blind_only: bool) -> Result<()> {
         );
         let (tx, rx) = std::sync::mpsc::channel();
         routes.insert(id, tx.clone());
+        hub.set_folder(folder_status(f));
         starts.push((f.clone(), id, keys, root, dir, index, replica, ro, served_bytes, tx, rx));
     }
 
-    if starts.is_empty() && blind_starts.is_empty() {
-        bail!("no folders to sync");
+    if let Err(e) = hub::serve(hub.clone()) {
+        log.line(&format!("wormdrived: no control socket, so `worm status` and the app can't see this: {e:#}"));
+    }
+    hub::notify(hub.clone());
+    let idle = starts.is_empty() && blind_starts.is_empty();
+    if idle {
+        log.line("no folders to sync yet; add one with `worm folder create <dir>` or `worm join`");
+        return Ok(wait(&rt, args, &mut term, &mut requested, &unreadable));
     }
     let tailnet = tailscale::status();
     match (&tailnet, mode) {
@@ -375,6 +516,7 @@ fn run(verbose: bool, blind_only: bool) -> Result<()> {
     };
     let routes = Arc::new(routes);
     let r2 = routes.clone();
+    let h2 = hub.clone();
     let chunks = Arc::new(Chunks { trusted: served, blind: blind_stores });
     let net = rt.block_on(Net::start(net_cfg, access.clone(), chunks, move |ev| {
         let targets: Vec<FolderId> = match &ev {
@@ -382,6 +524,9 @@ fn run(verbose: bool, blind_only: bool) -> Result<()> {
             NetEvent::Connected { folders, .. } => folders.clone(),
             NetEvent::Disconnected { .. } => r2.keys().copied().collect(),
         };
+        if !matches!(ev, NetEvent::Folder { .. }) {
+            h2.touch();
+        }
         for f in targets {
             if let Some(tx) = r2.get(&f) {
                 let _ = tx.send(Ev::Net(ev.clone()));
@@ -389,6 +534,7 @@ fn run(verbose: bool, blind_only: bool) -> Result<()> {
         }
     }))?;
     net.set_advertised(advertised(net.port(), tailnet.as_ref(), mode));
+    hub.set_net(net.clone(), access.clone(), me);
     log.line(&format!(
         "listening on {} ({} mode{}); {} other member device(s)",
         net.bound().iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", "),
@@ -497,6 +643,7 @@ fn run(verbose: bool, blind_only: bool) -> Result<()> {
             log.clone(),
             opts,
             book.clone(),
+            (hub.clone(), folder_status(&f)),
         );
         log.line(&format!(
             "{label}: syncing {} (folder {}){}{}",
@@ -511,12 +658,7 @@ fn run(verbose: bool, blind_only: bool) -> Result<()> {
         watchers.push(watcher);
     }
 
-    rt.block_on(async {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
-        }
-    });
+    let end = wait(&rt, args, &mut term, &mut requested, &unreadable);
     log.line("shutting down");
     drop(watchers);
     for tx in routes.values() {
@@ -526,5 +668,36 @@ fn run(verbose: bool, blind_only: bool) -> Result<()> {
         let _ = t.join();
     }
     rt.block_on(net.shutdown());
-    Ok(())
+    Ok(end)
+}
+
+/// Run until something says to stop or start over.
+fn wait(
+    rt: &tokio::runtime::Runtime,
+    args: &Args,
+    term: &mut tokio::signal::unix::Signal,
+    requested: &mut tokio::sync::mpsc::UnboundedReceiver<Request>,
+    unreadable: &[PathBuf],
+) -> End {
+    rt.block_on(async {
+        let mut retry = tokio::time::interval(RETRY_FOLDERS);
+        let mut hourly = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => return End::Stop,
+                _ = term.recv() => return End::Terminated,
+                Some(r) = requested.recv() => return if r == Request::Stop { End::Stop } else { End::Reload },
+                _ = retry.tick(), if !unreadable.is_empty() => {
+                    if unreadable.iter().any(|p| readable(p).is_ok()) {
+                        return End::Reload;
+                    }
+                }
+                _ = hourly.tick() => {
+                    if let Some(p) = &args.log {
+                        let _ = log::to_file(p, false);
+                    }
+                }
+            }
+        }
+    })
 }

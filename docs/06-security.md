@@ -32,7 +32,7 @@ Folder key FK         (256-bit random, per folder, per epoch)
 ```
 
 - The chunk-id key comes from the folder's **first** epoch and stays for the folder's life. Rotating it would change every chunk id, which means re-hashing every file and losing dedup across epochs. The other keys follow the current epoch.
-- The device identity key is meant to live in the OS keychain (macOS Keychain, Windows DPAPI, Secret Service on Linux), with folder keys wrapped by a device-local key from the same keychain. *M4 ships the file fallback only:* `device.key` and `keys/<FolderId>` (one `<epoch> <key>` line each) in the data dir, mode `0600`, outside `config.toml`. Keychain storage moves to M7 with the signed app, where macOS can tie keychain access to the app's identity.
+- The device identity key is meant to live in the OS keychain (macOS Keychain, Windows DPAPI, Secret Service on Linux), with folder keys wrapped by a device-local key from the same keychain. *M4 ships the file fallback only:* `device.key` and `keys/<FolderId>` (one `<epoch> <key>` line each) in the data dir, mode `0600`, outside `config.toml`. Keychain storage moves to M8, where macOS can tie keychain access to the app's identity.
 
 ## Constructions
 

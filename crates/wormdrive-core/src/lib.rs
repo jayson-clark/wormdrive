@@ -2,6 +2,7 @@
 //! records, envelopes and wire messages.
 
 pub mod config;
+pub mod control;
 pub mod ids;
 pub mod path;
 pub mod record;

@@ -10,6 +10,7 @@
 | [06 — Security & cryptography](06-security.md) | Threat model, keys, encryption, pairing, recovery, revocation |
 | [07 — Git handling](07-git.md) | Safely syncing `.git` directories |
 | [08 — Roadmap](08-roadmap.md) | Milestones, performance targets, open questions |
+| [09 — App and background service](09-app-and-service.md) | Installing, the menu bar app, launchd/systemd, the control socket, notifications |
 
 ## Guiding principles
 

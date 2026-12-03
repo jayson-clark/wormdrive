@@ -1,0 +1,39 @@
+# 09 — App and background service
+
+## Installing
+
+`scripts/install.sh` builds from the checkout and installs; run it again to update, and with `--uninstall` to remove everything but folders, keys and settings.
+
+- **macOS:** `Wormdrive.app` holds the menu bar app, `wormdrived` and `worm`, and goes in `/Applications`; `worm` is linked onto the PATH. The app is signed with the first code signing identity there is, so macOS remembers the permissions given to it across updates. A download for other people needs a Developer ID and notarization (not done).
+- **Linux:** `worm` and `wormdrived` go in `~/.local/bin`.
+
+## The service
+
+`worm start` installs the service and runs it: a launchd agent (`~/Library/LaunchAgents/dev.wormdrive.daemon.plist`) or a systemd user unit (`wormdrive.service`).
+
+| What happened | Then |
+| --- | --- |
+| Login | It starts |
+| Crash, `kill`, `kill -9`, Quit in Activity Monitor | It's started again |
+| `worm stop`, or "Quit and Stop Syncing" in the app | It stays stopped until `worm start`, opening the app, or the next login |
+
+This rests on the exit status: 0 only for a requested stop. With `--service`, SIGTERM exits with 143, which both service managers treat as a reason to restart unless they sent it.
+
+One daemon runs per data directory (`daemon.lock`). With no folders it waits for one. A folder that can't be read at startup (an unmounted disk, a permission macOS hasn't been given) is reported and looked at again every 15 s; the others sync meanwhile. The log is `~/Library/Logs/wormdrive.log` (10 MB, one old file kept) or the journal. The error that ended the last run is in `last-error` in the data directory.
+
+With `WORMDRIVE_DATA_DIR` set, `worm start` makes a separate service with its own name, for trying things out.
+
+## The control socket
+
+`control.sock` in the data directory (mode 0600). One JSON request per connection, answered with JSON lines: `{"cmd":"status"}`, `watch` (again whenever something changes), `stop`, `reload`. Types: `wormdrive_core::control`.
+
+`reload` finishes what's being applied, then the process replaces itself, with the current config and binary. `worm folder create`, `worm folder remove` and `worm join` do it by themselves.
+
+`worm status --json --watch` is the same for scripts and front ends; it also reports when there's no daemon. The menu bar app is built on it, and does everything else by running `worm`.
+
+## Alerts and notifications
+
+The status lists what needs attention, each with an id that stays the same while the problem lasts: directories the big-directory guard holds, conflict copies, diverged git history, case collisions, folders that don't sync. Each is notified once; more than three at once become one notification.
+
+- **macOS:** the app notifies, with Sync It / Ignore It for held directories. Alerts wait until notifications are allowed. macOS refuses notifications from apps in `/tmp`.
+- **Linux:** the daemon runs `notify-send`, if there's a desktop session.

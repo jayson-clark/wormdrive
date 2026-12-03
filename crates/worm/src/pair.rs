@@ -117,6 +117,7 @@ pub fn create_folder(dir: &Path, git: Option<String>) -> Result<()> {
     cfg.save(&path)?;
     println!("Syncing {} as folder {}.", tilde(&root), &id.to_hex()[..8]);
     println!("\nTo add another device: run `worm pair` here, then `worm join` with the code on the other one.");
+    crate::service::config_changed();
     Ok(())
 }
 
@@ -130,7 +131,7 @@ fn random_nameplate() -> u16 {
 
 /// `worm pair`: let one new device join, with a code. `tailnet`: listen only on
 /// the tailnet (the default in tailnet-only mode).
-pub fn pair(dirs: &[PathBuf], token: bool, qr: bool, port: Option<u16>, tailnet: bool) -> Result<()> {
+pub fn pair(dirs: &[PathBuf], token: bool, qr: bool, port: Option<u16>, tailnet: bool, attached: bool) -> Result<()> {
     let cfg_path = config::config_path()?;
     let cfg = Config::load(&cfg_path)?;
     let me = device_key()?;
@@ -192,6 +193,10 @@ pub fn pair(dirs: &[PathBuf], token: bool, qr: bool, port: Option<u16>, tailnet:
     } else {
         let host = match (&ts, tailnet_only) {
             (Some(t), true) if !t.dns_name.is_empty() => t.dns_name.trim_end_matches('.').to_string(),
+            // Macs answer to their Bonjour name on the local network, not the bare one.
+            _ if cfg!(target_os = "macos") => {
+                config::hostname().map(|h| format!("{h}.local")).unwrap_or_else(|| "this-host".into())
+            }
             _ => config::hostname().unwrap_or_else(|| "this-host".into()),
         };
         let port_part = if port == wormdrive_net::DEFAULT_PORT { String::new() } else { format!(":{port}") };
@@ -207,6 +212,10 @@ pub fn pair(dirs: &[PathBuf], token: bool, qr: bool, port: Option<u16>, tailnet:
     loop {
         if Instant::now() >= deadline {
             bail!("the code expired; run `worm pair` again");
+        }
+        // SAFETY: getppid has no preconditions.
+        if attached && unsafe { libc::getppid() } == 1 {
+            bail!("cancelled");
         }
         let (mut stream, remote) = match listener.accept() {
             Ok(s) => s,
@@ -393,11 +402,7 @@ pub fn join(code: &str, from: Option<&str>, to: Option<&Path>, blind: bool) -> R
             println!("  syncing {} (folder {})", tilde(p), &id.to_hex()[..8]);
         }
     }
-    if blind {
-        println!("\nStart `wormdrived --blind` (or restart it, if it's running) to begin storing and forwarding.");
-    } else {
-        println!("\nStart wormdrived (or restart it, if it's running) to begin syncing.");
-    }
+    crate::service::config_changed();
     Ok(())
 }
 

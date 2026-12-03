@@ -690,6 +690,15 @@ impl Index {
         Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Conflict copies in the working tree.
+    pub fn conflict_copies(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT path FROM files WHERE kind != 3 AND local_state != 3 AND path LIKE '%.conflict-%' ORDER BY path",
+        )?;
+        let all = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(all.into_iter().filter(|p| wormdrive_core::is_conflict_copy(p)).collect())
+    }
+
     pub fn has_local_newer(&self) -> Result<bool> {
         Ok(self.conn.prepare_cached("SELECT 1 FROM files WHERE local_state = 1 LIMIT 1")?.exists([])?)
     }

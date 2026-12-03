@@ -4441,6 +4441,7 @@ dependencies = [
  "libc",
  "qrcode",
  "rayon",
+ "serde_json",
  "tempfile",
  "wormdrive-chunk",
  "wormdrive-core",
@@ -4474,6 +4475,7 @@ dependencies = [
  "libc",
  "postcard",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "toml",
  "unicode-normalization",
@@ -4597,6 +4599,8 @@ name = "wormdrived"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing-subscriber",

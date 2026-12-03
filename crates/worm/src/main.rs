@@ -3,6 +3,7 @@
 mod device;
 mod fmt;
 mod pair;
+mod service;
 
 use std::path::{Component, Path, PathBuf};
 
@@ -104,6 +105,9 @@ enum Cmd {
         /// `worm join <code>` on another tailnet machine finds this one by itself.
         #[arg(long)]
         tailnet: bool,
+        /// Give up when the program that started this is gone (the menu bar app).
+        #[arg(long, hide = true)]
+        attached: bool,
     },
     /// Join the folders of another device, with the code `worm pair` shows there.
     Join {
@@ -141,7 +145,25 @@ enum Cmd {
         /// List every pending path and conflict copy.
         #[arg(short, long)]
         verbose: bool,
+        /// The running daemon's status as one line of JSON.
+        #[arg(long)]
+        json: bool,
+        /// With --json: another line whenever something changes.
+        #[arg(long, requires = "json")]
+        watch: bool,
     },
+    /// Run wormdrive in the background, now and whenever you log in.
+    Start,
+    /// Stop syncing until `worm start` or the next login.
+    Stop {
+        /// Also remove the background service, so it doesn't start at login.
+        #[arg(long)]
+        uninstall: bool,
+    },
+    /// Restart the background daemon (after an update or a config change).
+    Restart,
+    /// Other devices: connected or not, over what path, and how fast.
+    Peers,
     /// Bring back versions that sync replaced or deleted (kept in trash for
     /// `trash_days`, 30 by default).
     Restore {
@@ -263,13 +285,20 @@ fn main() {
         Cmd::Id => cmd_id(),
         Cmd::Folder(c) => cmd_folder(c),
         Cmd::Peer(c) => cmd_peer(c),
-        Cmd::Pair { folders, token, qr, port, tailnet } => pair::pair(&folders, token, qr, port, tailnet),
+        Cmd::Pair { folders, token, qr, port, tailnet, attached } => {
+            pair::pair(&folders, token, qr, port, tailnet, attached)
+        }
         Cmd::Join { code, from, to, blind } => pair::join(&code, from.as_deref(), to.as_deref(), blind),
         Cmd::Device(DeviceCmd::List) => device::list(),
         Cmd::Device(DeviceCmd::Remove { device, folder }) => device::remove(&device, folder.as_deref()),
         Cmd::RecoveryKit { out } => pair::recovery_kit(out.as_deref()),
         Cmd::Recover { kit } => pair::recover(&kit),
-        Cmd::Status { verbose } => cmd_status(verbose),
+        Cmd::Status { json: true, watch, .. } => service::status_json(watch),
+        Cmd::Status { verbose, .. } => cmd_status(verbose),
+        Cmd::Start => service::start(),
+        Cmd::Stop { uninstall } => service::stop(uninstall),
+        Cmd::Restart => service::restart(),
+        Cmd::Peers => service::peers(),
         Cmd::Restore { path, at, list, to } => cmd_restore(&path, at.as_deref(), list, to.as_deref()),
         Cmd::Ignore { path } => cmd_ignore(&path),
         Cmd::Allow { path } => cmd_allow(&path),
@@ -878,6 +907,7 @@ fn cmd_folder(c: FolderCmd) -> Result<()> {
                 cfg.folders.retain(|f| !(f.blind && f.id.starts_with(&s)));
                 cfg.save(&path)?;
                 println!("Stopped being a blind peer for {s} (its sealed data stays in the data dir).");
+                service::config_changed();
                 return Ok(());
             }
             let root = canonical_dir(&dir)?;
@@ -888,6 +918,7 @@ fn cmd_folder(c: FolderCmd) -> Result<()> {
             }
             cfg.save(&path)?;
             println!("Stopped syncing {} (files untouched).", tilde(&root));
+            service::config_changed();
         }
     }
     Ok(())
@@ -933,6 +964,25 @@ fn cmd_peer(c: PeerCmd) -> Result<()> {
 fn cmd_status(verbose: bool) -> Result<()> {
     let cfg = Config::load(&config::config_path()?)?;
     println!("device {} ({})", cfg.device.name, device_id()?);
+    match wormdrive_core::control::status() {
+        Some(s) => {
+            println!(
+                "running (pid {}); {} of {} other devices connected",
+                s.pid,
+                s.peers.iter().filter(|p| p.connected).count(),
+                s.peers.len()
+            );
+            for f in s.folders.iter().filter(|f| f.error.is_some()) {
+                println!("  {} isn't syncing: {}", f.path, f.error.as_deref().unwrap_or_default());
+            }
+        }
+        None => {
+            println!("not running: start it with `worm start`");
+            if let Some(e) = wormdrive_core::control::offline().error {
+                println!("  its last run ended with: {e}");
+            }
+        }
+    }
     for f in &cfg.folders {
         let id = f.folder_id()?;
         let index_path = config::folder_dir(&id)?.join("index.db");
@@ -1060,27 +1110,11 @@ fn cmd_status(verbose: bool) -> Result<()> {
                 })
                 .collect();
             println!("  repos     {}", states.join(", "));
-            let root = f.path.as_path();
-            for gd in &repos {
-                let prefix = format!("{gd}/refs/{}/", wormdrive_git::CONFLICT_REFS);
-                let mut kept: Vec<String> = files
-                    .iter()
-                    .filter(|(p, r)| r.kind == wormdrive_core::FileKind::File && p.starts_with(&prefix))
-                    .map(|(p, _)| p[gd.len() + 1..].to_string())
-                    .collect();
-                if let Ok(b) = std::fs::read(root.join(gd).join("packed-refs")) {
-                    let conflict = format!("refs/{}/", wormdrive_git::CONFLICT_REFS);
-                    kept.extend(wormdrive_git::packed_refs(&b).into_keys().filter(|n| n.starts_with(&conflict)));
-                }
-                kept.sort();
-                kept.dedup();
-                if kept.is_empty() {
-                    continue;
-                }
+            for (repo, kept) in wormdrive_sync::gitapply::kept_refs(&idx, &f.path) {
                 println!(
                     "  diverged  {}: {} ref(s) kept from the other side of a conflict. Merge each when ready, then \
                      delete it (`git update-ref -d <ref>`):",
-                    label(gd),
+                    if repo.is_empty() { "." } else { &repo },
                     kept.len()
                 );
                 for r in &kept {

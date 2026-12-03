@@ -13,6 +13,7 @@ clap.workspace = true
 libc.workspace = true
 qrcode = { version = "0.14", default-features = false }
 rayon.workspace = true
+serde_json.workspace = true
 wormdrive-chunk.workspace = true
 wormdrive-core.workspace = true
 wormdrive-crypto.workspace = true

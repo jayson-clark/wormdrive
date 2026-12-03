@@ -45,6 +45,8 @@ const BUSY_RETRY: Duration = Duration::from_millis(200);
 const RETRY: Duration = Duration::from_secs(2);
 /// Say so when a lock file stays this long (a crashed git leaves one behind).
 const STALE_LOCK: Duration = Duration::from_secs(600);
+/// Say so when a lock file holds back changes from another device this long.
+const APPLY_LOCK: Duration = Duration::from_secs(10);
 /// How long a repository waits for objects an incoming batch needs and no connected
 /// device has (often a `gc` on the other side is about to send them in a new pack)
 /// before applying without them.
@@ -67,6 +69,8 @@ pub struct GitState {
     /// New records arrived (or a repository published): plan again soon.
     pub plan_due: bool,
     last_plan: Option<Instant>,
+    /// Lock files holding back an apply: since when, and whether we said so.
+    apply_locked: HashMap<String, (Instant, bool)>,
     warned_worktrees: HashSet<String>,
     /// Repositories waiting for objects they're bringing back: since when.
     optional_since: HashMap<String, Instant>,
@@ -297,10 +301,12 @@ impl FolderActor {
             {
                 continue;
             }
-            if find_lock(&self.abs(&gd)).is_some() {
+            if let Some(lock) = find_lock(&self.abs(&gd)) {
+                self.note_apply_lock(&gd, &lock);
                 self.git.wait_until.insert(gd, now + BUSY_RETRY);
                 continue;
             }
+            self.git.apply_locked.remove(&gd);
             let head = std::fs::read_to_string(self.abs(&gd).join("HEAD")).ok();
             match self.folder.replica.plan_git(self.scanner.index_mut(), &gd, head.as_deref()) {
                 Ok(GitPlan::Ready(jobs)) => {
@@ -315,6 +321,19 @@ impl FolderActor {
                 Ok(GitPlan::Nothing) => {}
                 Err(e) => self.log.line(&format!("{}: planning {gd} failed: {e}", self.label)),
             }
+        }
+    }
+
+    fn note_apply_lock(&mut self, gd: &str, lock: &Path) {
+        let e = self.git.apply_locked.entry(gd.to_string()).or_insert((Instant::now(), false));
+        if !e.1 && e.0.elapsed() >= APPLY_LOCK {
+            e.1 = true;
+            self.log.line(&format!(
+                "{}: changes to {} are waiting for {} to go away",
+                self.label,
+                repo_name(gd),
+                lock.display()
+            ));
         }
     }
 

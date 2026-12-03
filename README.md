@@ -4,21 +4,31 @@ Fast, end-to-end encrypted, peer-to-peer file sync built for developers.
 
 Work in a synced directory on any of your machines and the changes show up on the others in well under a second. Build output, dependency folders and other regenerable junk never sync. Things git deliberately leaves out but you still want everywhere (`.env`, local config, uncommitted work, even your `.git` state) do.
 
-> Status: milestones M0–M6 done: ignore engine, scanner, local index, live watching, sync over iroh, efficient transfer (local dedup and clones, parallel multi-peer fetching, small changes inline), security (records encrypted and signed, pairing with a one-time code, a recovery kit), and blind peers: an always-on machine that stores and forwards your folders without their keys. Network modes `default` / `tailnet-only` / `lan-only`, Tailscale integration, and device removal with key rotation. Git repositories sync as a unit: a repo's changes are published once git is done, applied in order under `index.lock`, and diverged history keeps both sides (`refs/wormdrive/conflicts/…`). See [`docs/`](docs/README.md) and the [roadmap](docs/08-roadmap.md).
+> Status: milestones M0–M7 done: ignore engine, scanner, local index, live watching, sync over iroh, efficient transfer (local dedup and clones, parallel multi-peer fetching, small changes inline), security (records encrypted and signed, pairing with a one-time code, a recovery kit), and blind peers: an always-on machine that stores and forwards your folders without their keys. Network modes `default` / `tailnet-only` / `lan-only`, Tailscale integration, and device removal with key rotation. Git repositories sync as a unit: a repo's changes are published once git is done, applied in order under `index.lock`, and diverged history keeps both sides (`refs/wormdrive/conflicts/…`). See [`docs/`](docs/README.md) and the [roadmap](docs/08-roadmap.md).
 
-Sync a folder between two machines:
+## Install
 
 ```sh
-cargo build --release
+scripts/install.sh               # from a checkout; run it again to update, --uninstall to remove
+```
+
+On a Mac this installs Wormdrive.app, which lives in the menu bar: add folders and devices there. If syncing is ever stopped, open the app again. On Linux it installs `worm` and a background service.
+
+## Use it from a terminal
+
+```sh
 # machine A
 worm folder create ~/code                    # a new folder with a fresh key
-wormdrived                                   # runs in the foreground, logs every change
-worm pair                                    # in another terminal: shows a one-time code
+worm start                                   # sync in the background, now and at every login
+worm pair                                    # shows a one-time code
 # machine B
 worm join 7-sugar-oven-glimpse --from <A's host or IP>   # same path as on A, or --to <dir>
-wormdrived
+worm start
 worm status                                  # members, logs, pending, conflicts, held dirs, trash
+worm peers                                   # connections: path and round-trip time
 ```
+
+`worm stop` stops syncing until `worm start` or the next login. See [the app and the service](docs/09-app-and-service.md).
 
 On a tailnet, `worm join <code>` finds A by itself. `worm pair --token` (or `--qr`) shows a longer token that carries A's addresses, so `--from` isn't needed. Folders created before M4 have to be set up again this way: `worm folder remove <dir>` on each device, then `worm folder create` on one and `worm pair` / `worm join` for the others. Files stay where they are, and identical files merge without transfers.
 

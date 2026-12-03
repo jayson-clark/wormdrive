@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use wormdrive_chunk::{ChunkId, ChunkKey};
+use wormdrive_core::control::{Diverged, FolderState, FolderStatus, HeldDir, Recent};
 use wormdrive_core::wire::{FolderMsg, INLINE_MAX, LIVESET_PART, LiveSet, Role};
 use wormdrive_core::{DeviceId, FileKind, Record, RelPath, ShortId, now_ns};
 use wormdrive_crypto::DeviceKey;
@@ -44,6 +45,7 @@ mod git;
 
 use crate::fetch::{Fetcher, Got};
 use crate::guard::{Guard, GuardConfig, under};
+use crate::hub::Hub;
 use crate::log::{Log, bytes, ms};
 use crate::{PeerBook, SharedKeys};
 
@@ -66,6 +68,10 @@ const PUSH_BATCH: usize = 1024 * 1024;
 /// Files at least this big are cloned from an identical local copy, if there is
 /// one, instead of copied chunk by chunk.
 const CLONE_MIN: u64 = 1024 * 1024;
+/// Status snapshots for the control socket, at most this often.
+const STATUS_EVERY: Duration = Duration::from_secs(1);
+/// Latest changes in the status.
+const RECENT: usize = 8;
 /// Inline content kept for staging.
 const INLINE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -201,6 +207,11 @@ pub struct FolderActor {
     book: Arc<PeerBook>,
     /// Repositories (docs/07-git.md).
     git: git::GitState,
+    hub: Arc<Hub>,
+    status: FolderStatus,
+    /// Something happened since the status was last worked out.
+    status_due: bool,
+    next_status: Instant,
 }
 
 #[derive(Default)]
@@ -225,6 +236,7 @@ impl FolderActor {
         log: Log,
         opts: FolderOpts,
         book: Arc<PeerBook>,
+        (hub, status): (Arc<Hub>, FolderStatus),
     ) -> Self {
         let held = scanner.index().held().unwrap_or_default();
         let transfer = scanner.index().transfer_stats().unwrap_or_default();
@@ -262,6 +274,10 @@ impl FolderActor {
             fetched_base: transfer.fetched,
             book,
             git: git::GitState::default(),
+            hub,
+            status,
+            status_due: true,
+            next_status: now,
         }
     }
 
@@ -281,6 +297,7 @@ impl FolderActor {
             {
                 evs.push(ev);
             }
+            self.status_due |= !evs.is_empty();
             let mut outcomes = Vec::new();
             for ev in evs {
                 match ev {
@@ -331,6 +348,9 @@ impl FolderActor {
                 self.send_liveset(blind);
             }
             if self.removed {
+                self.status.state = FolderState::Error;
+                self.status.error = Some("This device was removed from the folder. The files stay here.".into());
+                self.hub.set_folder(self.status.clone());
                 return self.save_stats();
             }
             if self.scanned {
@@ -341,6 +361,9 @@ impl FolderActor {
                 self.git_pump();
             }
             self.flush_progress(false);
+            if self.scanned && self.status_due && now >= self.next_status {
+                self.update_status();
+            }
         }
     }
 
@@ -371,6 +394,13 @@ impl FolderActor {
                 // The startup scan sees everything as new; the guard is for bursts.
                 if !batch.subtrees.iter().any(|s| s.is_root()) {
                     self.run_guard(&r);
+                }
+                if self.scanned {
+                    let held = |p: &str| self.held.iter().any(|h| !h.allowed && under(p, &h.path));
+                    let sent: Vec<_> = r.changes.iter().rev().filter(|c| !held(&c.path)).take(RECENT).collect();
+                    for c in sent.into_iter().rev() {
+                        self.note_recent(&c.path, change_label(c.kind), None);
+                    }
                 }
                 self.publish(batch.burst);
             }
@@ -473,6 +503,7 @@ impl FolderActor {
         let holding: Vec<&str> = now.iter().filter(|h| !h.allowed).map(|h| h.path.as_str()).collect();
         let released: Vec<String> =
             was_holding.iter().filter(|p| !holding.contains(p)).map(|p| p.to_string()).collect();
+        self.status_due |= self.held != now;
         self.held = now;
         for p in &released {
             let why = if self.held.iter().any(|h| &h.path == p) { "allowed" } else { "no longer held" };
@@ -1069,6 +1100,8 @@ impl FolderActor {
                 Outcome::Done { job, .. } => {
                     if job.write || !job.copies.is_empty() {
                         lines.push(self.describe_apply(job, now));
+                        let from = job.from.map(|(o, _)| self.folder.replica.name_of(o));
+                        self.note_recent(&job.path, apply_label(job), Some(from.unwrap_or_else(|| "conflict".into())));
                         self.progress.files += 1;
                         self.progress.bytes += job.target.size;
                         self.progress.since.get_or_insert_with(Instant::now);
@@ -1132,13 +1165,7 @@ impl FolderActor {
     fn describe_apply(&self, job: &Job, now: i64) -> String {
         let origin: Option<ShortId> = job.from.map(|(o, _)| o);
         let from = origin.map(|o| self.folder.replica.name_of(o)).unwrap_or_else(|| "conflict".into());
-        let what = match job.target.kind {
-            FileKind::Tombstone => "deleted",
-            FileKind::Dir => "dir",
-            FileKind::Symlink => "symlink",
-            FileKind::File if job.base.is_absent() => "added",
-            FileKind::File => "modified",
-        };
+        let what = apply_label(job);
         let mut s = format!("← {what:<9} {}", job.path);
         if job.publish {
             s.push_str("  (conflict resolved");
@@ -1167,6 +1194,42 @@ impl FolderActor {
 
     // ---- housekeeping ----
 
+    /// Tell the hub how the folder is doing.
+    fn update_status(&mut self) {
+        self.next_status = Instant::now() + STATUS_EVERY;
+        let idx = self.scanner.index();
+        let pending = idx.pending_count().unwrap_or(0);
+        let busy = pending > 0 || !self.inflight.is_empty();
+        let s = &mut self.status;
+        s.state = if busy { FolderState::Syncing } else { FolderState::UpToDate };
+        s.pending = pending;
+        s.held = self
+            .held
+            .iter()
+            .filter(|h| !h.allowed)
+            .map(|h| HeldDir { path: h.path.clone(), files: h.files, bytes: h.bytes })
+            .collect();
+        s.conflicts = idx.conflict_copies().unwrap_or_default();
+        s.collisions = idx.collisions().unwrap_or_default();
+        s.diverged = wormdrive_sync::gitapply::kept_refs(idx, &self.ctx.root)
+            .into_iter()
+            .map(|(repo, refs)| Diverged { repo: if repo.is_empty() { ".".into() } else { repo }, refs })
+            .collect();
+        self.hub.set_folder(s.clone());
+        // While busy, look again without waiting for an event.
+        self.status_due = busy;
+    }
+
+    fn note_recent(&mut self, path: &str, what: &str, from: Option<String>) {
+        if wormdrive_git::is_git_path(path) {
+            return;
+        }
+        let r = &mut self.status.recent;
+        r.retain(|x| x.path != path);
+        r.insert(0, Recent { path: path.into(), what: what.into(), from, at_ms: now_ns() / 1_000_000 });
+        r.truncate(RECENT);
+    }
+
     /// Persist transfer counters for `worm status`.
     fn save_stats(&mut self) {
         let served = self.ctx.served.load(Ordering::Relaxed);
@@ -1194,6 +1257,7 @@ impl FolderActor {
         for p in &clear {
             self.log.line(&format!("{}: {p}: no longer collides; syncing it", self.label));
         }
+        self.status_due = true;
     }
 
     fn expire_trash(&mut self) {
@@ -1215,6 +1279,16 @@ impl FolderActor {
 
 fn needs_content(j: &Job) -> bool {
     (j.write && j.target.kind == FileKind::File) || j.copies.iter().any(|c| c.record.kind == FileKind::File)
+}
+
+fn apply_label(job: &Job) -> &'static str {
+    match job.target.kind {
+        FileKind::Tombstone => "deleted",
+        FileKind::Dir => "dir",
+        FileKind::Symlink => "symlink",
+        FileKind::File if job.base.is_absent() => "added",
+        FileKind::File => "modified",
+    }
 }
 
 fn change_label(k: ChangeKind) -> &'static str {

@@ -99,6 +99,8 @@ pub struct PeerStats {
     pub best_rtt: Option<Duration>,
     /// Remote address of the path in use, when known.
     pub path: String,
+    /// How it's reached: "lan", "tailnet", "direct" or "relay", and the address.
+    pub route: Option<(&'static str, String)>,
     /// Chunk payload bytes received from / sent to this peer on this connection.
     pub chunk_bytes_in: u64,
     pub chunk_bytes_out: u64,
@@ -791,8 +793,12 @@ async fn run_session(
     // Register, resolving duplicate connections.
     let (tx, mut rx) = mpsc::unbounded_channel::<Control>();
     let generation = inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
-    let stats =
-        Arc::new(Mutex::new(PeerStats { name: name.clone(), path: describe_path(&conn), ..PeerStats::default() }));
+    let stats = Arc::new(Mutex::new(PeerStats {
+        name: name.clone(),
+        path: describe_path(&conn),
+        route: route(&conn),
+        ..PeerStats::default()
+    }));
     let replaced = {
         let mut peers = inner.peers.lock().expect("peers lock");
         // Two live connections from the same peer instance: simultaneous dials, so
@@ -885,6 +891,7 @@ async fn run_session(
                     s.best_rtt = Some(rtt);
                     s.clock_offset_ns = Some((sent_ns + now) / 2 - remote_ns);
                 }
+                s.route = route(&conn);
                 let path = describe_path(&conn);
                 if path != s.path {
                     if debug() {
@@ -935,6 +942,35 @@ fn describe_path(conn: &Connection) -> String {
         }
     }
     out.join(", ")
+}
+
+/// What kind of path is in use, and its address.
+fn route(conn: &Connection) -> Option<(&'static str, String)> {
+    let paths = conn.paths();
+    let p = paths.iter().find(|p| p.is_selected())?;
+    Some(match p.remote_addr() {
+        iroh::TransportAddr::Relay(url) => ("relay", url.to_string()),
+        iroh::TransportAddr::Ip(a) => {
+            let ip = a.ip().to_canonical();
+            let kind = if tailscale::Tailnet::is_tailnet_ip(&ip) {
+                "tailnet"
+            } else if is_local(&ip) {
+                "lan"
+            } else {
+                "direct"
+            };
+            (kind, SocketAddr::new(ip, a.port()).to_string())
+        }
+        other => ("direct", format!("{other:?}")),
+    })
+}
+
+/// An address on this machine or its local network.
+fn is_local(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local(),
+        IpAddr::V6(v) => v.is_loopback() || v.is_unique_local() || v.is_unicast_link_local(),
+    }
 }
 
 async fn serve_chunks(

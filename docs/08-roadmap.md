@@ -98,9 +98,19 @@ Each milestone ends with something runnable and measurable.
     - The commit → applied latencies above were measured on an earlier M6 build.
 
 ### M7 — Daily-driver polish
-- Status/tray app (macOS menu bar first), notifications (conflicts, big-dir guard)
-- `worm peers` (connection paths), recovery from a blind peer with the kit, a VPS blind peer with a self-hosted relay, a shorter stall when the network changes
-- launchd / systemd user service install
+- Menu bar app (macOS), notifications (conflicts, big-dir guard), an installer
+- launchd / systemd user service, `worm start` / `stop` / `restart`
+- `worm peers` (connection paths)
+- **Status (2026-12-03): done** ([09](09-app-and-service.md)).
+  - Tests: `wormdrived/tests/control.rs` (reload on a new folder, alerts, a requested stop, a missing folder that comes back, exit status when killed), on macOS and Linux. By hand, with isolated instances: the service on launchd and systemd (killed → back within 7 s; stopped → stays stopped), install, update and uninstall, and the app's buttons.
+  - A lock file that holds back changes to a repository for 10 s is now logged (open since M6).
+  - Not tested: notifications being delivered (only that macOS asks for permission), starting at login (a real logout), `notify-send`, and the Files & Folders prompt for a folder in Documents.
+
+### M8 — Networking follow-ups
+- Recovery from a blind peer with only the kit, a VPS blind peer with a self-hosted relay, a shorter stall when the network changes
+- Keys in the OS keychain
+- LAN addresses and mDNS from the signed app (macOS Local Network privacy)
+- A notarized download (needs a Developer ID)
 
 ### Later
 - **Windows** (ReadDirectoryChangesW, case-insensitive FS, symlink limits) and **WSL** (inotify doesn't see Windows-side changes under `/mnt/c`)

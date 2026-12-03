@@ -293,3 +293,30 @@ fn write_atomic(abs: &Path, data: &[u8], tmp_dir: &Path) -> io::Result<()> {
     }
     res
 }
+
+/// Repositories with refs kept from the other side of a conflict (docs/07,
+/// "Conflicts"): the repository (`""` for the folder root) and the refs.
+pub fn kept_refs(idx: &wormdrive_index::Index, root: &std::path::Path) -> Vec<(String, Vec<String>)> {
+    let conflict = format!("refs/{}", wormdrive_git::CONFLICT_REFS);
+    let mut out = Vec::new();
+    for gd in idx.git_dirs().unwrap_or_default() {
+        let mut kept: Vec<String> = idx
+            .files_under(&format!("{gd}/{conflict}"))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.kind == FileKind::File)
+            .map(|r| r.path[gd.len() + 1..].to_string())
+            .collect();
+        if let Ok(b) = std::fs::read(root.join(&gd).join("packed-refs")) {
+            let prefix = format!("{conflict}/");
+            kept.extend(wormdrive_git::packed_refs(&b).into_keys().filter(|n| n.starts_with(&prefix)));
+        }
+        kept.sort();
+        kept.dedup();
+        if !kept.is_empty() {
+            out.push((gd.strip_suffix(".git").unwrap_or(&gd).trim_end_matches('/').to_string(), kept));
+        }
+    }
+    out.sort();
+    out
+}
