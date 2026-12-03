@@ -23,6 +23,7 @@ struct Record {
     chunks: Vec<(ChunkId, u32)>,// ids + lengths, in order
     symlink_target: Option<String>,
     batch: Option<BatchId>,     // groups records that must be applied together (bursts, .git, see 07)
+    batch_end: Option<Frontier>,// on a batch's last record: the author's frontier then (what it may depend on)
 }
 ```
 

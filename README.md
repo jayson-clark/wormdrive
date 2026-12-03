@@ -4,7 +4,7 @@ Fast, end-to-end encrypted, peer-to-peer file sync built for developers.
 
 Work in a synced directory on any of your machines and the changes show up on the others in well under a second. Build output, dependency folders and other regenerable junk never sync. Things git deliberately leaves out but you still want everywhere (`.env`, local config, uncommitted work, even your `.git` state) do.
 
-> Status: milestones M0–M5 done: ignore engine, scanner, local index, live watching, sync over iroh, efficient transfer (local dedup and clones, parallel multi-peer fetching, small changes inline), security (records encrypted and signed, pairing with a one-time code, a recovery kit), and blind peers: an always-on machine that stores and forwards your folders without their keys. Network modes `default` / `tailnet-only` / `lan-only`, Tailscale integration, and device removal with key rotation. `.git` syncs file by file until git-aware sync (M6). See [`docs/`](docs/README.md) and the [roadmap](docs/08-roadmap.md).
+> Status: milestones M0–M6 done: ignore engine, scanner, local index, live watching, sync over iroh, efficient transfer (local dedup and clones, parallel multi-peer fetching, small changes inline), security (records encrypted and signed, pairing with a one-time code, a recovery kit), and blind peers: an always-on machine that stores and forwards your folders without their keys. Network modes `default` / `tailnet-only` / `lan-only`, Tailscale integration, and device removal with key rotation. Git repositories sync as a unit: a repo's changes are published once git is done, applied in order under `index.lock`, and diverged history keeps both sides (`refs/wormdrive/conflicts/…`). See [`docs/`](docs/README.md) and the [roadmap](docs/08-roadmap.md).
 
 Sync a folder between two machines:
 
@@ -28,7 +28,7 @@ Day to day:
 worm restore <path> [--at 2h] [--list]       # bring back what sync replaced or deleted (30 days)
 worm ignore <path>                           # add to .wormignore
 worm allow <dir>                             # sync a dir the big-directory guard held back
-worm folder create <dir> --git ignore        # don't sync .git (safer until M6)
+worm folder create <dir> --git ignore        # don't sync .git (each machine keeps its own)
 worm recovery-kit                            # back up every folder key under a 24-word phrase
 worm recover <kit>                           # set the kit's folders up on a new device
 worm peer add <name> <id> --addr <host:port> # extra addresses for a paired device

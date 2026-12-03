@@ -1,0 +1,573 @@
+//! Repositories inside a synced folder (docs/07-git.md).
+//!
+//! **Publishing.** Changes under a `.git` directory are scanned as they happen but
+//! not published with everything else. Each event under a repository's `.git`
+//! restarts its quiet window ([`QUIET`]). Once it's over, and no lock file says git
+//! is running, the whole `.git` is rescanned, then `objects/` once more: if that
+//! finds nothing new, every ref in the index points at an object in the index (git
+//! writes objects before the refs that name them, and the second look at the
+//! objects comes after the first look at the refs). The pending changes then go out
+//! as one batch, in apply order ([`Replica::author_git`]). Otherwise the window
+//! starts again.
+//!
+//! A refreshed `index` (what `git status` writes on any machine, with that
+//! machine's stat data) whose entries didn't change isn't published: otherwise two
+//! machines with an editor open would send it back and forth forever.
+//!
+//! **Applying.** A repository's pending records are planned together
+//! ([`Replica::plan_git`]) once all of them can be, staged together, and installed
+//! in order under `.git/index.lock` ([`Applier::install_git`]).
+//!
+//! [`Replica::author_git`]: wormdrive_sync::Replica::author_git
+//! [`Replica::plan_git`]: wormdrive_sync::Replica::plan_git
+//! [`Applier::install_git`]: wormdrive_sync::apply::Applier::install_git
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use wormdrive_core::{FileKind, Record, RelPath};
+use wormdrive_git::{find_lock, git_dir, index_digest, is_our_lock, oid_len, split};
+use wormdrive_index::{LocalState, TransferStats};
+use wormdrive_sync::apply::Staged;
+use wormdrive_sync::gitapply::{loser_key, optional_key};
+use wormdrive_sync::{GitPlan, Job, Outcome};
+
+use super::{Ev, FolderActor, StageFail, StageResult, stage_keyed};
+use crate::guard::under;
+use crate::log::{bytes, ms};
+
+/// A repository publishes once its `.git` has been quiet this long.
+pub const QUIET: Duration = Duration::from_millis(150);
+/// While git holds a lock (or we can't apply yet), look again after this long.
+const BUSY_RETRY: Duration = Duration::from_millis(200);
+/// Content no connected peer had: try again after this long.
+const RETRY: Duration = Duration::from_secs(2);
+/// Say so when a lock file stays this long (a crashed git leaves one behind).
+const STALE_LOCK: Duration = Duration::from_secs(600);
+/// How long a repository waits for objects an incoming batch needs and no connected
+/// device has (often a `gc` on the other side is about to send them in a new pack)
+/// before applying without them.
+const OPTIONAL_PATIENCE: Duration = Duration::from_secs(30);
+/// Plan repositories at most this often while records keep arriving, and at least
+/// this often anyway.
+const PLAN_MIN: Duration = Duration::from_millis(50);
+const PLAN_MAX: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+pub struct GitState {
+    /// `.git` directories (folder paths) with local activity: when it was last seen.
+    dirty: HashMap<String, Instant>,
+    /// Lock files seen: since when, and whether we said so.
+    locked: HashMap<String, (Instant, bool)>,
+    /// Repositories being staged: job id → (`.git` directory, jobs).
+    inflight: HashMap<u64, (String, Vec<Job>)>,
+    /// Don't plan these before then (git was running here).
+    wait_until: HashMap<String, Instant>,
+    /// New records arrived (or a repository published): plan again soon.
+    pub plan_due: bool,
+    last_plan: Option<Instant>,
+    warned_worktrees: HashSet<String>,
+    /// Repositories waiting for objects they're bringing back: since when.
+    optional_since: HashMap<String, Instant>,
+}
+
+impl GitState {
+    pub fn is_inflight(&self, id: u64) -> bool {
+        self.inflight.contains_key(&id)
+    }
+}
+
+/// The `.git` directory a path is in, or is.
+fn git_dir_of(path: &str) -> Option<String> {
+    if let Some((repo, _)) = split(path) {
+        return Some(git_dir(repo));
+    }
+    (path == ".git" || path.ends_with("/.git")).then(|| path.to_string())
+}
+
+fn digest_key(gd: &str) -> String {
+    format!("git_index_digest:{gd}")
+}
+
+impl FolderActor {
+    fn abs(&self, rel: &str) -> std::path::PathBuf {
+        RelPath::new(rel).map(|r| r.to_path(&self.ctx.root)).unwrap_or_else(|_| self.ctx.root.join(rel))
+    }
+
+    /// Activity under these paths: restart their repositories' quiet windows.
+    pub(super) fn git_note<'a>(&mut self, paths: impl Iterator<Item = &'a str>, at: Instant) {
+        for p in paths {
+            if let Some(gd) = git_dir_of(p) {
+                let t = self.git.dirty.entry(gd).or_insert(at);
+                *t = (*t).max(at);
+            }
+        }
+    }
+
+    /// When the next repository is due (to publish, or to try applying again).
+    pub(super) fn git_deadline(&self) -> Option<Instant> {
+        let publish = self.git.dirty.values().map(|t| *t + QUIET).min();
+        let apply = self.git.wait_until.values().min().copied();
+        let plan = (self.git.plan_due).then(|| self.git.last_plan.map(|t| t + PLAN_MIN).unwrap_or_else(Instant::now));
+        [publish, apply, plan].into_iter().flatten().min()
+    }
+
+    /// Remove `index.lock` files we left behind (a crash while applying).
+    pub(super) fn git_startup(&mut self) {
+        let dirs = self.scanner.index().git_dirs().unwrap_or_default();
+        for gd in dirs {
+            let lock = self.abs(&gd).join("index.lock");
+            if is_our_lock(&lock) && std::fs::remove_file(&lock).is_ok() {
+                self.log.line(&format!("{}: removed {} left by an interrupted apply", self.label, lock.display()));
+            }
+        }
+        // Changes scanned but not published before we stopped.
+        let pending = self.scanner.index().git_dirs_local_newer().unwrap_or_default();
+        self.git_note(pending.iter().map(String::as_str), Instant::now());
+    }
+
+    /// Every couple of seconds: repositories with unpublished changes whose quiet
+    /// window was dropped (held by the guard, a failed scan), and planning.
+    pub(super) fn git_housekeeping(&mut self) {
+        let pending = self.scanner.index().git_dirs_local_newer().unwrap_or_default();
+        for gd in pending {
+            self.git.dirty.entry(gd).or_insert_with(Instant::now);
+        }
+        self.git.plan_due = true;
+    }
+
+    /// Publish repositories whose quiet window is over.
+    pub(super) fn git_tick(&mut self) {
+        let now = Instant::now();
+        let due: Vec<String> =
+            self.git.dirty.iter().filter(|(_, t)| now >= **t + QUIET).map(|(gd, _)| gd.clone()).collect();
+        for gd in due {
+            self.git_publish(&gd);
+        }
+    }
+
+    fn git_publish(&mut self, gd: &str) {
+        let label = self.label.clone();
+        if self.held.iter().any(|h| !h.allowed && under(gd, &h.path)) {
+            self.git.dirty.remove(gd); // housekeeping notices once it's released
+            return;
+        }
+        let abs = self.abs(gd);
+        if self.git_locked(gd, &abs) {
+            return;
+        }
+        match self.git_stable(gd) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.git.dirty.insert(gd.to_string(), Instant::now());
+                return;
+            }
+            Err(e) => {
+                self.log.line(&format!("{label}: scanning {gd} failed: {e}"));
+                self.git.dirty.remove(gd);
+                return;
+            }
+        }
+        if self.git_locked(gd, &abs) {
+            return;
+        }
+        self.git.dirty.remove(gd);
+        self.git_skip_refresh(gd);
+        let envs = match self.folder.replica.author_git(self.scanner.index_mut(), gd) {
+            Ok(e) => e,
+            Err(e) => return self.log.line(&format!("{label}: publishing {gd} failed: {e}")),
+        };
+        if envs.is_empty() {
+            return;
+        }
+        self.git_remember_index(gd);
+        if !self.git.warned_worktrees.contains(gd) {
+            let bad = wormdrive_git::misplaced_worktrees(&abs);
+            if !bad.is_empty() {
+                self.git.warned_worktrees.insert(gd.to_string());
+                self.log.line(&format!(
+                    "{label}: {gd} has worktrees at {}, which don't exist here. Worktrees only work when the folder \
+                     is at the same path on every device",
+                    bad.join(", ")
+                ));
+            }
+        }
+        let n = envs.len();
+        self.send_published(&envs);
+        self.git.plan_due = true;
+        self.log.line(&format!("{label}: → git {}: {n} change{}, one batch", repo_name(gd), plural(n)));
+    }
+
+    /// Is git running in this repository (a lock file)? Restarts the quiet window
+    /// if so, and says so if the lock stays.
+    fn git_locked(&mut self, gd: &str, abs: &std::path::Path) -> bool {
+        let Some(lock) = find_lock(abs) else {
+            self.git.locked.remove(gd);
+            return false;
+        };
+        if is_our_lock(&lock) {
+            // Can't be in use: we apply on this thread.
+            let _ = std::fs::remove_file(&lock);
+            return self.git_locked(gd, abs);
+        }
+        let now = Instant::now();
+        self.git.dirty.insert(gd.to_string(), now);
+        let e = self.git.locked.entry(gd.to_string()).or_insert((now, false));
+        if !e.1 && now.duration_since(e.0) >= STALE_LOCK {
+            e.1 = true;
+            self.log.line(&format!(
+                "{}: {} has been there for {} minutes; {} isn't syncing until it's gone. If no git command is \
+                 running there, remove it",
+                self.label,
+                lock.display(),
+                STALE_LOCK.as_secs() / 60,
+                repo_name(gd)
+            ));
+        }
+        true
+    }
+
+    /// Rescan the whole `.git`, then `objects/` again. True if neither found
+    /// anything the index didn't already have.
+    fn git_stable(&mut self, gd: &str) -> Result<bool, String> {
+        let rel = RelPath::new(gd).map_err(|e| e.to_string())?;
+        let first = self.scanner.scan(&[], std::slice::from_ref(&rel)).map_err(|e| e.to_string())?;
+        let mut found = first.changes;
+        let mut quiet = found.is_empty() && first.deferred.is_empty();
+        let objects = rel.join("objects").map_err(|e| e.to_string())?;
+        if quiet && objects.to_path(&self.ctx.root).is_dir() {
+            let second = self.scanner.scan(&[], &[objects]).map_err(|e| e.to_string())?;
+            quiet = second.changes.is_empty() && second.deferred.is_empty();
+            found = second.changes;
+        }
+        if self.verbose && !found.is_empty() {
+            let list: Vec<String> = found.iter().take(5).map(|c| format!("{:?} {}", c.kind, c.path)).collect();
+            self.log.line(&format!("{}: {gd} not settled yet: {}", self.label, list.join(", ")));
+        }
+        Ok(quiet)
+    }
+
+    /// An `index` rewritten with new stat data but the same entries: take the new
+    /// stat as ours without publishing it.
+    fn git_skip_refresh(&mut self, gd: &str) {
+        let path = format!("{gd}/index");
+        let idx = self.scanner.index();
+        let Ok(Some(row)) = idx.get_file(&path) else { return };
+        if row.local_state != LocalState::LocalNewer || row.kind != FileKind::File {
+            return;
+        }
+        let Ok(Some(known)) = idx.meta(&digest_key(gd)) else { return };
+        let abs = self.abs(gd);
+        let Ok(data) = std::fs::read(abs.join("index")) else { return };
+        if index_digest(&data, oid_len(&abs)).is_some_and(|d| d[..] == known[..]) {
+            let _ = self.scanner.index_mut().write(|w| w.set_local_state(&path, LocalState::InSync));
+            if self.verbose {
+                self.log.line(&format!("{}: {path}: refreshed by git, entries unchanged; not publishing", self.label));
+            }
+        }
+    }
+
+    /// Remember what the `index` on disk says (after publishing or applying it).
+    fn git_remember_index(&mut self, gd: &str) {
+        let abs = self.abs(gd);
+        let Ok(data) = std::fs::read(abs.join("index")) else { return };
+        if let Some(d) = index_digest(&data, oid_len(&abs)) {
+            let _ = self.scanner.index().set_meta(&digest_key(gd), &d);
+        }
+    }
+
+    /// Plan repositories with pending changes and start the ones that are ready.
+    pub(super) fn git_pump(&mut self) {
+        let now = Instant::now();
+        let since = self.git.last_plan.map(|t| now.duration_since(t)).unwrap_or(Duration::MAX);
+        if since < PLAN_MIN || (!self.git.plan_due && since < PLAN_MAX) {
+            return;
+        }
+        self.git.plan_due = false;
+        self.git.last_plan = Some(now);
+        self.git.wait_until.retain(|_, t| *t > now);
+        let Ok(dirs) = self.scanner.index().git_dirs_pending() else { return };
+        let busy: HashSet<String> = self.git.inflight.values().map(|(gd, _)| gd.clone()).collect();
+        for gd in dirs {
+            if busy.contains(&gd)
+                || self.git.dirty.contains_key(&gd)
+                || self.git.wait_until.contains_key(&gd)
+                || self.held.iter().any(|h| !h.allowed && under(&gd, &h.path))
+            {
+                continue;
+            }
+            if find_lock(&self.abs(&gd)).is_some() {
+                self.git.wait_until.insert(gd, now + BUSY_RETRY);
+                continue;
+            }
+            let head = std::fs::read_to_string(self.abs(&gd).join("HEAD")).ok();
+            match self.folder.replica.plan_git(self.scanner.index_mut(), &gd, head.as_deref()) {
+                Ok(GitPlan::Ready(jobs)) => {
+                    let jobs = self.drop_present_objects(&gd, jobs);
+                    self.git_start(gd, jobs)
+                }
+                Ok(GitPlan::Wait(why)) => {
+                    if self.verbose {
+                        self.log.line(&format!("{}: {gd}: not applying yet: {why}", self.label));
+                    }
+                }
+                Ok(GitPlan::Nothing) => {}
+                Err(e) => self.log.line(&format!("{}: planning {gd} failed: {e}", self.label)),
+            }
+        }
+    }
+
+    /// Loose objects the plan would bring back (deleted here, and another device may
+    /// still need them) that git can read here anyway: usually our own `gc` moved
+    /// them into a pack. Those needn't be fetched or waited for.
+    fn drop_present_objects(&self, gd: &str, mut jobs: Vec<Job>) -> Vec<Job> {
+        let mut by_dir: HashMap<&str, Vec<String>> = HashMap::new();
+        for j in jobs.iter().filter(|j| j.optional) {
+            if let Some((_, inner)) = wormdrive_git::split(&j.path)
+                && let Some((prefix, oid)) = wormdrive_git::loose_object(inner)
+            {
+                by_dir.entry(prefix).or_default().push(oid);
+            }
+        }
+        if by_dir.is_empty() {
+            return jobs;
+        }
+        let mut present: HashSet<String> = HashSet::new();
+        for (prefix, oids) in by_dir {
+            let Some(missing) = wormdrive_git::missing_objects(&self.abs(gd).join(prefix), &oids) else {
+                continue;
+            };
+            present.extend(oids.into_iter().filter(|o| !missing.contains(o)).map(|o| format!("{prefix}{o}")));
+        }
+        jobs.retain(|j| {
+            !(j.optional
+                && wormdrive_git::split(&j.path)
+                    .and_then(|(_, inner)| wormdrive_git::loose_object(inner))
+                    .is_some_and(|(prefix, oid)| present.contains(&format!("{prefix}{oid}"))))
+        });
+        jobs
+    }
+
+    /// Stage everything a repository's jobs need: targets, conflict refs, and
+    /// losing versions to merge.
+    fn git_start(&mut self, gd: String, jobs: Vec<Job>) {
+        let mut files: Vec<(String, Record)> = Vec::new();
+        for j in &jobs {
+            if j.write && j.target.kind == FileKind::File {
+                let key = if j.optional { optional_key(&j.path) } else { j.path.clone() };
+                files.push((key, j.target.clone()));
+            }
+            for c in &j.copies {
+                if c.record.kind == FileKind::File {
+                    files.push((c.record.path.clone(), c.record.clone()));
+                }
+            }
+            for (i, l) in j.losers.iter().enumerate() {
+                if l.kind == FileKind::File {
+                    files.push((loser_key(&j.path, i), l.clone()));
+                }
+            }
+        }
+        self.next_job += 1;
+        let id = self.next_job;
+        let origin = jobs.iter().find_map(|j| j.from).and_then(|(o, _)| self.folder.replica.device_of(o));
+        self.git.inflight.insert(id, (gd, jobs));
+        if files.is_empty() {
+            return self.git_staged(id, Ok((HashMap::new(), Vec::new(), TransferStats::default())));
+        }
+        let ctx = self.ctx.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let result = stage_keyed(&ctx, files, origin).await;
+            let _ = tx.send(Ev::Staged { id, result });
+        });
+    }
+
+    /// Does the repository have, with what's staged, every object these jobs' refs,
+    /// reflogs and index name?
+    fn git_connected(&self, gd: &str, jobs: &[Job], staged: &HashMap<String, Staged>) -> bool {
+        let mut by_module: HashMap<&str, Vec<(&str, &Path)>> = HashMap::new();
+        let mut add = |path, key: &str| {
+            if let (Some((_, inner)), Some(s)) = (wormdrive_git::split(path), staged.get(key)) {
+                let (module, inner) = wormdrive_git::split_modules(inner);
+                by_module.entry(module).or_default().push((inner, s.tmp.as_path()));
+            }
+        };
+        for j in jobs {
+            add(&j.path, &if j.optional { optional_key(&j.path) } else { j.path.clone() });
+            for c in &j.copies {
+                add(&c.record.path, &c.record.path);
+            }
+        }
+        by_module.iter().all(|(module, files)| wormdrive_git::connected(&self.abs(gd).join(module), files))
+    }
+
+    /// A repository's content is staged: install it.
+    pub(super) fn git_staged(&mut self, id: u64, result: StageResult) {
+        let Some((gd, jobs)) = self.git.inflight.remove(&id) else { return };
+        let started = Instant::now();
+        let (staged, created, stats) = match result {
+            Ok(r) => r,
+            Err(StageFail::Unavailable(why)) | Err(StageFail::Io(why)) => {
+                if self.verbose {
+                    self.log.line(&format!("{}: can't get {gd}'s changes yet: {why}", self.label));
+                }
+                drop(jobs);
+                self.git.wait_until.insert(gd, Instant::now() + RETRY);
+                return;
+            }
+        };
+        // Objects being brought back that couldn't be had. If what's applied needs any
+        // of them, wait a while (and plan again, picking up whatever else arrived)
+        // before going without.
+        let missing =
+            jobs.iter().filter(|j| j.optional && j.write && !staged.contains_key(&optional_key(&j.path))).count();
+        if missing > 0 && !self.git_connected(&gd, &jobs, &staged) {
+            let since = *self.git.optional_since.entry(gd.clone()).or_insert_with(Instant::now);
+            if since.elapsed() < OPTIONAL_PATIENCE {
+                if self.verbose {
+                    let some: Vec<String> = jobs
+                        .iter()
+                        .filter(|j| j.optional && j.write && !staged.contains_key(&optional_key(&j.path)))
+                        .take(3)
+                        .map(|j| format!("{} {:?}", j.path, j.target.version))
+                        .collect();
+                    self.log.line(&format!(
+                        "{}: {gd}: {missing} object(s) it may need aren't here yet ({}); waiting",
+                        self.label,
+                        some.join(", ")
+                    ));
+                }
+                drop(staged);
+                self.git.wait_until.insert(gd, Instant::now() + BUSY_RETRY);
+                return;
+            }
+            self.log.line(&format!(
+                "{}: {gd}: applying without {missing} object(s) no device has as a file any more",
+                self.label
+            ));
+        }
+        self.git.optional_since.remove(&gd);
+        let replica = &self.folder.replica;
+        let names = |s| replica.name_of(s);
+        let res = self.applier.install_git(self.scanner.index(), &gd, jobs, staged, created, &names);
+        self.record_trash();
+        if let Some(why) = &res.busy {
+            self.git.wait_until.insert(gd.clone(), Instant::now() + BUSY_RETRY);
+            if self.verbose {
+                self.log.line(&format!("{}: {gd}: git is busy ({why}); applying in a moment", self.label));
+            }
+        }
+        let mut stale = Vec::new();
+        let mut done = 0usize;
+        let mut index_done = false;
+        let mut from: Option<String> = None;
+        let mut kept: Vec<(String, String)> = res.kept.clone();
+        let mut latest_ns = 0i64;
+        for o in &res.outcomes {
+            match o {
+                Outcome::Stale { job } => {
+                    stale.push(job.path.clone());
+                    stale.extend(job.copies.iter().map(|c| c.record.path.clone()));
+                }
+                Outcome::Done { job, .. } => {
+                    if job.write || !job.copies.is_empty() {
+                        done += 1;
+                    }
+                    index_done |= job.path == format!("{gd}/index");
+                    if from.is_none() {
+                        from = job.from.map(|(o, _)| self.folder.replica.name_of(o));
+                    }
+                    latest_ns = latest_ns.max(job.target.committed_ns);
+                    for c in &job.copies {
+                        kept.push((job.path.clone(), c.record.path.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let conflict = res.outcomes.iter().any(|o| matches!(o, Outcome::Done { job, .. } if job.publish));
+        if done > 0 {
+            self.transfer.add(&TransferStats { fetched: 0, ..stats });
+            let mut line = format!(
+                "{}: ← git {}: {done} change{} {} ({} fetched, installed in {})",
+                self.label,
+                repo_name(&gd),
+                plural(done),
+                if conflict {
+                    "(diverged: merged)".to_string()
+                } else {
+                    format!("from {}", from.as_deref().unwrap_or("?"))
+                },
+                bytes(stats.fetched),
+                ms(started.elapsed()),
+            );
+            if !conflict && let Some(lat) = self.git_latency(&res.outcomes, latest_ns) {
+                line.push_str(&format!("  commit → apply {lat:.0} ms"));
+            }
+            self.log.line(&line);
+        }
+        for (lost, at) in &kept {
+            self.log_kept(&gd, lost, at);
+        }
+        // Jobs that couldn't be installed are planned again (`wait_until`), not on the
+        // folder-wide retry timer.
+        let unavailable = res.outcomes.iter().any(|o| matches!(o, Outcome::Unavailable { job } if !job.optional));
+        if unavailable && res.busy.is_none() {
+            self.git.wait_until.insert(gd.clone(), Instant::now() + BUSY_RETRY);
+        }
+        let outcomes = res.outcomes.into_iter().filter(|o| !matches!(o, Outcome::Unavailable { .. })).collect();
+        self.commit(outcomes);
+        if index_done {
+            self.git_remember_index(&gd);
+        }
+        if !stale.is_empty() {
+            self.rescan(&stale);
+        }
+        if !res.derived.is_empty() {
+            self.rescan(&res.derived);
+        }
+        self.git.plan_due = true;
+    }
+
+    /// Time from the author publishing the batch to it being applied here, when the
+    /// author's clock offset is known.
+    fn git_latency(&self, outcomes: &[Outcome], committed_ns: i64) -> Option<f64> {
+        let job = outcomes.iter().find_map(|o| match o {
+            Outcome::Done { job, .. } => job.from.map(|_| job),
+            _ => None,
+        })?;
+        let (o, _) = job.from?;
+        let peer = self.folder.replica.device_of(o)?;
+        let off = self.net.peer_stats(&peer).and_then(|s| s.clock_offset_ns)?;
+        let lat = wormdrive_core::now_ns() - (committed_ns + off);
+        (0..60_000_000_000).contains(&lat).then(|| lat as f64 / 1e6)
+    }
+
+    /// The notice for a ref whose losing value was kept (docs/07, "Conflicts").
+    fn log_kept(&self, gd: &str, lost: &str, at: &str) {
+        let short = |p: &str| p.split_once("/refs/").map(|(_, r)| r.to_string()).unwrap_or_else(|| p.to_string());
+        let (lost, at) = (short(lost), short(at));
+        let merge = at.strip_prefix(&format!("{}/", wormdrive_git::CONFLICT_REFS)).map(|_| at.clone());
+        self.log.line(&format!(
+            "{}: {} had diverging git history. The other side of {lost} is kept as refs/{at}. Merge or rebase it \
+             when ready: git merge {}",
+            self.label,
+            repo_name(gd),
+            merge.as_deref().unwrap_or(&at)
+        ));
+    }
+}
+
+/// How a repository is named in the log: its root in the folder.
+fn repo_name(gd: &str) -> &str {
+    match gd.strip_suffix("/.git") {
+        Some(r) => r,
+        None => ".",
+    }
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}

@@ -183,6 +183,10 @@ fn git_dir_follows_its_own_rules() {
     write(t.path(), ".git/refs/heads/main.lock", "");
     write(t.path(), ".git/objects/pack/tmp_pack_x", "");
     write(t.path(), ".git/gc.pid", "");
+    write(t.path(), ".git/objects/pack/.tmp-123-pack-ab.pack", "");
+    write(t.path(), ".git/objects/ab/tmp_obj_x", "");
+    write(t.path(), ".git/objects/ab/cdef", "");
+    write(t.path(), ".git/objects/info/commit-graphs/tmp_graph_x", "");
     let e = engine(t.path());
     assert!(!ignored(&e, ".git"), "user rules don't apply to .git");
     assert!(!ignored(&e, ".git/HEAD"));
@@ -190,6 +194,10 @@ fn git_dir_follows_its_own_rules() {
     assert!(ignored(&e, ".git/refs/heads/main.lock"));
     assert!(ignored(&e, ".git/objects/pack/tmp_pack_x"));
     assert!(ignored(&e, ".git/gc.pid"));
+    assert!(ignored(&e, ".git/objects/pack/.tmp-123-pack-ab.pack"));
+    assert!(ignored(&e, ".git/objects/ab/tmp_obj_x"));
+    assert!(!ignored(&e, ".git/objects/ab/cdef"));
+    assert!(ignored(&e, ".git/objects/info/commit-graphs/tmp_graph_x"));
     assert_eq!(check(&e, ".git/HEAD").decision.source, Source::GitInternal);
 
     let e = IgnoreEngine::new(t.path(), IgnoreConfig { git_mode: GitMode::Ignore, ..IgnoreConfig::hermetic() });

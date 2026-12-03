@@ -17,7 +17,7 @@ use wormdrive_core::{DeviceId, FileKind, FolderId, MemberEntry, Record, ShortId}
 use wormdrive_crypto::{DeviceKey, FolderKeys, sign_member};
 use wormdrive_index::{FileRow, Index, LocalState};
 
-use crate::replica::{Crypto, Job, Outcome, Replica, Written};
+use crate::replica::{Crypto, GitPlan, Job, Outcome, Replica, Written};
 use crate::session::Folder;
 
 /// SplitMix64: small, fast, good enough for test schedules.
@@ -122,11 +122,14 @@ pub struct SimConfig {
     /// Devices occasionally lose their index (and maybe their files) and rejoin
     /// with the same device id, as after a reinstall or a corrupt index.
     pub resets: bool,
+    /// Directories may be named `.git` (and `refs`): what's below one is published
+    /// a batch at a time and applied a repository at a time (docs/07).
+    pub git: bool,
 }
 
 impl Default for SimConfig {
     fn default() -> Self {
-        SimConfig { devices: 3, steps: 600, big_files: false, resets: false }
+        SimConfig { devices: 3, steps: 600, big_files: false, resets: false, git: false }
     }
 }
 
@@ -160,6 +163,7 @@ pub struct Sim {
 }
 
 const DIRS: &[&str] = &["a", "b", "c"];
+const GIT_DIRS: &[&str] = &["a", "b", ".git", "refs"];
 const FILES: &[&str] = &["x", "y", "z", "w"];
 const VOCAB: &[&[u8]] = &[b"alpha", b"beta", b"gamma", b""];
 
@@ -493,7 +497,8 @@ impl Sim {
                 if parent.matches('/').count() >= 2 {
                     return;
                 }
-                let path = Self::join(&parent, self.rng.pick(DIRS).expect("names"));
+                let names = if self.cfg.git { GIT_DIRS } else { DIRS };
+                let path = Self::join(&parent, self.rng.pick(names).expect("names"));
                 if self.devs[d].disk.contains_key(&path) {
                     return;
                 }
@@ -644,7 +649,7 @@ impl Sim {
                 })
                 .map_err(|e| e.to_string())?;
         }
-        let envs = dev.folder.replica.author_local(&mut dev.idx, false).map_err(|e| e.to_string())?;
+        let envs = Self::author_all(dev)?;
         if !envs.is_empty() {
             let desc: Vec<String> = envs
                 .iter()
@@ -658,9 +663,51 @@ impl Sim {
         Ok(())
     }
 
+    /// Publish local changes: everything outside `.git`, then each repository's as
+    /// one batch (the daemon waits for the repository to be quiet; here every scan
+    /// is a quiet moment).
+    fn author_all(dev: &mut Dev) -> Result<Vec<wormdrive_core::Envelope>, String> {
+        let mut envs = dev.folder.replica.author_local(&mut dev.idx, false).map_err(|e| e.to_string())?;
+        for gd in dev.idx.git_dirs_local_newer().map_err(|e| e.to_string())? {
+            envs.extend(dev.folder.replica.author_git(&mut dev.idx, &gd).map_err(|e| e.to_string())?);
+        }
+        Ok(envs)
+    }
+
     // ---- applier ----
 
+    /// Apply repositories whose pending changes are ready, each as a unit, in
+    /// apply order. Returns whether anything moved.
+    fn apply_repos(&mut self, d: usize) -> Result<bool, String> {
+        let mut progress = false;
+        let dirs = self.devs[d].idx.git_dirs_pending().map_err(|e| e.to_string())?;
+        for gd in dirs {
+            let prefix = format!("{gd}/");
+            if self.devs[d].busy.iter().any(|p| p.starts_with(&prefix)) {
+                continue;
+            }
+            let plan = {
+                let dev = &mut self.devs[d];
+                dev.folder.replica.plan_git(&mut dev.idx, &gd, None).map_err(|e| e.to_string())?
+            };
+            let GitPlan::Ready(mut jobs) = plan else { continue };
+            self.note(format!("d{d} applies {gd}: {} job(s)", jobs.len()));
+            let rank = |j: &Job| {
+                let inner = wormdrive_git::split(&j.path).map(|(_, i)| i).unwrap_or(&j.path);
+                wormdrive_git::apply_rank(inner, j.target.kind)
+            };
+            jobs.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.path.cmp(&b.path)));
+            for j in jobs {
+                progress |= self.finish(d, j)?;
+            }
+        }
+        Ok(progress)
+    }
+
     fn start_jobs(&mut self, d: usize) -> Result<(), String> {
+        if self.cfg.git {
+            self.apply_repos(d)?;
+        }
         let dev = &mut self.devs[d];
         let jobs = dev.folder.replica.plan(&mut dev.idx, &dev.busy, 16).map_err(|e| e.to_string())?;
         for j in jobs {
@@ -721,7 +768,7 @@ impl Sim {
         let envs = dev.folder.replica.commit(&mut dev.idx, vec![outcome]).map_err(|e| e.to_string())?;
         let mut out = dev.folder.push(&envs, None);
         // Parent directories created on the way are local changes.
-        let more = dev.folder.replica.author_local(&mut dev.idx, false).map_err(|e| e.to_string())?;
+        let more = Self::author_all(dev)?;
         out.extend(dev.folder.push(&more, None));
         self.enqueue(d, out);
         if stale {
@@ -948,6 +995,9 @@ impl Sim {
                         progress |= self.finish(d, j)?;
                     }
                 }
+                if self.cfg.git {
+                    progress |= self.apply_repos(d)?;
+                }
             }
             let quiet = self.links.values().all(|l| l.q[0].is_empty() && l.q[1].is_empty());
             if !progress && quiet {
@@ -969,6 +1019,33 @@ impl Sim {
                 }
             }
         }
+        // Log entries can be gone for good too (written by a replica that was reset
+        // before anyone else held them). A `.git` record whose batch or whose
+        // author's frontier needs one waits for it, and holds its repository.
+        let mut best: BTreeMap<ShortId, u64> = BTreeMap::new();
+        for dev in &self.devs {
+            for (o, &c) in dev.folder.replica.frontier() {
+                let e = best.entry(*o).or_default();
+                *e = (*e).max(c);
+            }
+        }
+        let needs_lost_entry = |dev: &Dev, o: ShortId, seq: u64| -> bool {
+            if best.get(&o).copied().unwrap_or(0) < seq {
+                return true;
+            }
+            let Some(first) = dev.idx.log_record(o, seq).ok().flatten() else { return true };
+            let mut s = seq;
+            loop {
+                let Some(r) = dev.idx.log_record(o, s).ok().flatten() else { return true };
+                if first.batch.is_none() || r.batch != first.batch {
+                    return false;
+                }
+                if let Some(deps) = &r.batch_end {
+                    return deps.iter().any(|(d, &c)| best.get(d).copied().unwrap_or(0) < c);
+                }
+                s += 1;
+            }
+        };
         let mut lost: BTreeSet<String> = BTreeSet::new();
         let mut waiting: Vec<(usize, String)> = Vec::new();
         for (i, dev) in self.devs.iter().enumerate() {
@@ -983,6 +1060,9 @@ impl Sim {
                     {
                         is_lost = true;
                     }
+                    if wormdrive_git::is_git_path(&path) && needs_lost_entry(dev, o, seq) {
+                        is_lost = true;
+                    }
                 }
                 if is_lost {
                     lost.insert(path);
@@ -994,9 +1074,18 @@ impl Sim {
                 return Err(format!("d{i} has unpublished changes\n{}", self.describe()));
             }
         }
+        // A repository applies as a unit: one lost path holds the rest of it.
+        let lost_repos: BTreeSet<String> =
+            lost.iter().filter_map(|l| wormdrive_git::split(l).map(|(r, _)| wormdrive_git::git_dir(r))).collect();
+        let in_lost_repo =
+            |p: &str| wormdrive_git::split(p).is_some_and(|(r, _)| lost_repos.contains(&wormdrive_git::git_dir(r)));
         // A directory's tombstone waits for its children: fine if one is lost.
         for (i, path) in waiting {
             let prefix = format!("{path}/");
+            if in_lost_repo(&path) {
+                lost.insert(path);
+                continue;
+            }
             if !lost.iter().any(|l| l.starts_with(&prefix)) {
                 return Err(format!("d{i} still has pending path {path}\n{}", self.describe()));
             }
@@ -1004,9 +1093,11 @@ impl Sim {
         }
         self.stats.lost_paths = lost.len() as u64;
         let affected = |p: &str| {
-            lost.iter().any(|l| {
-                p == l || p.strip_prefix(l.as_str()).is_some_and(|r| r.starts_with('/') || r.starts_with(".conflict-"))
-            })
+            in_lost_repo(p)
+                || lost.iter().any(|l| {
+                    p == l
+                        || p.strip_prefix(l.as_str()).is_some_and(|r| r.starts_with('/') || r.starts_with(".conflict-"))
+                })
         };
         let view = |dev: &Dev| -> BTreeMap<String, (NodeKind, bool)> {
             dev.disk.iter().filter(|(p, _)| !affected(p)).map(|(p, n)| (p.clone(), (n.kind.clone(), n.exec))).collect()

@@ -14,8 +14,9 @@ use crate::{DeviceId, Envelope, FolderId, KeyGrant, MemberEntry, Removal, ShortI
 pub const ALPN: &[u8] = b"wormdrive/1";
 /// 2 (M3): `FolderMsg::Inline`. 3 (M4): sealed and signed envelopes, membership.
 /// 4 (M5): advertised addresses, blind peers (live sets, sealed chunks), removals
-/// and key rotation. Peers must speak the same version until v1.0.
-pub const PROTOCOL: u16 = 4;
+/// and key rotation. 5 (M6): `Record::batch_end`, `.git` changes applied a
+/// repository at a time. Peers must speak the same version until v1.0.
+pub const PROTOCOL: u16 = 5;
 
 /// Files up to this size travel inline with the change that announces them
 /// (docs/05, "Small-change fast path").

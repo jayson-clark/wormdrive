@@ -624,6 +624,72 @@ impl Index {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Every row strictly below `dir` with its sync state (tombstones too).
+    pub fn synced_under(&self, dir: &str) -> Result<Vec<(FileRow, SyncState)>> {
+        let sql = format!(
+            "SELECT {FILE_COLUMNS}, {SYNC_COLUMNS} FROM files \
+             WHERE path >= ?1 || '/' AND path < ?1 || '0' ORDER BY path"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        Ok(stmt
+            .query_map([dir], |r| Ok((read_row(r)?, read_sync(r, FILE_COLUMN_COUNT)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// [`Index::local_newer`], for the rows strictly below `dir`.
+    pub fn local_newer_under(&self, dir: &str) -> Result<Vec<(FileRow, SyncState)>> {
+        let sql = format!(
+            "SELECT {FILE_COLUMNS}, {SYNC_COLUMNS} FROM files \
+             WHERE local_state = 1 AND path >= ?1 || '/' AND path < ?1 || '0' ORDER BY path"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        Ok(stmt
+            .query_map([dir], |r| Ok((read_row(r)?, read_sync(r, FILE_COLUMN_COUNT)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn has_local_newer_under(&self, dir: &str) -> Result<bool> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT 1 FROM files WHERE local_state = 1 AND path >= ?1 || '/' AND path < ?1 || '0' LIMIT 1",
+        )?;
+        Ok(stmt.exists([dir])?)
+    }
+
+    /// `.git` directories with something below them changed locally and not yet
+    /// published (docs/07, "Publishing changes").
+    pub fn git_dirs_local_newer(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT DISTINCT substr(path, 1, instr('/' || path, '/.git/') + 3) FROM files \
+             WHERE local_state = 1 AND instr('/' || path, '/.git/') > 0",
+        )?;
+        Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// `.git` directories with remote records waiting below them.
+    pub fn git_dirs_pending(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT DISTINCT substr(path, 1, instr('/' || path, '/.git/') + 3) FROM pending \
+             WHERE instr('/' || path, '/.git/') > 0",
+        )?;
+        Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Paths strictly below `dir` with remote records waiting, in path order.
+    pub fn pending_under(&self, dir: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT DISTINCT path FROM pending WHERE path >= ?1 || '/' AND path < ?1 || '0' ORDER BY path",
+        )?;
+        Ok(stmt.query_map([dir], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Tracked `.git` directories (repository roots).
+    pub fn git_dirs(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT path FROM files WHERE kind = 1 AND local_state != 3 AND (path = '.git' OR path LIKE '%/.git')",
+        )?;
+        Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn has_local_newer(&self) -> Result<bool> {
         Ok(self.conn.prepare_cached("SELECT 1 FROM files WHERE local_state = 1 LIMIT 1")?.exists([])?)
     }

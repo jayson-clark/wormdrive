@@ -64,6 +64,13 @@ pub struct Job {
     pub copies: Vec<Copy>,
     /// The log entry `target` came from, when applied as-is.
     pub from: Option<LogKey>,
+    /// Inside `.git`: losing versions whose content is merged rather than copied
+    /// (a `packed-refs` or reflog), or a deletion of a ref that lost to an edit
+    /// (its value may live on in `packed-refs`). See docs/07, "Conflicts".
+    pub losers: Vec<Record>,
+    /// Inside `.git`: an object brought back for a batch that may need it. Best
+    /// effort: if its content can't be had, the rest applies without it.
+    pub optional: bool,
 }
 
 /// A path the driver wrote, with its stat afterwards (echo suppression: the scanner
@@ -328,14 +335,42 @@ impl Replica {
         hold: &dyn Fn(&str) -> bool,
     ) -> Result<Vec<Envelope>, Error> {
         let mut rows = idx.local_newer()?;
-        rows.retain(|(r, _)| !hold(&r.path));
+        // `.git` changes are published by [`Replica::author_git`], once the
+        // repository is quiet.
+        rows.retain(|(r, _)| !hold(&r.path) && !wormdrive_git::is_git_path(&r.path));
+        let batch = burst.then(|| self.now_batch());
+        self.author_rows(idx, rows, batch, None)
+    }
+
+    /// Publish the local changes inside one repository's `.git` directory (a folder
+    /// path, e.g. `src/app/.git`) as one batch, in the order a receiver applies them
+    /// (docs/07, "Publishing changes"): objects before the refs that point at them,
+    /// `index` last, deletions after everything. The last record carries our
+    /// frontier: the receiver applies the batch only once it holds all of that too.
+    pub fn author_git(&mut self, idx: &mut Index, git_dir: &str) -> Result<Vec<Envelope>, Error> {
+        let mut rows = idx.local_newer_under(git_dir)?;
+        rows.sort_by(|(a, _), (b, _)| {
+            let rank = |r: &FileRow| {
+                let inner = wormdrive_git::split(&r.path).map(|(_, i)| i).unwrap_or(&r.path);
+                wormdrive_git::apply_rank(inner, r.kind)
+            };
+            rank(a).cmp(&rank(b)).then(a.path.cmp(&b.path))
+        });
+        let batch = Some(self.now_batch());
+        let deps = self.frontier.clone();
+        self.author_rows(idx, rows, batch, Some(deps))
+    }
+
+    fn author_rows(
+        &mut self,
+        idx: &mut Index,
+        rows: Vec<(FileRow, SyncState)>,
+        batch: Option<u64>,
+        deps: Option<Frontier>,
+    ) -> Result<Vec<Envelope>, Error> {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let batch = burst.then(|| {
-            self.next_batch += 1;
-            self.next_batch
-        });
         let now = now_ns();
         let mut records = Vec::with_capacity(rows.len());
         for (row, sync) in rows {
@@ -349,6 +384,11 @@ impl Replica {
                 r.mtime_ns = now; // when it was deleted
             }
             records.push(r);
+        }
+        if batch.is_some()
+            && let Some(last) = records.last_mut()
+        {
+            last.batch_end = Some(deps.unwrap_or_default());
         }
         let tx = idx.tx()?;
         let mut out = Vec::with_capacity(records.len());
@@ -492,7 +532,8 @@ impl Replica {
             let Some(last) = paths.last() else { break };
             after = Some(last.clone());
             for path in paths {
-                if busy.contains(&path) {
+                // `.git` paths are planned a repository at a time (`plan_git`).
+                if busy.contains(&path) || wormdrive_git::is_git_path(&path) {
                     continue;
                 }
                 match self.plan_path(idx, &path, &mut drop)? {
@@ -612,6 +653,8 @@ impl Replica {
                 copies: Vec::new(),
                 from: Some(key),
                 target,
+                losers: Vec::new(),
+                optional: false,
             })));
         }
 
@@ -651,34 +694,79 @@ impl Replica {
                 copies: Vec::new(),
                 from: None,
                 target,
+                losers: Vec::new(),
+                optional: false,
             })));
         }
 
         // A real conflict: the winner keeps the path, each distinct losing content
         // goes to a conflict copy. Deletions lose and leave nothing to copy.
         let mut copies: Vec<Copy> = Vec::new();
+        let mut losers: Vec<Record> = Vec::new();
         let mut seen: Vec<&Record> = Vec::new();
+        let git = wormdrive_git::split(path).map(|(repo, inner)| (repo, inner, wormdrive_git::role(inner)));
         for r in &set {
-            if r.same_content(&winner) || r.kind == FileKind::Tombstone || r.kind == FileKind::Dir {
+            if r.same_content(&winner) || r.kind == FileKind::Dir {
                 continue;
             }
             if seen.iter().any(|s| s.same_content(r)) {
                 continue;
             }
             seen.push(r);
-            if let Some(c) = self.copy_for(idx, path, r)? {
-                copies.push(c);
+            match git {
+                None if r.kind == FileKind::Tombstone => {}
+                None => {
+                    if let Some(c) = self.copy_for(idx, path, r)? {
+                        copies.push(c);
+                    }
+                }
+                // Inside .git (docs/07, "Conflicts"): a losing ref is kept as a
+                // conflict ref; packed-refs and reflogs are merged once their
+                // content is here; anything else just loses (the device that
+                // wrote it keeps it in its trash).
+                Some((repo, inner, wormdrive_git::Role::Ref)) => {
+                    if r.kind == FileKind::Tombstone {
+                        losers.push(r.clone());
+                    } else if let Some(cref) = wormdrive_git::conflict_ref(inner, &self.name_of(r.author)) {
+                        let cpath = format!("{}/{cref}", wormdrive_git::git_dir(repo));
+                        if let Some(c) = self.copy_at(idx, &cpath, r)? {
+                            copies.push(c);
+                        }
+                    }
+                }
+                Some((_, _, wormdrive_git::Role::PackedRefs | wormdrive_git::Role::Reflog)) => {
+                    if r.kind == FileKind::File {
+                        losers.push(r.clone());
+                    }
+                }
+                Some(_) => {}
             }
         }
         let write = !cur.same_content(&winner) || base.is_absent();
         let mut target = winner;
         target.version = merged;
-        Ok(Plan::Job(Box::new(Job { path: path.to_string(), base, target, write, publish: true, copies, from: None })))
+        Ok(Plan::Job(Box::new(Job {
+            path: path.to_string(),
+            base,
+            target,
+            write,
+            publish: true,
+            copies,
+            from: None,
+            losers,
+            optional: false,
+        })))
     }
 
     /// The conflict copy for `loser`, unless an identical one is already there.
     fn copy_for(&self, idx: &Index, path: &str, loser: &Record) -> Result<Option<Copy>, Error> {
         let copy_path = conflict_copy_path(path, &self.name_of(loser.author), loser);
+        self.copy_at(idx, &copy_path, loser)
+    }
+
+    /// `loser`'s content at `copy_path`, unless it's already there.
+    fn copy_at(&self, idx: &Index, copy_path: &str, loser: &Record) -> Result<Option<Copy>, Error> {
+        let copy_path = copy_path.to_string();
         let (row, sync) = match idx.get_synced(&copy_path)? {
             Some((row, sync)) => (Some(row), sync),
             None => (None, SyncState::default()),
@@ -706,11 +794,22 @@ impl Replica {
         target.version = base.version.merged(&other.version);
         let mut copies = Vec::new();
         if other.kind != FileKind::Tombstone
+            && !wormdrive_git::is_git_path(path)
             && let Some(c) = self.copy_for(idx, path, other)?
         {
             copies.push(c);
         }
-        Ok(Job { path: path.to_string(), base, target, write: false, publish: true, copies, from: None })
+        Ok(Job {
+            path: path.to_string(),
+            base,
+            target,
+            write: false,
+            publish: true,
+            copies,
+            from: None,
+            losers: Vec::new(),
+            optional: false,
+        })
     }
 
     /// Record what the driver did. Returns the records this published (resolutions
@@ -731,7 +830,7 @@ impl Replica {
                     if job.publish {
                         let mut r = job.target.clone();
                         r.committed_ns = now_ns();
-                        r.batch = None;
+                        self.stamp_batch(&mut r);
                         let env = self.append(&tx, &mut r)?;
                         ensure_row(&tx, &job.path, &r)?;
                         let s = SyncState {
@@ -758,7 +857,7 @@ impl Replica {
                         let mut r = c.record.clone();
                         r.version = c.base.version.clone();
                         r.committed_ns = now_ns();
-                        r.batch = None;
+                        self.stamp_batch(&mut r);
                         let env = self.append(&tx, &mut r)?;
                         let s = SyncState {
                             version: r.version.clone(),
@@ -797,6 +896,377 @@ impl Replica {
         self.next_batch += 1;
         self.next_batch
     }
+
+    /// A record we publish on our own (a conflict resolution): no batch, unless
+    /// it's inside `.git`, where it's a batch of one that depends on everything we
+    /// hold (it may point at objects we got from anyone).
+    fn stamp_batch(&mut self, r: &mut Record) {
+        if wormdrive_git::is_git_path(&r.path) {
+            r.batch = Some(self.now_batch());
+            r.batch_end = Some(self.frontier.clone());
+        } else {
+            r.batch = None;
+            r.batch_end = None;
+        }
+    }
+
+    /// Plan one repository's pending `.git` changes, all together (docs/07,
+    /// "Applying changes"). `git_dir` is the folder path of its `.git` directory.
+    ///
+    /// Nothing is planned until every pending record there can be applied: its
+    /// whole batch is here, and so is everything its author held when publishing
+    /// it (objects a ref points at may have come from any device). Nor while the
+    /// repository has local changes not yet published: they go out first, and
+    /// conflict. Directories still waiting for their children are left for the
+    /// next round.
+    pub fn plan_git(&mut self, idx: &mut Index, git_dir: &str, head: Option<&str>) -> Result<GitPlan, Error> {
+        let paths = idx.pending_under(git_dir)?;
+        if paths.is_empty() {
+            return Ok(GitPlan::Nothing);
+        }
+        if idx.has_local_newer_under(git_dir)? {
+            return Ok(GitPlan::Wait("unpublished local changes"));
+        }
+        let mut ready: HashMap<(ShortId, u64), bool> = HashMap::new();
+        for path in &paths {
+            for (origin, seq) in idx.pending_for(path)? {
+                if !self.git_ready(idx, origin, seq, &mut ready)? {
+                    return Ok(GitPlan::Wait("waiting for the rest of a batch"));
+                }
+            }
+        }
+        let mut jobs = Vec::new();
+        let mut drop: Vec<(String, LogKey)> = Vec::new();
+        let mut merges: Vec<(String, SyncState)> = Vec::new();
+        for path in paths {
+            match self.plan_path(idx, &path, &mut drop)? {
+                Plan::Nothing | Plan::Wait => {}
+                Plan::Merge(s) => merges.push((path, s)),
+                Plan::Job(j) => jobs.push(*j),
+            }
+        }
+        if !drop.is_empty() || !merges.is_empty() {
+            let tx = idx.tx()?;
+            for (path, (o, s)) in &drop {
+                tx.w().pending_remove(path, *o, *s)?;
+            }
+            for (path, s) in &merges {
+                if tx.get_file(path)?.is_none() {
+                    tombstone_row(&tx, path, None)?;
+                }
+                tx.w().set_sync_state(path, s)?;
+                remove_dominated(&tx, path, &s.version)?;
+            }
+            tx.commit()?;
+        }
+        if jobs.is_empty() {
+            return Ok(GitPlan::Nothing);
+        }
+        // What the authors of the records being applied held when they wrote them.
+        // Each batch is walked once: keys in order, skipping those inside the last
+        // batch walked for that origin.
+        let mut keys: Vec<LogKey> = ready.keys().copied().filter(|k| k.0 != self.my_short).collect();
+        keys.sort();
+        let mut deps: Vec<(ShortId, Option<Frontier>)> = Vec::new();
+        let mut walked_to: HashMap<ShortId, u64> = HashMap::new();
+        for (origin, seq) in keys {
+            if walked_to.get(&origin).is_some_and(|&end| seq <= end) {
+                continue;
+            }
+            let (end, d) = self.batch_deps(idx, origin, seq)?;
+            walked_to.insert(origin, end);
+            if !deps.contains(&(origin, d.clone())) {
+                deps.push((origin, d));
+            }
+        }
+        self.keep_needed_objects(idx, git_dir, &mut jobs, &deps)?;
+        if let Some(head) = head {
+            self.keep_checked_out_branch(idx, git_dir, head, &mut jobs)?;
+        }
+        Ok(GitPlan::Ready(jobs))
+    }
+
+    /// Objects are immutable, so a deletion of one (a pack or loose object that a
+    /// `gc` or `repack` dropped) is never concurrent with an edit here, and would
+    /// always win. But the device that dropped it judged it unreachable from its own
+    /// refs: if this repository has changes it didn't hold (a commit, a branch, a
+    /// reflog entry made meanwhile), they can still need it. Then the deletion
+    /// loses, as an edit beats a delete: the file stays, and is published again.
+    ///
+    /// The other way around too: when a record being applied comes from a device
+    /// that didn't hold an object deletion made here (by our `gc`, or one we
+    /// applied), its refs can name what was deleted. Those objects are brought back
+    /// in the same unit (any file record of an object path has its content, since
+    /// the name is its hash), so the repository waits until they're here.
+    fn keep_needed_objects(
+        &self,
+        idx: &Index,
+        git_dir: &str,
+        jobs: &mut Vec<Job>,
+        deps: &[(ShortId, Option<Frontier>)],
+    ) -> Result<(), Error> {
+        let is_object = |p: &str| {
+            wormdrive_git::split(p).is_some_and(|(_, inner)| wormdrive_git::role(inner) == wormdrive_git::Role::Object)
+        };
+        let covered = |v: &VersionVector, d: &Frontier| v.iter().all(|(r, c)| d.get(&r).copied().unwrap_or(0) >= c);
+        let drops = |j: &Job| {
+            j.target.kind == FileKind::Tombstone
+                && j.base.row.as_ref().is_some_and(|r| r.kind == FileKind::File)
+                && is_object(&j.path)
+        };
+        let local = idx.synced_under(git_dir)?;
+        // Deleted objects an author didn't know were deleted.
+        let planned: HashSet<String> = jobs.iter().map(|j| j.path.clone()).collect();
+        // Each with the frontiers of the authors that may need it: they didn't hold
+        // our deletion, and didn't delete it themselves.
+        let mut wanted: Vec<(&FileRow, &SyncState, Option<Record>, Vec<&Frontier>)> = Vec::new();
+        for (row, sync) in &local {
+            if row.kind != FileKind::Tombstone || planned.contains(&row.path) || !is_object(&row.path) {
+                continue;
+            }
+            let mut need: Vec<&Frontier> = Vec::new();
+            for (author, d) in deps {
+                if let Some(d) = d
+                    && !covered(&sync.version, d)
+                    && !Self::deleted_by(idx, &row.path, &sync.version, *author)?
+                {
+                    need.push(d);
+                }
+            }
+            if need.is_empty() {
+                continue;
+            }
+            // The record that wrote it is usually named by the version...
+            let mut found = None;
+            for (r, c) in sync.version.iter() {
+                if let Some(rec) = idx.log_record(r, c)?
+                    && rec.path == row.path
+                    && rec.kind == FileKind::File
+                {
+                    found = Some(rec);
+                    break;
+                }
+            }
+            wanted.push((row, sync, found, need));
+        }
+        // ...but not when we wrote it and deleted it too (our deletion's dot
+        // replaced our own earlier one): then it's in our log. One pass, newest
+        // first, for all of them.
+        if wanted.iter().any(|(_, _, f, _)| f.is_none()) {
+            let mut missing: HashMap<&str, usize> = HashMap::new();
+            for (i, (row, _, f, _)) in wanted.iter().enumerate() {
+                if f.is_none() {
+                    missing.insert(row.path.as_str(), i);
+                }
+            }
+            let mut seq = idx.log_heads()?.get(&self.my_short).copied().unwrap_or(0);
+            while seq > 0 && !missing.is_empty() {
+                if let Some(rec) = idx.log_record(self.my_short, seq)?
+                    && rec.kind == FileKind::File
+                    && let Some(i) = missing.remove(rec.path.as_str())
+                {
+                    wanted[i].2 = Some(rec);
+                }
+                seq -= 1;
+            }
+        }
+        for (row, sync, found, need) in wanted {
+            let Some(mut target) = found else { continue };
+            // Only an author that held the file can have relied on it; one that
+            // never saw it got its objects some other way (in a pack).
+            if !need.iter().any(|d| covered(&target.version, d)) {
+                continue;
+            }
+            target.version.merge(&sync.version);
+            jobs.push(Job {
+                path: row.path.clone(),
+                base: Base { row: Some(row.clone()), version: sync.version.clone() },
+                write: true,
+                publish: true,
+                copies: Vec::new(),
+                from: None,
+                target,
+                losers: Vec::new(),
+                optional: true,
+            });
+        }
+        if !jobs.iter().any(&drops) {
+            return Ok(());
+        }
+        let mut deps_of: HashMap<LogKey, Option<Frontier>> = HashMap::new();
+        for j in jobs.iter_mut().filter(|j| drops(j)) {
+            let deps = match j.from {
+                Some(key) => match deps_of.get(&key) {
+                    Some(d) => d.clone(),
+                    None => {
+                        let (_, d) = self.batch_deps(idx, key.0, key.1)?;
+                        deps_of.insert(key, d.clone());
+                        d
+                    }
+                },
+                None => None,
+            };
+            // Something here the deleting device didn't hold (or we can't tell).
+            let unseen = deps.is_none_or(|deps| {
+                local.iter().any(|(_, s)| s.version.iter().any(|(r, c)| deps.get(&r).copied().unwrap_or(0) < c))
+            });
+            if !unseen {
+                continue;
+            }
+            self.keep_local(idx, j)?;
+        }
+        Ok(())
+    }
+
+    /// Did `author` delete `path` itself (a `gc` there too)? Then whatever its refs
+    /// need is in files it still has, which sync as usual. Its deletion is either
+    /// merged into `version` already or still pending here.
+    fn deleted_by(idx: &Index, path: &str, version: &VersionVector, author: ShortId) -> Result<bool, Error> {
+        let c = version.get(author);
+        if c > 0
+            && let Some(r) = idx.log_record(author, c)?
+            && r.path == path
+            && r.kind == FileKind::Tombstone
+        {
+            return Ok(true);
+        }
+        for (o, seq) in idx.pending_for(path)? {
+            if o == author
+                && let Some(r) = idx.log_record(o, seq)?
+                && r.kind == FileKind::Tombstone
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Turn a job that would replace what's here into one that keeps it: a
+    /// resolution where our version wins, published with our dot.
+    fn keep_local(&self, idx: &Index, j: &mut Job) -> Result<(), Error> {
+        let (Some(row), Some((_, sync))) = (j.base.row.as_ref(), idx.get_synced(&j.path)?) else { return Ok(()) };
+        let chunks = idx.chunks_of(&j.path)?;
+        let mut keep = record_of(row, &sync, chunks, self.my_short);
+        keep.version.merge(&j.target.version);
+        j.target = keep;
+        j.write = false;
+        j.publish = true;
+        j.from = None;
+        Ok(())
+    }
+
+    /// A deletion of the branch checked out here (another device ran `git branch
+    /// -D` on it) loses, as git itself refuses to delete a branch a worktree has
+    /// checked out: otherwise `HEAD` names nothing, and the next commit here would
+    /// start a new root commit. Unless the same changes move `HEAD` too. `head` is
+    /// what `HEAD` says here.
+    fn keep_checked_out_branch(&self, idx: &Index, git_dir: &str, head: &str, jobs: &mut [Job]) -> Result<(), Error> {
+        let head_path = format!("{git_dir}/HEAD");
+        if jobs.iter().any(|j| j.path == head_path) {
+            return Ok(());
+        }
+        let Some(branch) = head.trim().strip_prefix("ref: ") else { return Ok(()) };
+        let doomed = [format!("{git_dir}/{branch}"), format!("{git_dir}/logs/{branch}")];
+        for j in jobs.iter_mut() {
+            if doomed.contains(&j.path)
+                && j.target.kind == FileKind::Tombstone
+                && j.base.row.as_ref().is_some_and(|r| r.kind == FileKind::File)
+            {
+                self.keep_local(idx, j)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The frontier the batch holding `(origin, seq)` carries at its end (what its
+    /// author held when publishing it; None if it has no end marker), and the seq
+    /// the walk stopped at.
+    fn batch_deps(&self, idx: &Index, origin: ShortId, seq: u64) -> Result<(u64, Option<Frontier>), Error> {
+        let Some(first) = idx.log_record(origin, seq)? else { return Ok((seq, None)) };
+        let Some(batch) = first.batch else { return Ok((seq, first.batch_end)) };
+        let mut s = seq;
+        loop {
+            let Some(r) = (if s == seq { Some(first.clone()) } else { idx.log_record(origin, s)? }) else {
+                return Ok((s, None));
+            };
+            if r.batch != Some(batch) {
+                return Ok((s - 1, None));
+            }
+            if r.batch_end.is_some() {
+                return Ok((s, r.batch_end));
+            }
+            s += 1;
+        }
+    }
+
+    /// Can pending record `(origin, seq)` inside `.git` be applied? Its batch must
+    /// be complete here (we hold its log up to the batch's last record), and we
+    /// must hold everything that last record says the author held. Answers are
+    /// cached per batch in `cache` (keyed by origin and the batch's first seq seen).
+    fn git_ready(
+        &self,
+        idx: &Index,
+        origin: ShortId,
+        seq: u64,
+        cache: &mut HashMap<(ShortId, u64), bool>,
+    ) -> Result<bool, Error> {
+        if origin == self.my_short {
+            return Ok(true);
+        }
+        let held = self.frontier.get(&origin).copied().unwrap_or(0);
+        if seq > held {
+            return Ok(false);
+        }
+        let Some(first) = idx.log_record(origin, seq)? else { return Ok(false) };
+        let Some(batch) = first.batch else {
+            // From before batches carried an end (or not a batch): on its own.
+            return Ok(first.batch_end.as_ref().is_none_or(|d| self.holds(d)));
+        };
+        let mut s = seq;
+        let mut walked = Vec::new();
+        let answer = loop {
+            if let Some(a) = cache.get(&(origin, s)) {
+                break *a;
+            }
+            walked.push(s);
+            let r = if s == seq { Some(first.clone()) } else { idx.log_record(origin, s)? };
+            let Some(r) = r else { break false };
+            if r.batch != Some(batch) {
+                break true; // ended without a marker
+            }
+            if let Some(deps) = &r.batch_end {
+                break self.holds(deps);
+            }
+            s += 1;
+            if s > held {
+                break false;
+            }
+        };
+        for w in walked {
+            cache.insert((origin, w), answer);
+        }
+        Ok(answer)
+    }
+
+    /// Do we hold everything in `deps` (a frontier)? Logs of devices that were
+    /// removed don't count: we may never get the rest of them.
+    fn holds(&self, deps: &Frontier) -> bool {
+        deps.iter().all(|(o, &c)| {
+            *o == self.my_short
+                || self.frontier.get(o).copied().unwrap_or(0) >= c
+                || self.devices.get(o).is_some_and(|d| self.members.removed(d).is_some())
+        })
+    }
+}
+
+/// What [`Replica::plan_git`] found for a repository.
+#[derive(Debug)]
+pub enum GitPlan {
+    Nothing,
+    /// Not yet, and why.
+    Wait(&'static str),
+    /// Apply these together.
+    Ready(Vec<Job>),
 }
 
 enum Plan {
@@ -908,6 +1378,7 @@ pub fn record_of(row: &FileRow, sync: &SyncState, chunks: Vec<ChunkRef>, me: Sho
         author: sync.author.unwrap_or(me),
         committed_ns: 0,
         batch: None,
+        batch_end: None,
     }
 }
 
@@ -925,6 +1396,7 @@ fn absent(path: &str, sync: &SyncState) -> Record {
         author: ShortId(0),
         committed_ns: 0,
         batch: None,
+        batch_end: None,
     }
 }
 

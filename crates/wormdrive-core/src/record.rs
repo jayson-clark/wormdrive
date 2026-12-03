@@ -33,6 +33,11 @@ pub struct Record {
     pub committed_ns: i64,
     /// Records that belong to one burst share a batch id (docs/04, "Batches").
     pub batch: Option<u64>,
+    /// Set on the last record of a batch (so a receiver knows it has all of it), to
+    /// the author's frontier when it wrote the batch: everything the batch may
+    /// depend on. A `.git` batch is applied only once the receiver holds all of that
+    /// too (docs/07, "Applying changes"). Added in protocol 5.
+    pub batch_end: Option<crate::wire::Frontier>,
 }
 
 impl Record {
@@ -77,8 +82,18 @@ impl Record {
         postcard::to_stdvec(self).expect("serializing a record can't fail")
     }
 
+    /// Decode a record. Records from before protocol 5 end before `batch_end`: they
+    /// decode as if it were `None` (a zero byte). Sealed ones are padded with zeros,
+    /// which already reads that way.
     pub fn from_bytes(b: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(b)
+        match postcard::from_bytes(b) {
+            Err(postcard::Error::DeserializeUnexpectedEnd) => {
+                let mut v = b.to_vec();
+                v.push(0);
+                postcard::from_bytes(&v)
+            }
+            other => other,
+        }
     }
 }
 
@@ -226,6 +241,7 @@ mod tests {
             author: ShortId(1),
             committed_ns: 6,
             batch: Some(9),
+            batch_end: Some([(ShortId(1), 4)].into_iter().collect()),
         }
     }
 
@@ -233,6 +249,16 @@ mod tests {
     fn record_roundtrip() {
         let r = sample();
         assert_eq!(Record::from_bytes(&r.to_bytes()).unwrap(), r);
+    }
+
+    /// A record written before `batch_end` existed still decodes.
+    #[test]
+    fn record_before_batch_end() {
+        let mut r = sample();
+        r.batch_end = None;
+        let mut old = r.to_bytes();
+        assert_eq!(old.pop(), Some(0)); // the `None` tag is the last byte
+        assert_eq!(Record::from_bytes(&old).unwrap(), r);
     }
 }
 

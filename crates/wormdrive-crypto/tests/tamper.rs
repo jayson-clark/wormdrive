@@ -85,6 +85,7 @@ fn record(path: &str, size: u64) -> Record {
         author: ShortId(1),
         committed_ns: 6,
         batch: None,
+        batch_end: None,
     }
 }
 

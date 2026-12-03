@@ -35,7 +35,10 @@ Never synced, because they're machine-local, transient or regenerable:
 *.lock
 gc.pid
 gc.log
-objects/pack/tmp_*
+objects/pack/tmp_*       (git's temp files: written without a lock,
+objects/pack/.tmp-*       renamed into place when done)
+objects/*/tmp_obj_*
+objects/info/commit-graphs/tmp_*
 objects/incoming-*
 objects/pack/*.keep     (transient keeps from fetch/receive)
 fsmonitor--daemon/
@@ -45,39 +48,43 @@ rr-cache/                (optional; kept by default)
 
 ## Publishing changes (sending side)
 
-All events under `.git/` go into a per-repo **pending set**, *not* the normal settle pipeline.
+Changes under `.git/` are scanned as they happen (so the index knows them), but they're left out of the normal publish. Each repo has a **quiet window**: every change under its `.git` restarts it.
 
-The pending set is published as a single **batch** only when the repo is **quiescent**:
+The repo's changes are published as a single **batch** only when the repo is **quiescent**:
 
-1. **No lock files** exist anywhere in `.git` (we track `*.lock` creation/removal through watcher events, and double-check with a quick scan of known lock locations before publishing), **and**
-2. **No `.git` events for 150 ms.**
+1. **No `.git` changes for 150 ms**, **and**
+2. **No lock files** anywhere git takes them (`index.lock`, `HEAD.lock`, `config.lock`, `packed-refs.lock`, `refs/**/*.lock`, commit-graph and multi-pack-index locks, the same in submodules). Lock files are excluded from sync, so the watcher drops their events; they're looked for directly, without walking the loose objects. **and**
+3. **A stability scan finds nothing new:** the whole `.git` is rescanned, then `objects/` once more. If either scan finds a change, the window starts again.
 
-Then scan every pending path and write all the records with one `BatchId` and a `git` flag. A typical `git commit` publishes ~50–200 ms after the command finishes.
+The third step is what makes the batch consistent. Git writes an object before any ref that names it. A ref the first scan saw was written before that scan read it, so the object was written even earlier, which is before the second scan read `objects/`. If the second scan found nothing new, the index already had that object. So every ref in a published batch points at an object in the batch or already published.
 
-A long operation (an interactive rebase sitting at an editor, a `git bisect` session) holds lock files only briefly between steps. Every quiet gap between steps publishes a consistent intermediate state, which is fine: each one is a valid repo state.
+Then all of the repo's changed paths are published with one batch id, in **apply order** (below). The last record of the batch is marked as its end and carries the author's frontier: everything the author held when it published, which the batch may depend on (a commit's parents can come from any device). A typical `git commit` is published ~150–200 ms after the command finishes.
+
+A long operation (an interactive rebase sitting at an editor, a `git bisect` session) holds lock files only briefly between steps. Every quiet gap between steps publishes a consistent intermediate state, which is fine: each one is a valid repo state. If a lock file stays for 10 minutes (a crashed git), the daemon says so; the repo isn't synced until it's gone, just as git itself refuses to run.
 
 ## Applying changes (receiving side)
 
-A git batch is applied only when:
+All of a repo's pending records are applied together, and only when:
 
-1. **All chunks for the batch are local** (fetched first; see [05](05-networking.md#prioritization)), **and**
-2. **The local repo is quiescent** (no lock files), **and**
-3. **The local repo has no unpublished pending changes.** If it does, this is a concurrent git change → see conflicts below.
+1. **Every batch involved is complete** here (its log is held up to the record that ends it), **and everything its author held is held here too** (the frontier the batch carries). Records from different devices, and a conflict resolution pointing at another device's commit, are covered the same way. **and**
+2. **All chunks are local** (staged into temp files first, in the folder's root, so no directory inside `.git` appears early), **and**
+3. **The local repo is quiescent** (no lock files), **and**
+4. **The local repo has no unpublished changes.** If it does, they're published first, and the two sides are then concurrent → see conflicts below.
 
 Then:
 
 1. **Take `.git/index.lock` ourselves.** That's git's own mutual exclusion, so any git command run during the apply fails fast with git's usual "another git process seems to be running" message instead of racing us. A stale lock we left behind (crash) is detected at startup by a `wormdrive` marker in the file and removed.
 2. Stage every file to temp files, then rename them in **dependency order**:
-   1. `objects/` (loose objects, then `.pack` before its `.idx`, then `.rev`/`.bitmap`)
+   1. `objects/` (loose objects; then each pack as git writes one: `.pack`, then `.rev`/`.bitmap`/`.mtimes`, then the `.idx` that makes it visible; then the caches that name packs and commits, `multi-pack-index` and `objects/info/*`)
    2. `packed-refs`, `refs/**`
    3. `logs/**` (reflogs)
    4. `config`, `info/*`, `hooks/*`, other files
    5. `HEAD`, `ORIG_HEAD`, `FETCH_HEAD`, `MERGE_HEAD`, …
-   6. `index`, last: write the new content into the `index.lock` we hold, then rename `index.lock` → `index`. That's exactly how git commits an index update, and the rename also releases our lock.
-3. Deletions of objects and packs (after a remote `gc`) are applied **last**, after refs no longer point at them.
-4. If the batch didn't include `index`, release the lock by deleting our `index.lock`.
+   6. `index`, last. It's renamed into place from its own temp file, so `index.lock` stays held through the deletions.
+3. Deletions of objects and packs (after a remote `gc`) are applied **last**, after refs no longer point at them: the caches naming them first, then loose objects, then each pack with its `.idx` first, as git does.
+4. Release the lock by deleting our `index.lock`.
 
-With this ordering, a reader at any moment sees refs that point only to objects that exist.
+With this ordering, a reader at any moment sees refs that point only to objects that exist. Every path is checked against the index just before it's written; if anything in the repo changed meanwhile, nothing is written, the repo is rescanned, and the changes are planned again. If a write fails partway, the rest waits: what was written is a prefix in apply order, which is a valid repo.
 
 ### Working tree vs `.git` ordering
 
@@ -85,7 +92,9 @@ A `git checkout` changes both the working tree and `.git` (HEAD, index). The sen
 
 ### The `index` file and stat data
 
-The synced `index` contains the *sender's* stat data. On the receiver, the first `git status` sees mismatched stat info and re-hashes the affected files, then rewrites the index with correct local stat data. The result is correct, just a one-time slower `git status` after big changes. (The rewritten index is a local change and syncs back. That's harmless but noisy, so a later optimization is to skip publishing index rewrites where only stat data changed.)
+The synced `index` contains the *sender's* stat data. On the receiver, the first `git status` sees mismatched stat info and re-hashes the affected files, then rewrites the index with correct local stat data. The result is correct, just a one-time slower `git status` after big changes.
+
+That rewrite is **not published**. Otherwise two machines that both run `git status` on their own (editors do, every few seconds) would send the index back and forth forever. Each repo keeps a digest of its last synced index that leaves out each entry's stat data and the extensions git rebuilds (cache tree, untracked cache, fsmonitor). Index versions 2–4 are understood, SHA-1 and SHA-256. A local index with the same digest is taken as in sync without being published. An index whose entries changed (`git add`, a checkout) is published as usual.
 
 ## Conflicts
 
@@ -95,10 +104,16 @@ Git data mostly merges itself, and we take advantage of that:
 
 | Part | Merge strategy |
 | --- | --- |
-| `objects/` | **Union.** Objects are content-addressed and immutable, so both sides' objects are simply kept. |
-| `refs/**`, `packed-refs` | Deterministic winner (same rule as [04](04-sync-model.md#conflicts)). The **loser's refs are preserved** as `refs/wormdrive/conflicts/<device>/<original-ref>`, so no commits are lost. |
-| `HEAD`, `index`, `*_HEAD`, `config` | Winner's version. Loser's saved to trash. |
-| reflogs | Union (append both, sorted by timestamp). |
+| `objects/` | **Union.** Objects are content-addressed and immutable: the same path always has the same content. A deletion (a `gc` or `repack` dropping what *its* device's refs no longer reach) loses whenever the repo has changes the deleting device didn't hold, since those can still need the object: the file stays and is published again. The same goes the other way: when a device applies changes whose author held an object and not its deletion here, it fetches the object back first, in the same unit, unless git can still read it (usually its own `gc` moved it into a pack). If one can't be had and the incoming refs, reflogs or index need it (git's own connectivity check, as for a push), the repo waits up to 30 s: often a `gc` on the other side is about to send it in a new pack. Derived files that differ (`commit-graph`) take the winner's. |
+| `refs/**` | Deterministic winner (same rule as [04](04-sync-model.md#conflicts)). The **loser's ref is preserved** as `refs/wormdrive/conflicts/<device>/<original-ref>`, so no commits are lost. |
+| `packed-refs` | Winner's file. Each ref only the losing file had, or had with a value the winner's ref doesn't contain (`git merge-base --is-ancestor`), is kept as a conflict ref. The same goes for a loose ref whose deletion lost to an edit: if the deletion was `git pack-refs` moving it into `packed-refs`, its packed value is checked the same way. |
+| The checked-out branch | A deletion from another device (`git branch -D` there) of the branch `HEAD` names here loses, as git refuses to delete a branch a worktree has checked out; otherwise the next commit here would start a new root commit. |
+| `HEAD`, `index`, `*_HEAD`, `config` | Winner's version. The device whose version lost keeps it in its trash. |
+| reflogs | Union (both sides' entries, sorted by timestamp, each once). An entry from the other side naming an object that isn't here is left out. |
+
+Changes that are each fine can add up to a broken cache: a `git gc` here deletes packs while a `multi-pack-index` written there still names them (an edit beats a delete, so it comes back). git then can't read the objects through it (`failed to load pack`). After every apply, a `multi-pack-index` or `commit-graph-chain` that names a file that isn't there is moved to trash, as a local change. So is a commit-graph that lists a commit the apply deleted. All are caches; git works without them and the next `git gc` writes them again.
+
+Conflict refs made from a ref file are part of the resolution itself. The ones that need the losing content (`packed-refs`, reflogs) are written once it's here, as local changes, and published like any other. Every device that resolves the same conflict writes the same files, so duplicate resolutions merge. A conflict ref that loses a conflict itself just loses: no conflict refs of conflict refs.
 
 The user gets a notification:
 
@@ -111,7 +126,7 @@ The working tree goes through normal per-file conflict handling (conflict copies
 ## `git gc` and large repos
 
 - `gc`/`repack` produce big new packfiles. Content-defined chunking recovers some dedup between old and new packs (unchanged delta chains often survive), but expect some re-transfer after a repack.
-- Background (auto-detached) gc needs no special handling: it holds `gc.pid` and lock files while running, so we simply wait for quiescence.
+- Background maintenance (`git commit` and others start it, detached) holds no lock file we could wait for (git drops `objects/maintenance.lock` when the parent process exits). Its changes are published once the repo is quiet and the stability scan finds nothing new, like any others; see Limitations for a repack running while a batch is applied.
 - A future optimization: since both sides have git, instead of syncing pack bytes we could run the equivalent of `git fetch` between the two repos (pack negotiation over our QUIC channel). That would be dramatically more efficient for large histories. Deferred until we have usage data.
 
 ## Limitations (v1)
@@ -120,3 +135,9 @@ The working tree goes through normal per-file conflict handling (conflict copies
 - **Bare repos and `--separate-git-dir`** aren't detected as repos in v1. They sync as plain files with normal rules. Don't do this while git is running.
 - **core.fsmonitor / untracked cache** are machine-local optimizations. Their data files are excluded, and git rebuilds them.
 - **Git LFS:** `.git/lfs/objects` is synced like any other objects (content-addressed, merged by union). That works but can be large. Consider `git = "sync"` with `lfs = false` to exclude it.
+- **Git commands that don't take `index.lock`** (`git branch`, `git update-ref`, `git fetch`, `git gc`, background maintenance) can still run while a batch is being applied. Every path is checked just before it's replaced, so the window is a few microseconds per file, but it isn't zero. A replaced file is in trash.
+- **A daemon killed while applying** (a crash, `kill -9`, power loss) leaves our `index.lock`, and git refuses to write in that repo until the daemon is started again, which removes it. To go on without the daemon, delete `.git/index.lock` if it says `wormdrive: applying synced changes`.
+- **Objects that can't be had:** when incoming changes need an object that was deleted here and no reachable device has it, the repo waits 30 s, then applies without it. `git fsck` then reports it missing until some device sends it.
+- **Content nobody has any more:** a repo applies as a unit, so a record whose content no reachable device has (its author lost it before anyone fetched it) holds back the rest of that repo's changes too, and so does a batch whose author held log entries nobody has any more (a device that lost its index before they spread). `worm status` shows them as pending.
+- **reftable** (`git init --ref-format=reftable`) isn't understood. Its files sync like any other `.git` files, and concurrent changes to them don't merge. Use the default `files` ref format.
+- **A repo on another filesystem:** a repo on a different filesystem than the folder's root (a mount point inside the folder) can't be applied: its files are staged in the root and renamed into place.

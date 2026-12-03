@@ -18,7 +18,11 @@ pub const GIT_INTERNAL: &[&str] = &[
     "*.lock",
     "/gc.pid",
     "/gc.log",
+    // Git's own temp files: written without a lock, renamed into place when done.
     "/objects/pack/tmp_*",
+    "/objects/pack/.tmp-*",
+    "/objects/*/tmp_obj_*",
+    "/objects/info/commit-graphs/tmp_*",
     "/objects/incoming-*",
     "/objects/pack/*.keep",
     "/fsmonitor--daemon/",

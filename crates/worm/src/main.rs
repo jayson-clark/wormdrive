@@ -1032,6 +1032,62 @@ fn cmd_status(verbose: bool) -> Result<()> {
                 println!("              {c}");
             }
         }
+        // Repositories (docs/07): what's waiting, and refs kept from diverged history.
+        let mut repos: Vec<&String> = files
+            .iter()
+            .filter(|(p, r)| {
+                r.kind == wormdrive_core::FileKind::Dir
+                    && r.local_state != wormdrive_index::LocalState::Ignored
+                    && (p.as_str() == ".git" || p.ends_with("/.git"))
+            })
+            .map(|(p, _)| p)
+            .collect();
+        repos.sort();
+        if !repos.is_empty() {
+            let waiting: std::collections::HashSet<String> = idx.git_dirs_pending()?.into_iter().collect();
+            let unpublished: std::collections::HashSet<String> = idx.git_dirs_local_newer()?.into_iter().collect();
+            let label = |gd: &str| gd.strip_suffix("/.git").unwrap_or(".").to_string();
+            let states: Vec<String> = repos
+                .iter()
+                .map(|gd| {
+                    let mut s = label(gd);
+                    if waiting.contains(gd.as_str()) {
+                        s.push_str(" (changes waiting to be applied)");
+                    } else if unpublished.contains(gd.as_str()) {
+                        s.push_str(" (local changes not published yet)");
+                    }
+                    s
+                })
+                .collect();
+            println!("  repos     {}", states.join(", "));
+            let root = f.path.as_path();
+            for gd in &repos {
+                let prefix = format!("{gd}/refs/{}/", wormdrive_git::CONFLICT_REFS);
+                let mut kept: Vec<String> = files
+                    .iter()
+                    .filter(|(p, r)| r.kind == wormdrive_core::FileKind::File && p.starts_with(&prefix))
+                    .map(|(p, _)| p[gd.len() + 1..].to_string())
+                    .collect();
+                if let Ok(b) = std::fs::read(root.join(gd).join("packed-refs")) {
+                    let conflict = format!("refs/{}/", wormdrive_git::CONFLICT_REFS);
+                    kept.extend(wormdrive_git::packed_refs(&b).into_keys().filter(|n| n.starts_with(&conflict)));
+                }
+                kept.sort();
+                kept.dedup();
+                if kept.is_empty() {
+                    continue;
+                }
+                println!(
+                    "  diverged  {}: {} ref(s) kept from the other side of a conflict. Merge each when ready, then \
+                     delete it (`git update-ref -d <ref>`):",
+                    label(gd),
+                    kept.len()
+                );
+                for r in &kept {
+                    println!("              {r}");
+                }
+            }
+        }
         // Tables from schema 3; an index a pre-M3 daemon still has open lacks them.
         if let Ok(held) = idx.held() {
             let holding: Vec<_> = held.iter().filter(|h| !h.allowed).collect();

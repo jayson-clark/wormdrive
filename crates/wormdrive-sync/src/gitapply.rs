@@ -1,0 +1,295 @@
+//! Applying one repository's `.git` changes as a unit (docs/07-git.md, "Applying
+//! changes"), on top of the [`Applier`].
+//!
+//! 1. Every job is checked first; if any path changed locally since it was
+//!    planned, nothing is written.
+//! 2. git must not be running here (no lock files), and we take `.git/index.lock`
+//!    ourselves: git's own mutual exclusion, so a git command started meanwhile
+//!    fails fast instead of racing us.
+//! 3. Jobs are installed in [`wormdrive_git::apply_rank`] order: objects before the
+//!    refs that point at them, `index` last, deletions after everything. If one
+//!    can't be installed, the rest wait: what's written is always a prefix, and a
+//!    prefix in this order is a valid repository.
+//! 4. Conflicts whose losers need their content (docs/07, "Conflicts"): refs only a
+//!    losing `packed-refs` had, or that a losing deletion had moved into
+//!    `packed-refs`, are kept as `refs/wormdrive/conflicts/<device>/…` unless the
+//!    winner already contains them; losing reflogs are merged into the winner's.
+//!    Those files are written as local changes, published like any other.
+//! 5. A `multi-pack-index` or commit-graph chain naming files that are gone is
+//!    removed ([`wormdrive_git::stale_caches`]), also as a local change.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
+
+use wormdrive_core::{FileKind, Record, ShortId};
+use wormdrive_git::{Role, conflict_ref, effective_ref, is_ancestor, packed_refs, role, split, split_modules};
+use wormdrive_index::Index;
+
+use crate::apply::{Applier, Check, Staged};
+use crate::replica::{Job, Outcome, Written};
+
+/// The staging key of an optional job's content (see [`Job::optional`]): like a
+/// loser's, it has a NUL, so failing to fetch it doesn't fail the rest.
+pub fn optional_key(path: &str) -> String {
+    format!("{path}\0optional")
+}
+
+/// The key a losing version's staged content is kept under: the path is taken by
+/// the job's own target.
+pub fn loser_key(path: &str, i: usize) -> String {
+    format!("{path}\0loser{i}")
+}
+
+/// A conflict's losing records, with their content if it could be fetched.
+type Losers = Vec<(Record, Option<Staged>)>;
+
+/// What [`Applier::install_git`] did.
+#[derive(Debug, Default)]
+pub struct GitApplied {
+    pub outcomes: Vec<Outcome>,
+    /// Folder paths written after the jobs (conflict refs, merged reflogs): local
+    /// changes, to scan and publish.
+    pub derived: Vec<String>,
+    /// Conflict refs written: (folder path of the ref that lost, of where it's kept).
+    pub kept: Vec<(String, String)>,
+    /// Nothing was written: git is busy here (the lock it holds).
+    pub busy: Option<String>,
+}
+
+impl Applier {
+    /// Install the jobs of one repository (its `.git` directory is the folder path
+    /// `git_dir`), with their files and losing versions staged (`staged`, keyed by
+    /// path and by [`loser_key`]). `created`: directories made while staging.
+    /// `names` gives a device's name, for conflict refs.
+    pub fn install_git(
+        &self,
+        idx: &Index,
+        git_dir: &str,
+        mut jobs: Vec<Job>,
+        mut staged: HashMap<String, Staged>,
+        mut created: Vec<Written>,
+        names: &dyn Fn(ShortId) -> String,
+    ) -> GitApplied {
+        let mut res = GitApplied::default();
+        let rank = |j: &Job| {
+            let inner = split(&j.path).map(|(_, i)| i).unwrap_or(&j.path);
+            wormdrive_git::apply_rank(inner, j.target.kind)
+        };
+        jobs.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.path.cmp(&b.path)));
+
+        // A commit-graph can list commits that aren't there only after one of these.
+        let check_graphs = jobs.iter().any(|j| {
+            split(&j.path).is_some_and(|(_, inner)| {
+                role(inner) == Role::Object
+                    && (j.target.kind == FileKind::Tombstone || inner.starts_with("objects/info/"))
+            })
+        });
+
+        // 1. All or nothing: any stale path means the repository changed here.
+        //    Optional jobs whose content couldn't be had are left out.
+        let mut ok = Vec::new();
+        let mut blocked = false;
+        for job in jobs {
+            if job.optional && job.write {
+                match staged.remove(&optional_key(&job.path)) {
+                    Some(s) => _ = staged.insert(job.path.clone(), s),
+                    None => {
+                        res.outcomes.push(Outcome::Unavailable { job });
+                        continue;
+                    }
+                }
+            }
+            match self.check(idx, &job) {
+                Check::Ok => ok.push(job),
+                Check::Ignored => res.outcomes.push(Outcome::Ignored { job }),
+                Check::Stale(_) => {
+                    blocked = true;
+                    res.outcomes.push(Outcome::Stale { job });
+                }
+                Check::Collision(_) => {
+                    blocked = true;
+                    res.outcomes.push(Outcome::Unavailable { job });
+                }
+            }
+        }
+        if blocked || ok.is_empty() {
+            res.outcomes.extend(ok.into_iter().map(|job| Outcome::Unavailable { job }));
+            return res;
+        }
+
+        // 2. git isn't running, and can't start writing while we do.
+        let abs_git = self.abs(git_dir);
+        if !abs_git.is_dir()
+            && let Err(e) = self.ensure_dir(&format!("{git_dir}/index"), &mut created)
+        {
+            res.busy = Some(format!("can't create {git_dir}: {e}"));
+            res.outcomes.extend(ok.into_iter().map(|job| Outcome::Unavailable { job }));
+            return res;
+        }
+        let lock = match wormdrive_git::find_lock(&abs_git) {
+            Some(l) => Err(l.display().to_string()),
+            None => match wormdrive_git::IndexLock::take(&abs_git) {
+                Ok(Some(l)) => Ok(l),
+                Ok(None) => Err(abs_git.join("index.lock").display().to_string()),
+                Err(e) => Err(format!("{}: {e}", abs_git.join("index.lock").display())),
+            },
+        };
+        let lock = match lock {
+            Ok(l) => l,
+            Err(why) => {
+                res.busy = Some(why);
+                res.outcomes.extend(ok.into_iter().map(|job| Outcome::Unavailable { job }));
+                return res;
+            }
+        };
+
+        // 3. In order; stop at the first job that can't be installed.
+        let mut merges: Vec<(String, Losers)> = Vec::new();
+        let mut failed = false;
+        for job in ok {
+            if failed {
+                res.outcomes.push(Outcome::Unavailable { job });
+                continue;
+            }
+            let mut mine = HashMap::new();
+            for p in std::iter::once(job.path.as_str()).chain(job.copies.iter().map(|c| c.record.path.as_str())) {
+                if let Some(s) = staged.remove(p) {
+                    mine.insert(p.to_string(), s);
+                }
+            }
+            let losers: Losers = job
+                .losers
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.clone(), staged.remove(&loser_key(&job.path, i))))
+                .collect();
+            let path = job.path.clone();
+            let o = self.install(idx, job, mine, std::mem::take(&mut created));
+            match &o {
+                Outcome::Done { .. } if !losers.is_empty() => merges.push((path, losers)),
+                Outcome::Done { .. } => {}
+                _ => failed = true,
+            }
+            res.outcomes.push(o);
+        }
+
+        // 4. Conflicts that need content.
+        for (path, losers) in merges {
+            if let Err(e) = self.merge_losers(&path, losers, names, &mut res) {
+                eprintln!("wormdrive: keeping the losing side of {path}: {e}");
+            }
+        }
+        // 5. Caches naming packs or graphs that are gone (changes from two devices
+        //    can add up to that): removed, so git reads the repository without them.
+        let stamp = wormdrive_core::record::utc_minute(wormdrive_core::now_ns()).replace('-', "T");
+        let mut stale = wormdrive_git::stale_caches(&abs_git);
+        if check_graphs {
+            stale.extend(wormdrive_git::stale_commit_graphs(&abs_git));
+            stale.sort();
+            stale.dedup();
+        }
+        for abs in stale {
+            let Ok(inner) = abs.strip_prefix(&abs_git) else { continue };
+            let rel = format!("{git_dir}/{}", inner.to_string_lossy());
+            match self.to_trash(&rel, &abs, &self.trash_dir().join(&stamp), true) {
+                Ok(()) => res.derived.push(rel),
+                Err(e) => eprintln!("wormdrive: removing stale {rel}: {e}"),
+            }
+        }
+        drop(lock);
+        res
+    }
+
+    fn merge_losers(
+        &self,
+        path: &str,
+        losers: Losers,
+        names: &dyn Fn(ShortId) -> String,
+        res: &mut GitApplied,
+    ) -> io::Result<()> {
+        let Some((repo, inner)) = split(path) else { return Ok(()) };
+        let (prefix, rest) = split_modules(inner);
+        let folder_git = wormdrive_git::git_dir(repo);
+        // The (sub)module's git directory, on disk and as a folder path.
+        let gd_rel = format!("{folder_git}/{}", prefix.trim_end_matches('/')).trim_end_matches('/').to_string();
+        let gd = self.abs(&gd_rel);
+        let keep = |name: &str, oid: &str, author: ShortId, res: &mut GitApplied| -> io::Result<()> {
+            let now = effective_ref(&gd, name);
+            if now.as_deref() == Some(oid) || now.as_deref().is_some_and(|n| is_ancestor(&gd, oid, n)) {
+                return Ok(());
+            }
+            let Some(cref) = conflict_ref(name, &names(author)) else { return Ok(()) };
+            let rel = format!("{gd_rel}/{cref}");
+            let abs = self.abs(&rel);
+            if fs::read_to_string(&abs).is_ok_and(|s| s.trim() == oid) {
+                return Ok(());
+            }
+            write_atomic(&abs, format!("{oid}\n").as_bytes(), &gd)?;
+            res.derived.push(rel.clone());
+            res.kept.push((format!("{gd_rel}/{name}"), rel));
+            Ok(())
+        };
+        match role(inner) {
+            Role::PackedRefs => {
+                for (r, st) in losers {
+                    let Some(st) = st else { continue };
+                    for (name, oid) in packed_refs(&fs::read(&st.tmp)?) {
+                        keep(&name, &oid, r.author, res)?;
+                    }
+                }
+            }
+            Role::Ref => {
+                // A deletion lost to an edit. If it was `git pack-refs` moving the
+                // ref into packed-refs, with a value the edit doesn't contain, keep
+                // that value.
+                for (r, _) in losers.iter().filter(|(r, _)| r.kind == FileKind::Tombstone) {
+                    let packed = fs::read(gd.join("packed-refs")).map(|b| packed_refs(&b)).unwrap_or_default();
+                    if let Some(oid) = packed.get(rest) {
+                        keep(rest, oid, r.author, res)?;
+                    }
+                }
+            }
+            Role::Reflog => {
+                let abs = self.abs(path);
+                let mut merged = fs::read(&abs).unwrap_or_default();
+                let before = merged.clone();
+                for (_, st) in losers {
+                    let Some(st) = st else { continue };
+                    merged = wormdrive_git::merge_reflogs(&merged, &fs::read(&st.tmp)?);
+                }
+                // Entries from the other side naming objects that aren't here
+                // (dropped by a `gc` there or here) would make `git fsck` fail.
+                merged = wormdrive_git::drop_missing_reflog_entries(&gd, &merged, &before);
+                if merged != before {
+                    write_atomic(&abs, &merged, &gd)?;
+                    res.derived.push(path.to_string());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Write a whole file through a temp file in its directory and a rename.
+/// Write `abs` through a temp file in `tmp_dir` (the git directory itself: a temp
+/// file under `refs/` would be read by git as a ref with a bad name).
+fn write_atomic(abs: &Path, data: &[u8], tmp_dir: &Path) -> io::Result<()> {
+    let dir = abs.parent().ok_or_else(|| io::Error::other("no parent"))?;
+    fs::create_dir_all(dir)?;
+    let mut rnd = [0u8; 8];
+    wormdrive_core::ids::getrandom_fill(&mut rnd);
+    let tmp = tmp_dir.join(format!(".~wd-{}.tmp", wormdrive_core::ids::hex(&rnd)));
+    let res = (|| {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        fs::rename(&tmp, abs)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}

@@ -387,6 +387,7 @@ mod tests {
             author: replica,
             committed_ns: 0,
             batch: None,
+            batch_end: None,
         }
     }
 

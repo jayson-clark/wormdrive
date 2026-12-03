@@ -40,6 +40,8 @@ use wormdrive_sync::apply::{Applier, Check, Staged, local_copy, read_chunk};
 use wormdrive_sync::{Folder, Job, Outcome, Written};
 use wormdrive_watch::{Batch, DirtyPath, Sink};
 
+mod git;
+
 use crate::fetch::{Fetcher, Got};
 use crate::guard::{Guard, GuardConfig, under};
 use crate::log::{Log, bytes, ms};
@@ -197,6 +199,8 @@ pub struct FolderActor {
     /// Fetched bytes counted before this run (the fetcher counts this run's).
     fetched_base: u64,
     book: Arc<PeerBook>,
+    /// Repositories (docs/07-git.md).
+    git: git::GitState,
 }
 
 #[derive(Default)]
@@ -257,13 +261,15 @@ impl FolderActor {
             served_seen: 0,
             fetched_base: transfer.fetched,
             book,
+            git: git::GitState::default(),
         }
     }
 
     pub fn run(mut self, rx: Receiver<Ev>) {
+        self.git_startup();
         loop {
-            let wait =
-                self.retry_at.map(|t| t.saturating_duration_since(Instant::now())).unwrap_or(Duration::from_secs(1));
+            let next = [self.retry_at, self.git_deadline()].into_iter().flatten().min();
+            let wait = next.map(|t| t.saturating_duration_since(Instant::now())).unwrap_or(Duration::from_secs(1));
             let first = match rx.recv_timeout(wait.min(Duration::from_secs(1))) {
                 Ok(ev) => Some(ev),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -284,6 +290,7 @@ impl FolderActor {
                         let _ = reply.send(retry);
                     }
                     Ev::Net(e) => self.on_net(e),
+                    Ev::Staged { id, result } if self.git.is_inflight(id) => self.git_staged(id, result),
                     Ev::Staged { id, result } => {
                         if let Some(o) = self.on_staged(id, result) {
                             outcomes.push(o);
@@ -308,6 +315,7 @@ impl FolderActor {
                 self.reload_held();
                 self.reload_members();
                 self.save_stats();
+                self.git_housekeeping();
             }
             if now >= self.next_collisions {
                 self.next_collisions = now + COLLISIONS_EVERY;
@@ -325,8 +333,12 @@ impl FolderActor {
             if self.removed {
                 return self.save_stats();
             }
+            if self.scanned {
+                self.git_tick();
+            }
             if self.scanned && self.retry_at.is_none() {
                 self.pump();
+                self.git_pump();
             }
             self.flush_progress(false);
         }
@@ -350,6 +362,11 @@ impl FolderActor {
         };
         match res {
             Ok(r) => {
+                // A repository's quiet window restarts on real changes (and files
+                // still being written), not on events: the echo of our own writes
+                // mustn't hold back the next batch from a peer.
+                let changed = r.changes.iter().map(|c| c.path.as_str()).chain(r.deferred.iter().map(|p| p.as_str()));
+                self.git_note(changed, batch.last_event);
                 self.log_scan(batch, &r, done);
                 // The startup scan sees everything as new; the guard is for bursts.
                 if !batch.subtrees.iter().any(|s| s.is_root()) {
@@ -584,9 +601,16 @@ impl FolderActor {
             Ok(e) => e,
             Err(e) => return self.log.line(&format!("{}: publishing failed: {e}", self.label)),
         };
+        self.send_published(&envs);
+    }
+
+    /// Push records we just published to peers: to trusted peers with the content
+    /// of small files inline, to blind peers with all their content, sealed.
+    fn send_published(&mut self, envs: &[wormdrive_core::Envelope]) {
         if envs.is_empty() {
             return;
         }
+        let envs = envs.to_vec();
         let out = self.folder.push(&envs, None);
         let peers: Vec<DeviceId> = {
             let mut p: Vec<DeviceId> = out.iter().map(|(p, _)| *p).filter(|p| !self.is_blind(p)).collect();
@@ -849,6 +873,9 @@ impl FolderActor {
                 let idx = self.scanner.index_mut();
                 match self.folder.on_msg(idx, peer, msg) {
                     Ok((out, _new, stats)) => {
+                        if stats.new > 0 {
+                            self.git.plan_due = true;
+                        }
                         self.keys_changed(stats.new_keys.clone());
                         self.send(out);
                         if stats.members > 0 || stats.removals > 0 {
@@ -1027,6 +1054,7 @@ impl FolderActor {
         if let Err(e) = self.scanner.scan(&ps, &[]) {
             self.log.line(&format!("{}: rescan failed: {e}", self.label));
         }
+        self.git_note(paths.iter().map(String::as_str), Instant::now());
         self.publish(false);
     }
 
@@ -1036,6 +1064,8 @@ impl FolderActor {
         let mut unavailable = false;
         for o in &outcomes {
             match o {
+                // A repository's changes are reported as one line (git.rs).
+                Outcome::Done { job, .. } if wormdrive_git::is_git_path(&job.path) => {}
                 Outcome::Done { job, .. } => {
                     if job.write || !job.copies.is_empty() {
                         lines.push(self.describe_apply(job, now));
@@ -1203,19 +1233,62 @@ async fn stage_files(ctx: &Arc<StageCtx>, files: Vec<Record>, origin: Option<Dev
     let mut created = Vec::new();
     let mut stats = TransferStats::default();
     for r in files {
-        let (s, c, st) = match stage_one(ctx, r.clone(), origin, true).await {
-            // A clone that didn't verify (its source changed since it was scanned):
-            // assemble it chunk by chunk instead.
-            Err(StageFail::Unavailable(why)) if why == CLONE_MISMATCH => {
-                stage_one(ctx, r.clone(), origin, false).await?
-            }
-            other => other?,
-        };
+        let (s, c, st) = stage_verified(ctx, r.clone(), origin, false).await?;
         created.extend(c);
         stats.add(&st);
         staged.insert(r.path.clone(), s);
     }
     Ok((staged, created, stats))
+}
+
+/// Files staged at once for a repository's changes (many small loose objects).
+const STAGE_PARALLEL: usize = 32;
+
+/// [`stage_files`] for a repository's changes: several at a time, each under its
+/// own key (losing versions share their path with the winner), in the folder's
+/// root, so no directory inside `.git` appears before the changes are installed.
+/// Losing versions are optional: their content may be gone everywhere (merged
+/// into a newer version already), and the merge is then left to others.
+async fn stage_keyed(ctx: &Arc<StageCtx>, files: Vec<(String, Record)>, origin: Option<DeviceId>) -> StageResult {
+    let mut staged = HashMap::new();
+    let mut created = Vec::new();
+    let mut stats = TransferStats::default();
+    let mut todo = files.into_iter();
+    let mut set = tokio::task::JoinSet::new();
+    loop {
+        while set.len() < STAGE_PARALLEL
+            && let Some((key, r)) = todo.next()
+        {
+            let ctx = ctx.clone();
+            set.spawn(async move { (key, stage_verified(&ctx, r, origin, true).await) });
+        }
+        match set.join_next().await {
+            None => break,
+            Some(Ok((key, Err(_)))) if key.contains('\0') => {}
+            Some(Ok((key, res))) => {
+                let (s, c, st) = res?;
+                created.extend(c);
+                stats.add(&st);
+                staged.insert(key, s);
+            }
+            Some(Err(e)) => return Err(StageFail::Io(e.to_string())),
+        }
+    }
+    Ok((staged, created, stats))
+}
+
+/// Stage one file; a clone that didn't verify (its source changed since it was
+/// scanned) is assembled chunk by chunk instead.
+async fn stage_verified(
+    ctx: &Arc<StageCtx>,
+    r: Record,
+    origin: Option<DeviceId>,
+    at_root: bool,
+) -> Result<(Staged, Vec<Written>, TransferStats), StageFail> {
+    match stage_one(ctx, r.clone(), origin, true, at_root).await {
+        Err(StageFail::Unavailable(why)) if why == CLONE_MISMATCH => stage_one(ctx, r, origin, false, at_root).await,
+        other => other,
+    }
 }
 
 const CLONE_MISMATCH: &str = "cloned copy didn't match";
@@ -1225,6 +1298,7 @@ async fn stage_one(
     r: Record,
     origin: Option<DeviceId>,
     allow_clone: bool,
+    at_root: bool,
 ) -> Result<(Staged, Vec<Written>, TransferStats), StageFail> {
     let io = |e: std::io::Error| StageFail::Io(e.to_string());
     // Local part: create the temp file; clone a whole local copy, or fill in the
@@ -1233,7 +1307,8 @@ async fn stage_one(
     let r2 = r.clone();
     let (mut st, created, missing, mut stats, cloned) = tokio::task::spawn_blocking(move || {
         let mut created = Vec::new();
-        let mut st = c2.applier.stage(&r2, &mut created).map_err(io)?;
+        let mut st =
+            if at_root { c2.applier.stage_at_root() } else { c2.applier.stage(&r2, &mut created) }.map_err(io)?;
         let mut stats = TransferStats::default();
         if allow_clone
             && r2.size >= CLONE_MIN

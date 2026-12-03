@@ -4445,6 +4445,7 @@ dependencies = [
  "wormdrive-chunk",
  "wormdrive-core",
  "wormdrive-crypto",
+ "wormdrive-git",
  "wormdrive-ignore",
  "wormdrive-index",
  "wormdrive-net",
@@ -4504,6 +4505,11 @@ dependencies = [
 [[package]]
 name = "wormdrive-git"
 version = "0.1.0"
+dependencies = [
+ "blake3",
+ "tempfile",
+ "wormdrive-core",
+]
 
 [[package]]
 name = "wormdrive-ignore"
@@ -4569,6 +4575,7 @@ dependencies = [
  "wormdrive-chunk",
  "wormdrive-core",
  "wormdrive-crypto",
+ "wormdrive-git",
  "wormdrive-ignore",
  "wormdrive-index",
 ]
@@ -4596,6 +4603,7 @@ dependencies = [
  "wormdrive-chunk",
  "wormdrive-core",
  "wormdrive-crypto",
+ "wormdrive-git",
  "wormdrive-ignore",
  "wormdrive-index",
  "wormdrive-net",

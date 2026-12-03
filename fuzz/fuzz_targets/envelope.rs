@@ -31,6 +31,7 @@ fn fixture() -> &'static Fixture {
             author: ShortId(1),
             committed_ns: 1,
             batch: None,
+            batch_end: None,
         };
         let sealed = keys.seal_record(&dev, ShortId(1), 1, &r);
         // Print once so a seed corpus can be made from it.

@@ -109,7 +109,7 @@ impl Applier {
         self.case_insensitive
     }
 
-    fn abs(&self, path: &str) -> PathBuf {
+    pub(crate) fn abs(&self, path: &str) -> PathBuf {
         RelPath::new(path).map(|r| r.to_path(&self.root)).unwrap_or_else(|_| self.root.join(path))
     }
 
@@ -209,8 +209,18 @@ impl Applier {
         Ok(Staging { tmp, file, done: false })
     }
 
+    /// Start a temp file in the folder's root, for a record installed later in a
+    /// directory that may not exist yet ([`Applier::install`] creates it then).
+    pub fn stage_at_root(&self) -> io::Result<Staging> {
+        let mut rnd = [0u8; 8];
+        wormdrive_core::ids::getrandom_fill(&mut rnd);
+        let tmp = self.root.join(format!(".~wd-{}.tmp", wormdrive_core::ids::hex(&rnd)));
+        let file = OpenOptions::new().read(true).write(true).create_new(true).open(&tmp)?;
+        Ok(Staging { tmp, file, done: false })
+    }
+
     /// Create the parent directories of `path` that don't exist yet.
-    fn ensure_dir(&self, path: &str, created: &mut Vec<Written>) -> io::Result<()> {
+    pub(crate) fn ensure_dir(&self, path: &str, created: &mut Vec<Written>) -> io::Result<()> {
         let rel = RelPath::new(path).map_err(|e| io::Error::other(e.to_string()))?;
         let mut missing = Vec::new();
         let mut cur = rel.parent();
@@ -344,6 +354,7 @@ impl Applier {
             }
             FileKind::File => {
                 let staged = staged.ok_or_else(|| Place::Later("content not staged".into()))?;
+                self.ensure_dir(&r.path, written).map_err(io)?;
                 self.replace(&r.path, &abs, existing.as_ref(), &staged.tmp, trash)?;
                 let m = fs::symlink_metadata(&abs).map_err(io)?;
                 let mut off = 0u64;
@@ -406,7 +417,7 @@ impl Applier {
 
     /// Keep `abs` in trash. With `remove`, it's moved there; otherwise it's hard
     /// linked (the caller is about to rename over it).
-    fn to_trash(&self, rel: &str, abs: &Path, trash: &Path, remove: bool) -> io::Result<()> {
+    pub(crate) fn to_trash(&self, rel: &str, abs: &Path, trash: &Path, remove: bool) -> io::Result<()> {
         let dest = trash.join(rel);
         if let Some(p) = dest.parent() {
             fs::create_dir_all(p)?;
@@ -547,7 +558,7 @@ pub fn mtime_ns(m: &fs::Metadata) -> i64 {
     m.mtime() * 1_000_000_000 + m.mtime_nsec()
 }
 
-fn stat_row(
+pub(crate) fn stat_row(
     path: &str,
     m: &fs::Metadata,
     hash: Option<ContentHash>,
@@ -577,7 +588,7 @@ fn stat_row(
     }
 }
 
-fn is_wd_temp(name: &str) -> bool {
+pub(crate) fn is_wd_temp(name: &str) -> bool {
     name.starts_with(".~wd-") && name.ends_with(".tmp")
 }
 

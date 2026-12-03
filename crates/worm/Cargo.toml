@@ -16,6 +16,7 @@ rayon.workspace = true
 wormdrive-chunk.workspace = true
 wormdrive-core.workspace = true
 wormdrive-crypto.workspace = true
+wormdrive-git.workspace = true
 wormdrive-ignore.workspace = true
 wormdrive-index.workspace = true
 wormdrive-net.workspace = true

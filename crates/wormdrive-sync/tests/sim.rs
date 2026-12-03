@@ -17,21 +17,21 @@ fn seeds(default: u64) -> u64 {
 #[test]
 fn two_devices_converge() {
     for seed in 0..seeds(150) {
-        run(seed, SimConfig { devices: 2, steps: 300, big_files: false, resets: false });
+        run(seed, SimConfig { devices: 2, steps: 300, big_files: false, resets: false, git: false });
     }
 }
 
 #[test]
 fn three_devices_converge() {
     for seed in 0..seeds(100) {
-        run(1_000_000 + seed, SimConfig { devices: 3, steps: 500, big_files: false, resets: false });
+        run(1_000_000 + seed, SimConfig { devices: 3, steps: 500, big_files: false, resets: false, git: false });
     }
 }
 
 #[test]
 fn five_devices_converge_with_big_files() {
     for seed in 0..seeds(20) {
-        run(2_000_000 + seed, SimConfig { devices: 5, steps: 800, big_files: true, resets: false });
+        run(2_000_000 + seed, SimConfig { devices: 5, steps: 800, big_files: true, resets: false, git: false });
     }
 }
 
@@ -43,7 +43,8 @@ fn one_seed() {
     let steps = std::env::var("WD_SIM_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(800);
     let big_files = std::env::var("WD_SIM_BIG").is_ok();
     let resets = std::env::var("WD_SIM_RESETS").is_ok();
-    let mut sim = Sim::new(seed, SimConfig { devices, steps, big_files, resets });
+    let git = std::env::var("WD_SIM_GIT").is_ok();
+    let mut sim = Sim::new(seed, SimConfig { devices, steps, big_files, resets, git });
     let res = sim.run();
     if let Ok(path) = std::env::var("WD_SIM_PATH") {
         println!("{}", sim.explain(&path));
@@ -53,10 +54,23 @@ fn one_seed() {
     }
 }
 
+/// Directories named `.git`: published a batch at a time, applied a repository
+/// at a time, with conflict refs instead of conflict copies (docs/07).
+#[test]
+fn repositories_converge() {
+    for seed in 0..seeds(80) {
+        let resets = seed % 3 == 0;
+        run(
+            4_000_000 + seed,
+            SimConfig { devices: 2 + (seed % 3) as usize, steps: 600, big_files: false, resets, git: true },
+        );
+    }
+}
+
 #[test]
 fn devices_survive_index_resets() {
     for seed in 0..seeds(60) {
-        run(3_000_000 + seed, SimConfig { devices: 3, steps: 600, big_files: false, resets: true });
+        run(3_000_000 + seed, SimConfig { devices: 3, steps: 600, big_files: false, resets: true, git: false });
     }
 }
 
@@ -79,6 +93,6 @@ fn fuzz_regressions() {
         (8922852491553524559, 4, 1478, false, false),
     ];
     for &(seed, devices, steps, big_files, resets) in cases {
-        run(seed, SimConfig { devices, steps, big_files, resets });
+        run(seed, SimConfig { devices, steps, big_files, resets, git: false });
     }
 }

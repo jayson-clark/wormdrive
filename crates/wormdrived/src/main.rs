@@ -237,14 +237,6 @@ fn advertised(port: u16, tailnet: Option<&Tailnet>, mode: NetMode) -> Vec<String
     out
 }
 
-/// Is there a git repo at or (shallowly) below `root`?
-fn repo_inside(root: &std::path::Path) -> bool {
-    if root.join(".git").is_dir() {
-        return true;
-    }
-    std::fs::read_dir(root).map(|rd| rd.flatten().any(|e| e.path().join(".git").is_dir())).unwrap_or(false)
-}
-
 fn run(verbose: bool, blind_only: bool) -> Result<()> {
     let cfg_path = config::config_path()?;
     let cfg = Config::load(&cfg_path)?;
@@ -258,6 +250,14 @@ fn run(verbose: bool, blind_only: bool) -> Result<()> {
     log.line(&format!("wormdrived: device {} ({me})", cfg.device.name));
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    // How systemd, launchd and `kill` ask us to stop. Like Ctrl-C, it lets an apply
+    // under way finish, so no repository is left with our `index.lock`. Set up before
+    // anything is applied.
+    let mut term = {
+        use tokio::signal::unix::{SignalKind, signal};
+        let _rt = rt.enter();
+        signal(SignalKind::terminate())?
+    };
     let access = Arc::new(Access::new(me));
     let mode = cfg.net_mode()?;
     let mut routes: HashMap<FolderId, Sender<Ev>> = HashMap::new();
@@ -505,12 +505,6 @@ fn run(verbose: bool, blind_only: bool) -> Result<()> {
             if applier.case_insensitive() { ", case-insensitive filesystem" } else { "" },
             if git { "" } else { ", .git not synced" }
         ));
-        if git && repo_inside(&root) {
-            log.line(&format!(
-                "{label}: note: .git directories sync file by file. Until git-aware sync (M6), don't run git in \
-                 the same repo on two devices at once, or set git = \"ignore\" for this folder"
-            ));
-        }
         threads.push(std::thread::Builder::new().name(format!("folder-{label}")).spawn(move || actor.run(rx))?);
         let watcher = Watcher::start(tree, ChannelSink { tx }, WatchConfig::default())
             .with_context(|| format!("watching {}", root.display()))?;
@@ -518,7 +512,10 @@ fn run(verbose: bool, blind_only: bool) -> Result<()> {
     }
 
     rt.block_on(async {
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
     });
     log.line("shutting down");
     drop(watchers);

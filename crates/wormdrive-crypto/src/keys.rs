@@ -345,6 +345,7 @@ mod tests {
             author: ShortId(1),
             committed_ns: 6,
             batch: None,
+            batch_end: None,
         }
     }
 
