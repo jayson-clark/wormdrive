@@ -30,7 +30,7 @@ use wormdrive_core::{DeviceId, FolderId, Identity, MemberEntry, Removal, RootId}
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::pq::{self, EphemeralKem};
-use crate::{DeviceKey, random, verify_hybrid};
+use crate::{DeviceKey, FolderKey, random, verify_hybrid};
 
 pub const PAIR_VERSION: u16 = 4;
 /// A code is good for this long (docs/06).
@@ -103,7 +103,7 @@ pub struct FolderGrant {
     #[zeroize(skip)]
     pub git: Option<String>,
     /// `(epoch, key)`. Empty for a blind joiner.
-    pub keys: Vec<(u32, [u8; 32])>,
+    pub keys: Vec<(u32, FolderKey)>,
     /// The membership entries (all of them, including the joiner's new one) and
     /// removals: the joiner works out the list from them.
     #[zeroize(skip)]
@@ -392,7 +392,7 @@ mod tests {
                 root: RootId { device: DeviceId([2; 32]), keys: [4; 32] },
                 path: "~/code".into(),
                 git: None,
-                keys: vec![(0, [7; 32])],
+                keys: vec![(0, [7; 32].into())],
                 members: Vec::new(),
                 removals: Vec::new(),
             }],
@@ -426,7 +426,7 @@ mod tests {
         assert_eq!(j.port, 7464);
         let g = rb.unwrap();
         assert_eq!(g.inviter_name, "a");
-        assert_eq!(g.folders[0].keys, vec![(0, [7; 32])]);
+        assert_eq!(g.folders[0].keys, vec![(0, [7; 32].into())]);
         assert_eq!(g.peers[0].name, "c");
     }
 

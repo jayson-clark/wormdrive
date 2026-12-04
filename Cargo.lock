@@ -290,7 +290,6 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures 0.3.1",
- "memmap2",
  "rayon-core",
 ]
 
@@ -2097,15 +2096,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
-name = "memmap2"
-version = "0.9.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "mio"
 version = "1.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3779,8 +3769,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
 dependencies = [
  "indexmap",
+ "serde_core",
+ "serde_spanned",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 
@@ -4525,8 +4518,10 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "toml",
+ "toml_edit",
  "unicode-normalization",
  "wormdrive-chunk",
 ]
@@ -4570,6 +4565,7 @@ dependencies = [
  "ignore",
  "tempfile",
  "wormdrive-core",
+ "wormdrive-git",
 ]
 
 [[package]]
@@ -4577,7 +4573,9 @@ name = "wormdrive-index"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.4.3",
+ "postcard",
  "rusqlite",
+ "tempfile",
  "thiserror 2.0.21",
  "wormdrive-chunk",
  "wormdrive-core",
@@ -4602,6 +4600,7 @@ dependencies = [
  "wormdrive-chunk",
  "wormdrive-core",
  "wormdrive-crypto",
+ "zeroize",
 ]
 
 [[package]]

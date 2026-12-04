@@ -17,7 +17,7 @@ pub const ALPN: &[u8] = b"wormdrive/1";
 /// and key rotation. 5 (M6): `Record::batch_end`, `.git` changes applied a
 /// repository at a time. 6: post-quantum keys in the membership list, hybrid
 /// signatures and key grants, `Control::Auth`. Peers must speak the same version until v1.0.
-pub const PROTOCOL: u16 = 6;
+pub const PROTOCOL: u16 = 8;
 
 /// Files up to this size travel inline with the change that announces them
 /// (docs/05, "Small-change fast path").
@@ -39,8 +39,6 @@ pub enum Role {
 pub struct FolderHello {
     pub folder: FolderId,
     pub role: Role,
-    /// The newest folder key epoch the sender holds.
-    pub key_epoch: u32,
 }
 
 /// Messages on the control stream (one per connection, opened by the dialer).
@@ -73,9 +71,6 @@ pub enum Control {
         sent_ns: i64,
         remote_ns: i64,
     },
-    Bye {
-        reason: String,
-    },
     /// Each side's first message: its post-quantum keys, and its signature over this
     /// TLS session (docs/06, "Connections"). `Hello` follows once it checks out.
     Auth {
@@ -89,10 +84,21 @@ pub enum Control {
 pub enum FolderMsg {
     /// "This is what I hold": sent at connect and as a periodic consistency check.
     /// The receiver replies with the entries the sender is missing.
-    Frontier(Frontier),
+    Frontier {
+        held: Frontier,
+        /// How many `Entries` messages from the receiver the sender had handled by
+        /// then, on this connection: later ones are still on their way, anything
+        /// else missing from `held` was lost or refused.
+        seen: u64,
+    },
     /// Log entries: a push of new changes, or a reply to `Frontier`. Oldest first
-    /// per origin.
-    Entries(Vec<Envelope>),
+    /// per origin. `more`: there's more to send; say [`FolderMsg::More`] to get it.
+    Entries { envs: Vec<Envelope>, more: bool },
+    /// Go on sending entries: an `Entries` with `more` arrived and was handled.
+    More,
+    /// Identifies the membership entries, removals and key grants the sender knows.
+    /// Sent at connect; if the receiver's are different, it sends all of its own.
+    Known([u8; 32]),
     /// Content of small files, sent just before the `Entries` that reference it, so
     /// the receiver needn't ask for it (trusted peers only).
     Inline(Vec<(ChunkId, Vec<u8>)>),

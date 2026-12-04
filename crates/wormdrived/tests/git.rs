@@ -71,16 +71,6 @@ pub fn head(dir: &Path) -> String {
     git(dir, &["rev-parse", "HEAD"]).stdout.iter().map(|&b| b as char).collect::<String>().trim().to_string()
 }
 
-fn pair(inviter: &Dev, joiner: &Dev, extra: &[&str]) {
-    let tcp = free_tcp_port();
-    let (mut child, code) = start_pair(inviter, tcp);
-    let from = format!("127.0.0.1:{tcp}");
-    let mut args = vec!["join", &code, "--from", &from];
-    args.extend_from_slice(extra);
-    assert!(joiner.worm(&args).status.success(), "join failed");
-    assert!(wait_exit(&mut child, Duration::from_secs(10)).success(), "worm pair failed");
-}
-
 /// Two paired devices syncing `repo` (a git repository with one commit).
 pub fn two_devices(tmp: &Path) -> (Dev, Dev) {
     let mut laptop = Dev::new(tmp, "laptop");
@@ -435,4 +425,39 @@ fn torture() {
     let conflicts = refs(&dirs[0]).lines().filter(|l| l.contains("refs/wormdrive/conflicts/")).count();
     eprintln!("final refs ({conflicts} conflict refs):\n{}", refs(&dirs[0]));
     eprintln!("ops: {ops:?}");
+}
+
+/// Each device keeps its own filesystem settings in `.git/config`. And a device that joins
+/// later gets the repository, even if no device has the index on disk as published any more.
+#[test]
+fn config_stays_local_and_late_joiners_get_the_index() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, b) = two_devices(t.path());
+    let (ra, rb) = (a.folder.join("repo"), b.folder.join("repo"));
+    git_ok(&rb, &["config", "core.filemode", "false"]);
+    // Its own settings reach no one else, and survive changes from there.
+    std::thread::sleep(Duration::from_secs(2));
+    git_ok(&ra, &["config", "test.x", "1"]);
+    wait_for("the setting", Duration::from_secs(20), &[&a, &b], || git(&rb, &["config", "test.x"]).stdout == b"1\n");
+    assert_eq!(git_ok(&rb, &["config", "core.filemode"]).trim(), "false");
+    assert_eq!(git_ok(&ra, &["config", "core.filemode"]).trim(), "true");
+
+    for r in [&ra, &rb] {
+        fs::File::options()
+            .write(true)
+            .open(r.join("README.md"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now())
+            .unwrap();
+        git_ok(r, &["status"]);
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    let mut c = Dev::new(t.path(), "third");
+    pair(&a, &c, &["--to", &c.folder.to_string_lossy()]);
+    c.start_with(&["-v"]);
+    let rc = c.folder.join("repo");
+    wait_for("the third device has the repository", Duration::from_secs(30), &[&a, &b, &c], || {
+        rc.join(".git/index").exists() && head(&rc) == head(&ra)
+    });
+    assert_eq!(git_ok(&rc, &["status", "--short"]), "");
 }

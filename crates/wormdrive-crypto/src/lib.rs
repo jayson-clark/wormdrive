@@ -8,6 +8,7 @@
 //! Every signature, KDF and AEAD input carries a `wormdrive/v1/…` domain string.
 
 mod keys;
+pub mod keystore;
 pub mod members;
 pub mod pair;
 mod pq;

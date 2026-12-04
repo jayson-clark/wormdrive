@@ -45,7 +45,7 @@ impl Device {
         let mut secret = [0u8; 32];
         getrandom(&mut secret);
         fs::write(home.join("data/device.key"), hex(&secret)).unwrap();
-        let id = wormdrive_net::iroh::SecretKey::from_bytes(&secret).public().to_string();
+        let id = wormdrive_crypto::DeviceKey::from_secret(&secret).id().to_hex();
         let port = free_port();
         Device { name, secret, folder: fs::canonicalize(&folder).unwrap(), home, id, port, child: None }
     }

@@ -26,7 +26,7 @@ use wormdrive_core::{DeviceId, DeviceKeys, FolderId, Identity, KeyGrant};
 use zeroize::Zeroizing;
 
 use crate::keys::{open, seal};
-use crate::{CryptoError, DeviceKey, pq, random, verify_hybrid};
+use crate::{CryptoError, DeviceKey, FolderKey, pq, random, verify_hybrid};
 
 const GRANT_SIG: &[u8] = b"wormdrive/v1/key-grant";
 
@@ -83,7 +83,7 @@ pub fn grant_key(
     by: &DeviceKey,
     folder: FolderId,
     epoch: u32,
-    key: &[u8; 32],
+    key: &FolderKey,
     to: &Identity,
     at_ns: i64,
 ) -> Result<KeyGrant, CryptoError> {
@@ -95,7 +95,7 @@ pub fn grant_key(
     let (kem, kem_shared) = pq::encapsulate(&to.keys.kem)?;
     let k = wrap_key(&shared, &eph, &p_to, &kem_shared, &kem, &to.keys.kem)?;
     let to = to.device;
-    let sealed = seal(&k, key, &aad(&folder, epoch, &to, &by.id()));
+    let sealed = seal(&k, key.bytes(), &aad(&folder, epoch, &to, &by.id()));
     let mut g = KeyGrant { folder, epoch, to, by: by.id(), at_ns, ephemeral: eph, kem, sealed, signature: Vec::new() };
     g.signature = by.sign_hybrid(&grant_bytes(&g));
     Ok(g)
@@ -108,7 +108,7 @@ pub fn verify_grant(g: &KeyGrant, keys: &DeviceKeys) -> bool {
 
 /// Open a grant made out to us. The caller checks `g.by` is a trusted member, whose
 /// keys are `by`.
-pub fn open_grant(me: &DeviceKey, g: &KeyGrant, by: &DeviceKeys) -> Result<[u8; 32], CryptoError> {
+pub fn open_grant(me: &DeviceKey, g: &KeyGrant, by: &DeviceKeys) -> Result<FolderKey, CryptoError> {
     if g.to != me.id() {
         return Err(CryptoError::Malformed);
     }
@@ -120,7 +120,7 @@ pub fn open_grant(me: &DeviceKey, g: &KeyGrant, by: &DeviceKeys) -> Result<[u8; 
     let kem_shared = me.decapsulate(&g.kem)?;
     let k = wrap_key(&shared, &g.ephemeral, &p_me, &kem_shared, &g.kem, &me.identity().keys.kem)?;
     let plain = Zeroizing::new(open(&k, &g.sealed, &aad(&g.folder, g.epoch, &g.to, &g.by))?);
-    <[u8; 32]>::try_from(plain.as_slice()).map_err(|_| CryptoError::Malformed)
+    <[u8; 32]>::try_from(plain.as_slice()).map(FolderKey::from_bytes).map_err(|_| CryptoError::Malformed)
 }
 
 const LIVESET_SIG: &[u8] = b"wormdrive/v1/liveset";
@@ -178,9 +178,9 @@ mod tests {
     #[test]
     fn grant_roundtrip() {
         let (a, b) = (DeviceKey::generate(), DeviceKey::generate());
-        let g = grant_key(&a, F, 3, &[7; 32], &b.identity(), 1).unwrap();
+        let g = grant_key(&a, F, 3, &[7; 32].into(), &b.identity(), 1).unwrap();
         assert!(verify_grant(&g, &a.identity().keys));
-        assert_eq!(open_grant(&b, &g, &a.identity().keys).unwrap(), [7; 32]);
+        assert_eq!(open_grant(&b, &g, &a.identity().keys).unwrap(), [7; 32].into());
         // Not for a: a can't open it, nor can anyone else.
         assert!(open_grant(&a, &g, &a.identity().keys).is_err());
         let mut to_a = g.clone();
@@ -191,7 +191,7 @@ mod tests {
     #[test]
     fn tampered_grants_are_rejected() {
         let (a, b, x) = (DeviceKey::generate(), DeviceKey::generate(), DeviceKey::generate());
-        let g = grant_key(&a, F, 3, &[7; 32], &b.identity(), 1).unwrap();
+        let g = grant_key(&a, F, 3, &[7; 32].into(), &b.identity(), 1).unwrap();
         let mut t = g.clone();
         t.epoch = 4;
         assert!(open_grant(&b, &t, &a.identity().keys).is_err(), "epoch");
@@ -218,7 +218,7 @@ mod tests {
         assert!(open_grant(&b, &t, &a.identity().keys).is_err(), "signature");
         // x's own grant of x's own key verifies, but names x: the caller refuses
         // grants from non-members.
-        let own = grant_key(&x, F, 3, &[9; 32], &b.identity(), 1).unwrap();
+        let own = grant_key(&x, F, 3, &[9; 32].into(), &b.identity(), 1).unwrap();
         assert_eq!(own.by, x.id());
         // A low-order ephemeral key.
         let mut t = g.clone();

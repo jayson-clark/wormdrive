@@ -19,18 +19,6 @@ use common::*;
 const MARKERS: &[&str] =
     &["secret-plan-QZX", "private-dir-WVK", "PLAINTEXT-MARKER-JJQ", "small-contents-KPF", "edited-while-away-HHT"];
 
-/// Join `joiner` to `inviter`'s folders with a code; `extra` goes to `worm join`.
-fn pair(inviter: &Dev, joiner: &Dev, extra: &[&str]) {
-    let tcp = free_tcp_port();
-    let (mut child, code) = start_pair(inviter, tcp);
-    let from = format!("127.0.0.1:{tcp}");
-    let mut args = vec!["join", &code, "--from", &from];
-    args.extend_from_slice(extra);
-    let out = joiner.worm(&args);
-    assert!(out.status.success(), "join failed");
-    assert!(wait_exit(&mut child, Duration::from_secs(10)).success(), "worm pair failed");
-}
-
 /// Files under `dir` that contain any marker, and which.
 fn plaintext_on_disk(dir: &Path) -> Vec<String> {
     let mut found = Vec::new();

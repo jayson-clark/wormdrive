@@ -18,16 +18,18 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use wormdrive_chunk::ChunkId;
-use wormdrive_index::{Index, SealedLoc};
+use wormdrive_index::{Index, SealedLoc, Writer};
 
 use crate::Error;
 
 /// Pack files are closed at this size.
 pub const PACK_MAX: u64 = 64 * 1024 * 1024;
 /// Largest sealed chunk accepted (chunks are at most 256 KiB, plus overhead).
-pub const SEALED_MAX: usize = 1024 * 1024;
+pub const SEALED_MAX: usize = wormdrive_chunk::LARGEST_CHUNK + 1024;
 /// Smallest: epoch, nonce and tag.
 const SEALED_MIN: usize = 4 + 24 + 16;
+/// Bytes copied at a time when rewriting a pack.
+const COPY_BYTES: usize = 8 * 1024 * 1024;
 const ENTRY_HEADER: u64 = 32 + 4;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +38,20 @@ pub struct GcStats {
     pub bytes: u64,
     pub packs_rewritten: u64,
     pub packs_removed: u64,
+}
+
+/// Chunks appended to packs, for the index.
+#[derive(Default)]
+struct Added {
+    chunks: Vec<(ChunkId, SealedLoc)>,
+    packs: Vec<(u64, u64)>,
+}
+
+impl Added {
+    fn record(&self, w: &mut Writer) -> wormdrive_index::Result<()> {
+        self.packs.iter().try_for_each(|(p, size)| w.pack_put(*p, *size))?;
+        self.chunks.iter().try_for_each(|(id, loc)| w.sealed_put(id, loc))
+    }
 }
 
 pub struct PackStore {
@@ -61,91 +77,101 @@ impl PackStore {
 
     /// The pack to append to: the last one, if it has room, else a new one.
     fn current(&mut self, idx: &Index) -> Result<&mut (u64, File, u64), Error> {
-        if self.current.as_ref().is_some_and(|(_, _, size)| *size >= PACK_MAX) {
-            self.current = None;
-        }
-        if self.current.is_none() {
-            let packs = idx.packs()?;
-            let (pack, size) = match packs.last() {
-                Some((p, bytes, _)) if *bytes < PACK_MAX => (*p, *bytes),
-                Some((p, _, _)) => (p + 1, 0),
-                None => (1, 0),
+        if self.current.as_ref().is_none_or(|(_, _, size)| *size >= PACK_MAX) {
+            let pack = match idx.packs()?.last() {
+                Some((p, bytes, _)) if *bytes < PACK_MAX => *p,
+                Some((p, _, _)) => p + 1,
+                None => 1,
             };
-            let f = OpenOptions::new().create(true).append(true).open(self.path(pack)).map_err(io)?;
-            // A crash can leave bytes past what the index knows: they're garbage
-            // and get rewritten away, but new entries go after them.
-            let on_disk = f.metadata().map_err(io)?.len();
-            self.current = Some((pack, f, size.max(on_disk)));
+            return self.start(pack);
         }
-        Ok(self.current.as_mut().expect("just set"))
+        Ok(self.current.as_mut().expect("just checked"))
+    }
+
+    fn start(&mut self, pack: u64) -> Result<&mut (u64, File, u64), Error> {
+        let f = OpenOptions::new().create(true).append(true).open(self.path(pack)).map_err(io)?;
+        // A crash can leave bytes the index doesn't know: they're garbage and get
+        // rewritten away, but new entries go after them.
+        let size = f.metadata().map_err(io)?.len();
+        Ok(self.current.insert((pack, f, size)))
     }
 
     /// Store sealed chunks we don't have yet. Returns how many are stored now
     /// (new or already there); malformed ones are skipped.
     pub fn put(&mut self, idx: &mut Index, chunks: Vec<(ChunkId, Vec<u8>)>, now_ns: i64) -> Result<u32, Error> {
         let mut stored = 0u32;
-        let mut rows: Vec<(ChunkId, SealedLoc)> = Vec::new();
-        let mut buf = Vec::new();
-        let mut touched = None;
+        let mut new: Vec<(ChunkId, Vec<u8>, i64)> = Vec::new();
         for (id, bytes) in chunks {
             if !(SEALED_MIN..=SEALED_MAX).contains(&bytes.len()) {
                 continue;
             }
-            if idx.sealed_get(&id)?.is_some() || rows.iter().any(|(r, _)| *r == id) {
-                stored += 1;
-                continue;
+            stored += 1;
+            if idx.sealed_get(&id)?.is_none() && !new.iter().any(|(n, ..)| *n == id) {
+                new.push((id, bytes, now_ns));
             }
-            let cur = self.current(idx)?;
-            let (pack, size) = (cur.0, cur.2);
-            buf.clear();
+        }
+        let added = self.append(idx, &new)?;
+        idx.write(|w| added.record(w))?;
+        Ok(stored)
+    }
+
+    /// Append chunks to packs and sync them. The index doesn't know them yet.
+    fn append(&mut self, idx: &Index, chunks: &[(ChunkId, Vec<u8>, i64)]) -> Result<Added, Error> {
+        let res = self.try_append(idx, chunks);
+        if res.is_err() {
+            // Part of an entry may be there: ask the file where it ends.
+            self.current = None;
+        }
+        res
+    }
+
+    fn try_append(&mut self, idx: &Index, chunks: &[(ChunkId, Vec<u8>, i64)]) -> Result<Added, Error> {
+        let mut added = Added::default();
+        for (id, bytes, stored_ns) in chunks {
+            // `current` opens packs by what the index says, so a full one is named here.
+            let next = added.packs.last().filter(|(_, size)| *size >= PACK_MAX).map(|(p, _)| p + 1);
+            let cur = match next {
+                Some(p) => self.start(p)?,
+                None => self.current(idx)?,
+            };
+            let mut buf = Vec::with_capacity(bytes.len() + ENTRY_HEADER as usize);
             buf.extend_from_slice(&id.0);
             buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-            buf.extend_from_slice(&bytes);
+            buf.extend_from_slice(bytes);
             cur.1.write_all(&buf).map_err(io)?;
+            let loc =
+                SealedLoc { pack: cur.0, offset: cur.2 + ENTRY_HEADER, len: bytes.len() as u32, stored_ns: *stored_ns };
             cur.2 += buf.len() as u64;
-            rows.push((
-                id,
-                SealedLoc { pack, offset: size + ENTRY_HEADER, len: bytes.len() as u32, stored_ns: now_ns },
-            ));
-            touched = Some(pack);
-            stored += 1;
+            added.chunks.push((*id, loc));
+            match added.packs.last_mut() {
+                Some((p, size)) if *p == cur.0 => *size = cur.2,
+                _ => added.packs.push((cur.0, cur.2)),
+            }
             if cur.2 >= PACK_MAX {
                 cur.1.sync_data().map_err(io)?;
-                let (p, sz) = (cur.0, cur.2);
-                idx.write(|w| w.pack_put(p, sz))?;
             }
         }
-        if let Some((pack, f, size)) = &self.current
-            && touched.is_some()
-        {
+        if let Some((_, f, _)) = self.current.as_ref().filter(|_| !chunks.is_empty()) {
             f.sync_data().map_err(io)?;
-            let (p, sz) = (*pack, *size);
-            idx.write(|w| {
-                w.pack_put(p, sz)?;
-                for (id, loc) in &rows {
-                    w.sealed_put(id, loc)?;
-                }
-                Ok(())
-            })?;
         }
-        Ok(stored)
+        Ok(added)
     }
 
     /// A stored sealed chunk.
     pub fn get(&mut self, idx: &Index, id: &ChunkId) -> Option<Vec<u8>> {
         let loc = idx.sealed_get(id).ok()??;
-        self.read(&loc)
+        self.read(id, &loc)
     }
 
-    fn read(&mut self, loc: &SealedLoc) -> Option<Vec<u8>> {
+    fn read(&mut self, id: &ChunkId, loc: &SealedLoc) -> Option<Vec<u8>> {
         if !self.readers.contains_key(&loc.pack) {
             let f = File::open(self.path(loc.pack)).ok()?;
             self.readers.insert(loc.pack, f);
         }
         let f = self.readers.get(&loc.pack)?;
-        let mut b = vec![0u8; loc.len as usize];
-        f.read_exact_at(&mut b, loc.offset).ok()?;
-        Some(b)
+        let mut b = vec![0u8; ENTRY_HEADER as usize + loc.len as usize];
+        f.read_exact_at(&mut b, loc.offset - ENTRY_HEADER).ok()?;
+        (b[..32] == id.0).then(|| b.split_off(ENTRY_HEADER as usize))
     }
 
     /// Drop chunks outside the live set stored before `before_ns`, then rewrite
@@ -158,8 +184,6 @@ impl PackStore {
             st.chunks = garbage.len() as u64;
             st.bytes = garbage.iter().map(|(_, l)| l.len as u64).sum();
         }
-        // Start a new pack for what's moved, so no pack is read and written at once.
-        self.current = None;
         let packs = idx.packs()?;
         let last = packs.last().map(|p| p.0);
         for (pack, bytes, live) in packs {
@@ -167,18 +191,28 @@ impl PackStore {
                 self.drop_pack(idx, pack)?;
                 st.packs_removed += 1;
             } else if live * 2 < bytes && Some(pack) != last {
-                let entries = idx.sealed_in_pack(pack)?;
-                let mut moved = Vec::with_capacity(entries.len());
-                for (id, loc) in entries {
-                    if let Some(b) = self.read(&loc) {
-                        moved.push((id, b, loc.stored_ns));
+                // Copy first, then point the index at the copies, then drop the pack: a
+                // crash at any point loses nothing. Chunks that can't be read are
+                // forgotten, so they're reported missing and sent again.
+                let mut left = idx.sealed_in_pack(pack)?.into_iter().peekable();
+                while left.peek().is_some() {
+                    let mut moved = Vec::new();
+                    let mut lost = Vec::new();
+                    let mut size = 0;
+                    while size < COPY_BYTES
+                        && let Some((id, loc)) = left.next()
+                    {
+                        size += loc.len as usize;
+                        match self.read(&id, &loc) {
+                            Some(b) => moved.push((id, b, loc.stored_ns)),
+                            None => lost.push(id),
+                        }
                     }
-                }
-                // Re-add under their old stored time (put() skips ids it has, so
-                // drop the rows first, in the same transaction order).
-                idx.write(|w| moved.iter().try_for_each(|(id, _, _)| w.sealed_remove(id)))?;
-                for (id, b, stored) in moved {
-                    self.put(idx, vec![(id, b)], stored)?;
+                    let added = self.append(idx, &moved)?;
+                    idx.write(|w| {
+                        lost.iter().try_for_each(|id| w.sealed_remove(id))?;
+                        added.record(w)
+                    })?;
                 }
                 self.drop_pack(idx, pack)?;
                 st.packs_rewritten += 1;
@@ -248,5 +282,52 @@ mod tests {
         assert_eq!(ps.get(&idx, &ids[0]).unwrap(), sealed(0, 100));
         assert_eq!(ps.get(&idx, &ChunkId([7; 32])).unwrap(), sealed(7, 50));
         assert_eq!(idx.sealed_get(&ids[0]).unwrap().unwrap().stored_ns, 10, "keeps its stored time");
+    }
+
+    /// A chunk that can't be read must not count as stored once its pack is gone,
+    /// and a failure before the index is updated leaves everything where it was.
+    #[test]
+    fn gc_survives_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = Index::open_in_memory().unwrap();
+        let mut ps = PackStore::open(dir.path()).unwrap();
+        let ids: Vec<ChunkId> = (1..=3).map(|n| ChunkId([n; 32])).collect();
+        ps.put(&mut idx, ids.iter().map(|id| (*id, sealed(id.0[0], 100))).collect(), 10).unwrap();
+        idx.write(|w| w.pack_put(1, PACK_MAX)).unwrap();
+        ps.current = None;
+        ps.put(&mut idx, vec![(ChunkId([7; 32]), sealed(7, 50))], 10).unwrap();
+        let all = [&ids[..], &[ChunkId([7; 32])]].concat();
+        idx.write(|w| w.liveset_replace(20, &all)).unwrap();
+
+        idx.fail_commits(1);
+        assert!(ps.gc(&mut idx, 5).is_err());
+        ids.iter().for_each(|id| assert!(ps.get(&idx, id).is_some()));
+
+        // The last entry's bytes are cut off.
+        let pack = dir.path().join("pack-00000001.pack");
+        File::options().write(true).open(&pack).unwrap().set_len(3 * (100 + ENTRY_HEADER) - 1).unwrap();
+        ps.gc(&mut idx, 5).unwrap();
+        assert!(!pack.exists());
+        assert!(ps.get(&idx, &ids[0]).is_some() && ps.get(&idx, &ids[1]).is_some());
+        assert_eq!(idx.liveset_missing().unwrap(), vec![ids[2]]);
+    }
+
+    /// After an append that stopped halfway, what follows is still found.
+    #[test]
+    fn failed_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = Index::open_in_memory().unwrap();
+        let mut ps = PackStore::open(dir.path()).unwrap();
+        let id = |n: u8| ChunkId([n; 32]);
+        ps.put(&mut idx, vec![(id(1), sealed(1, 100))], 1).unwrap();
+        // The disk fills up: part of the next entry gets there, and the write fails.
+        let pack = dir.path().join("pack-00000001.pack");
+        OpenOptions::new().append(true).open(&pack).unwrap().write_all(b"part of an entry").unwrap();
+        ps.current.as_mut().unwrap().1 = File::open(&pack).unwrap();
+        assert!(ps.put(&mut idx, vec![(id(2), sealed(2, 100))], 2).is_err());
+        ps.put(&mut idx, vec![(id(3), sealed(3, 100))], 3).unwrap();
+        assert_eq!(ps.get(&idx, &id(1)), Some(sealed(1, 100)));
+        assert_eq!(ps.get(&idx, &id(2)), None);
+        assert_eq!(ps.get(&idx, &id(3)), Some(sealed(3, 100)));
     }
 }

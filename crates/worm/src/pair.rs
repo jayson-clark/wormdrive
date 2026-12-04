@@ -11,6 +11,8 @@
 use std::io::{BufRead, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -19,13 +21,14 @@ use wormdrive_core::wire::Role;
 use wormdrive_core::{DeviceId, FolderId, MemberEntry, Removal, now_ns};
 use wormdrive_crypto::pair::{self, Code, FolderGrant, Grant, Joiner, Offer, PairError, PeerInfo};
 use wormdrive_crypto::recovery::{self, KdfParams, KitContents, KitFolder};
-use wormdrive_crypto::{DeviceKey, FolderKeys, Membership, sign_member};
+use wormdrive_crypto::{DeviceKey, FolderKeys, Membership, keystore, sign_member};
 use wormdrive_index::Index;
 
 use crate::fmt::tilde;
 
 pub fn device_key() -> Result<DeviceKey> {
-    Ok(DeviceKey::from_secret(&config::device_secret()?))
+    let secret = keystore::device_secret()?;
+    Ok(DeviceKey::from_secret(&secret))
 }
 
 fn index_for(id: &FolderId) -> Result<Index> {
@@ -98,7 +101,7 @@ pub fn create_folder(dir: &Path, git: Option<String>) -> Result<()> {
     let me = device_key()?;
     let id = FolderId::random();
     let keys = FolderKeys::generate(id);
-    config::save_folder_keys(&id, &keys.export())?;
+    keystore::save_folder_keys(&id, &keys.export())?;
     let genesis = sign_member(&me, id, &me.identity(), &cfg.device.name, Role::Trusted, now_ns());
     put_members(&id, &[genesis])?;
     cfg.folders.push(FolderConfig {
@@ -107,6 +110,7 @@ pub fn create_folder(dir: &Path, git: Option<String>) -> Result<()> {
         path: root.clone(),
         git,
         blind: false,
+        ignore: None,
     });
     cfg.save(&path)?;
     println!("Syncing {} as folder {}.", tilde(&root), &id.to_hex()[..8]);
@@ -117,9 +121,20 @@ pub fn create_folder(dir: &Path, git: Option<String>) -> Result<()> {
 
 pub use wormdrive_net::local_ips;
 
+/// A line of `worm pair --json`: `{"code": …}`, `{"paired": …}` or `{"error": …}`.
+pub fn event(what: &str, value: &str) {
+    println!("{}", serde_json::json!({ what: value }));
+}
+
+fn say(json: bool, text: &str) {
+    if !json {
+        println!("{text}");
+    }
+}
+
 /// `worm pair`: let one new device join, with a code. `tailnet`: listen only on
 /// the tailnet (the default in tailnet-only mode).
-pub fn pair(dirs: &[PathBuf], qr: bool, port: Option<u16>, tailnet: bool, attached: bool) -> Result<()> {
+pub fn pair(dirs: &[PathBuf], qr: bool, port: Option<u16>, tailnet: bool, json: bool) -> Result<()> {
     let cfg_path = config::config_path()?;
     let cfg = Config::load(&cfg_path)?;
     let me = device_key()?;
@@ -165,39 +180,66 @@ pub fn pair(dirs: &[PathBuf], qr: bool, port: Option<u16>, tailnet: bool, attach
     let addrs: Vec<String> = ips.iter().map(|ip| SocketAddr::new(*ip, port).to_string()).collect();
     let code = Code::new(addrs);
     let names: Vec<String> = folders.iter().map(|f| tilde(&f.path)).collect();
-    println!("Sharing {} with one new device.", names.join(", "));
-    println!("\nOn the new device, run:\n\n  worm join {}\n", code.display());
-    if qr {
+    if json {
+        event("code", &code.display());
+    }
+    say(json, &format!("Sharing {} with one new device.", names.join(", ")));
+    say(json, &format!("\nOn the new device, run:\n\n  worm join {}\n", code.display()));
+    if qr && !json {
         print_qr(&code.display())?;
     }
-    println!("The code works once and expires in {} minutes. Waiting on TCP port {port}…", pair::CODE_TTL_SECS / 60);
+    say(
+        json,
+        &format!(
+            "The code works once and expires in {} minutes. Waiting on TCP port {port}…",
+            pair::CODE_TTL_SECS / 60
+        ),
+    );
 
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + Duration::from_secs(pair::CODE_TTL_SECS);
+    let shared = Arc::new(Inviting { cfg_path, me, folders, code, used: AtomicBool::new(false) });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut open: Vec<(Instant, TcpStream)> = Vec::new();
     loop {
+        // However slowly it talks, a connection gets a minute.
+        open.retain(|(since, s)| {
+            let fresh = since.elapsed() < Duration::from_secs(60);
+            if !fresh {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            fresh
+        });
         if Instant::now() >= deadline {
             bail!("the code expired; run `worm pair` again");
         }
         // SAFETY: getppid has no preconditions.
-        if attached && unsafe { libc::getppid() } == 1 {
+        if json && unsafe { libc::getppid() } == 1 {
             bail!("cancelled");
         }
-        let (mut stream, remote) = match listener.accept() {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(100));
-                continue;
+        match listener.accept() {
+            // Each on its own thread: one that says nothing holds up no one.
+            Ok((stream, remote)) if Arc::strong_count(&shared) <= MAX_ATTEMPTS => {
+                let held = stream.try_clone()?;
+                open.push((Instant::now(), stream.try_clone()?));
+                let (shared, tx) = (shared.clone(), tx.clone());
+                std::thread::spawn(move || {
+                    let res = attempt(&shared, stream, remote);
+                    let _ = held.shutdown(std::net::Shutdown::Both);
+                    let _ = tx.send((remote, res));
+                });
             }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e.into()),
-        };
-        stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-        let res = pair::invite(&mut stream, &code, &me, |j| {
-            offer(&cfg_path, &me, &folders, j, remote).map_err(|e| format!("{e:#}"))
-        });
+        }
+        let Ok((remote, res)) = rx.recv_timeout(Duration::from_millis(100)) else { continue };
         match res {
             Ok(j) => {
+                if json {
+                    event("paired", &j.name);
+                    return Ok(());
+                }
                 println!(
                     "\nPaired with {} ({}). It's now a {}member of {}.",
                     j.name,
@@ -208,7 +250,6 @@ pub fn pair(dirs: &[PathBuf], qr: bool, port: Option<u16>, tailnet: bool, attach
                 if j.blind {
                     println!("It holds no keys: it stores and forwards sealed records and content only.");
                 }
-                println!("A running wormdrived picks it up within a few seconds.");
                 return Ok(());
             }
             // Not someone with the code: keep waiting.
@@ -219,6 +260,41 @@ pub fn pair(dirs: &[PathBuf], qr: bool, port: Option<u16>, tailnet: bool, attach
     }
 }
 
+/// Connections handled at once.
+const MAX_ATTEMPTS: usize = 32;
+
+/// What each connection to `worm pair` needs.
+struct Inviting {
+    cfg_path: PathBuf,
+    me: DeviceKey,
+    folders: Vec<FolderConfig>,
+    code: Code,
+    /// Someone proved they have the code.
+    used: AtomicBool,
+}
+
+fn attempt(s: &Inviting, mut stream: TcpStream, remote: SocketAddr) -> std::result::Result<Joiner, PairError> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let mut entries = Vec::new();
+    let mut late = false;
+    let res = pair::invite(&mut stream, &s.code, &s.me, |j| {
+        late = s.used.swap(true, Ordering::SeqCst);
+        if late {
+            return Err("that code was just used".into());
+        }
+        offer(&s.cfg_path, &s.me, &s.folders, j, remote, &mut entries).map_err(|e| format!("{e:#}"))
+    });
+    // The first one with the code decides how this ends.
+    let j = if late { Err(PairError::WrongCode) } else { res }?;
+    for (id, e) in &entries {
+        put_members(id, std::slice::from_ref(e)).map_err(|e| PairError::Protocol(format!("{e:#}")))?;
+    }
+    crate::service::index_changed();
+    Ok(j)
+}
+
 fn print_qr(text: &str) -> Result<()> {
     use qrcode::render::unicode::Dense1x2;
     let q = qrcode::QrCode::new(text.as_bytes()).context("making the QR code")?;
@@ -226,9 +302,16 @@ fn print_qr(text: &str) -> Result<()> {
     Ok(())
 }
 
-/// The inviter's decision, once the joiner proved it has the code: add it to each
-/// folder's membership (stored now), note its address, and build the grant.
-fn offer(cfg_path: &Path, me: &DeviceKey, folders: &[FolderConfig], j: &Joiner, remote: SocketAddr) -> Result<Offer> {
+/// The inviter's decision, once the joiner proved it has the code: sign it into each
+/// folder's membership, note its address, and build the grant.
+fn offer(
+    cfg_path: &Path,
+    me: &DeviceKey,
+    folders: &[FolderConfig],
+    j: &Joiner,
+    remote: SocketAddr,
+    entries: &mut Vec<(FolderId, MemberEntry)>,
+) -> Result<Offer> {
     if j.device == me.id() {
         bail!("that's this device");
     }
@@ -240,18 +323,33 @@ fn offer(cfg_path: &Path, me: &DeviceKey, folders: &[FolderConfig], j: &Joiner, 
     for f in folders {
         let id = f.folder_id()?;
         if membership(f)?.removed(&j.device).is_some() {
-            bail!("{} was removed from {}; it can't join again with the same device key", j.name, tilde(&f.path));
+            bail!(
+                "{} was removed from {}. To pair it again, give it a new identity: `worm device reset`, on it",
+                j.name,
+                tilde(&f.path)
+            );
         }
-        let entry = sign_member(me, id, &j.identity, &j.name, role, at);
-        put_members(&id, std::slice::from_ref(&entry))?;
-        let m = membership(f)?;
+        let mut m = membership(f)?;
+        if m.role(&j.device).is_none() {
+            // Stored once the joiner has confirmed.
+            let entry = sign_member(me, id, &j.identity, &j.name, role, at);
+            m.add([entry.clone()]);
+            entries.push((id, entry));
+        }
+        if m.role(&j.device) != Some(role) {
+            bail!(
+                "{} is already in {} with another role. To change it, remove it, then run `worm device reset` on it",
+                j.name,
+                tilde(&f.path)
+            );
+        }
         member_devices.extend(m.entries().map(|e| e.device));
         grants.push(FolderGrant {
             id,
             root: f.root_id()?,
             path: home_relative(&f.path),
             git: f.git.clone(),
-            keys: if j.blind { Vec::new() } else { config::load_folder_keys(&id)? },
+            keys: if j.blind { Vec::new() } else { keystore::load_folder_keys(&id)? },
             members: m.all().cloned().collect(),
             removals: m.all_removals().cloned().collect(),
         });
@@ -394,10 +492,12 @@ fn accept_grant(
     if g.folders.is_empty() {
         bail!("nothing was shared");
     }
-    if to.is_some() && g.folders.len() > 1 {
-        bail!("--to works for one folder; {} were shared", g.folders.len());
-    }
     let mut cfg = Config::load(cfg_path)?;
+    let here = |f: &FolderGrant| cfg.folders.iter().find(|c| c.id == f.id.to_hex());
+    let new = g.folders.iter().filter(|f| here(f).is_none()).count();
+    if to.is_some() && new > 1 {
+        bail!("--to works for one folder; {new} were shared");
+    }
     // Check everything before writing anything.
     let mut plans = Vec::new();
     let want = if blind { Role::Blind } else { Role::Trusted };
@@ -415,8 +515,11 @@ fn accept_grant(
         } else {
             FolderKeys::new(f.id, &f.keys)?;
         }
-        if cfg.folders.iter().any(|c| c.id == f.id.to_hex()) {
-            bail!("folder {} is already set up here", &f.id.to_hex()[..8]);
+        if let Some(c) = here(f) {
+            if c.blind != blind {
+                bail!("this device is already in folder {} with another role", &c.id[..8]);
+            }
+            continue;
         }
         let path = if blind {
             config::folder_dir(&f.id)?
@@ -436,7 +539,7 @@ fn accept_grant(
     }
     for (f, m, path) in plans {
         if !blind {
-            config::save_folder_keys(&f.id, &f.keys)?;
+            keystore::save_folder_keys(&f.id, &f.keys)?;
         }
         put_roster(&f.id, &m.all().cloned().collect::<Vec<_>>(), &m.all_removals().cloned().collect::<Vec<_>>())?;
         cfg.folders.push(FolderConfig {
@@ -445,6 +548,7 @@ fn accept_grant(
             path: path.clone(),
             git: if blind { None } else { f.git.clone() },
             blind,
+            ignore: None,
         });
         set_up.push((path, f.id));
     }
@@ -499,7 +603,7 @@ pub fn recovery_kit(out: Option<&Path>) -> Result<()> {
             id,
             root,
             path: home_relative(&f.path),
-            keys: config::load_folder_keys(&id)?,
+            keys: keystore::load_folder_keys(&id)?,
             members: membership(f)?.entries().cloned().collect(),
         });
     }
@@ -514,7 +618,7 @@ pub fn recovery_kit(out: Option<&Path>) -> Result<()> {
         None => std::env::current_dir()?
             .join(format!("wormdrive-recovery-{}.kit", wormdrive_core::record::utc_minute(now_ns()).replace('-', ""))),
     };
-    config::write_private(&path, text.as_bytes())?;
+    keystore::write_private(&path, text.as_bytes())?;
     std::fs::write(config::data_dir()?.join("recovery-kit-made"), format!("{}\n", path.display()))?;
     println!("Wrote {} ({} folder(s)).", path.display(), contents.folders.len());
     println!("\nRecovery phrase (write it on paper; it's shown only now and stored nowhere):\n");
@@ -565,7 +669,7 @@ pub fn recover(kit: &Path) -> Result<()> {
         let path = expand_home(&f.path);
         std::fs::create_dir_all(&path).with_context(|| format!("creating {}", path.display()))?;
         let path = crate::canonical_dir(&path)?;
-        config::save_folder_keys(&f.id, &f.keys)?;
+        keystore::save_folder_keys(&f.id, &f.keys)?;
         put_members(&f.id, &entries)?;
         cfg.folders.push(FolderConfig {
             id: f.id.to_hex(),
@@ -573,10 +677,12 @@ pub fn recover(kit: &Path) -> Result<()> {
             path: path.clone(),
             git: None,
             blind: false,
+            ignore: None,
         });
         println!("  {} (folder {}){note}", tilde(&path), &f.id.to_hex()[..8]);
     }
     cfg.save(&cfg_path)?;
-    println!("\nThe keys are restored. Content comes back from a blind peer (M5) or from a device you pair with.");
+    println!("\nThe keys are restored. Content comes back from a blind peer or from a device you pair with.");
+    crate::service::config_changed();
     Ok(())
 }

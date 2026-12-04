@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod control;
+pub mod disk;
 pub mod ids;
 pub mod path;
 pub mod record;
@@ -11,7 +12,9 @@ pub mod wire;
 
 pub use ids::{DeviceId, DeviceKeys, FolderId, Identity, RootId, ShortId};
 pub use path::{RelPath, RelPathError};
-pub use record::{Envelope, KeyGrant, MemberEntry, Record, Removal, conflict_copy_path, is_conflict_copy};
+pub use record::{
+    Dropped, Envelope, KeyGrant, MemberEntry, Record, Removal, conflict_copy_path, fingerprint, is_conflict_copy,
+};
 pub use vv::{Causal, VersionVector};
 
 /// What a path is on disk (or was, for tombstones).

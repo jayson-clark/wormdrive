@@ -44,6 +44,9 @@ worm recover <kit>                           # set the kit's folders up on a new
 worm peer add <name> <id> --addr <host:port> # extra addresses for a paired device
 worm device list                             # members of each folder
 worm device remove <name>                    # lost or retired device: remove it, rotate the key
+worm device remove <name> --keep <other>     # ...and keep a device it had added (asked otherwise)
+worm device reset                            # on a removed device: a new identity, to pair it again
+worm folder remove --purge <dir>             # stop syncing it here, and delete its keys and history (files stay)
 ```
 
 A blind peer (a VPS, a NAS) keeps your devices in sync while they're off, without being able to read anything:
@@ -51,16 +54,27 @@ A blind peer (a VPS, a NAS) keeps your devices in sync while they're off, withou
 ```sh
 worm pair                                    # on a trusted device
 worm join <code> --blind                     # on the blind peer
-wormdrived --blind                           # refuses to run if this machine holds any folder key
 ```
 
-Choose how the network is used in `config.toml`:
+Settings are in `config.toml` (in `~/.config/wormdrive`), all optional. A misspelled one is an error:
 
 ```toml
 [network]
 mode = "tailnet-only"   # "default" (discovery + relays) | "tailnet-only" | "lan-only"
 # relays = ["https://relay.example.com"]   # your own iroh-relay servers, in default mode
+
+[device]
+trash_days = 30         # how long replaced and deleted files are kept
+mdns = true             # find other devices on the local network
+blind_only = false      # on a blind peer: refuse to run if it ever holds a folder key
+
+[guard]                 # hold back a directory that gains this much in `window_secs`
+files = 5000
+mb = 500
+window_secs = 60
 ```
+
+Rules for a single folder on this device are described in [docs/02](docs/02-ignore-rules.md).
 
 Other tools:
 

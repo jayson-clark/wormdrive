@@ -139,7 +139,7 @@ Each milestone ends with something runnable and measurable.
 | Idle memory | ≤ 50 MB for 100k tracked files |
 | inotify watches | one per *non-ignored* directory |
 
-Latency is measured continuously: every record carries the commit timestamp in its (encrypted) payload, and the receiver logs apply latency. `worm stats` shows histograms.
+Latency is measured continuously: every record carries the commit timestamp in its (encrypted) payload, and the receiver logs apply latency. The daemon's log shows each.
 
 ## Decisions
 
@@ -155,7 +155,7 @@ Latency is measured continuously: every record carries the commit timestamp in i
 | Hosted service | Self-hosted first, but keep the blind-peer protocol and storage clean enough that a hosted / S3-backed blind peer can be added later. No accounts or billing in v1. |
 | v1 platforms | **macOS and Linux.** Windows and WSL are post-v1. |
 | Folder paths across machines | Suggested, not required: `worm join` defaults to the same path as the inviting device, and warns if it differs and git worktrees are present. |
-| Serialization | `postcard`, with a `worm debug decode` tool for inspection |
+| Serialization | `postcard` |
 | `.git/index` stat churn | Skip stat-only index rewrites (M6): two machines with editors running `git status` sent the index back and forth otherwise. A digest of the index without stat data and rebuilt extensions decides ([07](07-git.md#the-index-file-and-stat-data)). |
 
 ## Open questions

@@ -96,6 +96,12 @@ The synced `index` contains the *sender's* stat data. On the receiver, the first
 
 That rewrite is **not published**. Otherwise two machines that both run `git status` on their own (editors do, every few seconds) would send the index back and forth forever. Each repo keeps a digest of its last synced index that leaves out each entry's stat data and the extensions git rebuilds (cache tree, untracked cache, fsmonitor). Index versions 2–4 are understood, SHA-1 and SHA-256. A local index with the same digest is taken as in sync without being published. An index whose entries changed (`git add`, a checkout) is published as usual.
 
+### Files that differ per device
+
+`core.filemode`, `core.ignorecase`, `core.precomposeunicode` and `core.symlinks` in `.git/config` describe the filesystem the repository is on. When another device's `config` is applied, this device's values of those four stay (a new repository gets what `git init` would choose). The rest of the file syncs.
+
+The `config` and `index` on disk can therefore differ from the published ones. Each device keeps the published content in its index database, so it can still send it to others.
+
 ## Conflicts
 
 Both machines changed the same repo while unable to reach each other, for example a commit on the laptop on a plane and a commit on the desktop at home.

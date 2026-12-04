@@ -23,6 +23,18 @@ Rules are evaluated per path. The sources, from **highest to lowest precedence**
 
 **Precedence by source:** for a path, take the highest-precedence source that has *any* matching rule (ignore or `!negate`). Within that source, normal gitignore semantics apply (the last matching line wins, and deeper files override shallower ones). If no source matches, the path is synced.
 
+A folder's own rules on one device:
+
+```toml
+[[folder]]
+# id, root and path, as `worm` wrote them
+
+[folder.ignore]
+rules = ["*.iso"]       # gitignore syntax
+rescue = false          # don't sync .env and the like if git ignores them
+use_gitignore = false
+```
+
 This is easier to reason about than interleaving all rules into one list. "`.wormignore` beats `.gitignore`" is the whole mental model.
 
 ### 1. Hard excludes
@@ -48,13 +60,15 @@ Never synced, whatever the rules say:
 !.idea/           # (minus caches, see defaults)
 ```
 
-These sit *below* user sources, so a `.wormignore` can still say `.env.production` to keep one out. The whole list can be turned off with `rescue = false` in the config.
+These sit *below* user sources, so a `.wormignore` can still say `.env.production` to keep one out. The whole list can be turned off with `rescue = false` in `[folder.ignore]`.
 
-**Decision: on by default, with a notice.** The first time a folder syncs rescued files, wormdrive shows a one-time notice listing them (*"Syncing 4 files your .gitignore excludes: .env, .env.local, … — these stay end-to-end encrypted. Change with `worm ignore`."*). `worm ls-rescued` lists them at any time.
+**Decision: on by default, with a notice.** The first time a folder syncs rescued files, wormdrive shows a notice for a day (in `worm status` and the app) listing them (*"Syncing 4 files your .gitignore excludes: .env, .env.local, … — these stay end-to-end encrypted. Change with `worm ignore`."*). `worm ls-rescued` lists them at any time.
 
 ### 6. Git rules
 
-Read wherever they apply, even outside a git repo, since a `.gitignore` in a non-repo directory still expresses intent. Can be turned off per folder with `use_gitignore = false`.
+As in git, they don't apply to files that are committed (or staged): what's in a repository's index syncs whatever the git rules and built-in defaults say, so `git status` is clean on every device. `.wormignore` and the other user sources still apply.
+
+Read wherever they apply, even outside a git repo, since a `.gitignore` in a non-repo directory still expresses intent. Can be turned off per folder with `use_gitignore = false` in `[folder.ignore]`.
 
 ### 7. Built-in defaults
 
@@ -137,7 +151,7 @@ As in git, a file can't be re-included if a parent directory is excluded, becaus
 - **Newly ignored path:** stop tracking. The local file is **not** deleted, and **no deletion is sent** to peers. Peers keep their copies, which become "unmanaged" there too once the rule file syncs.
 - **Newly un-ignored path:** scanned and synced like a new file.
 - **Rule files are ordinary synced files** (unless ignored themselves), so all devices converge on the same rules. Device-local sources (3, 4) can differ between devices on purpose.
-- **Incoming record for a path this device ignores** (for example a device-local rule differs, or the rule file hasn't arrived yet): the record is stored in the index but not written to disk. If the path later becomes un-ignored, it's applied then.
+- **Incoming record for a path this device ignores** (for example a device-local rule differs, or the rule file hasn't arrived yet): the record is kept but not written to disk. Once the path is no longer ignored, it's applied.
 
 ## Big-directory guard
 
@@ -151,7 +165,7 @@ The most common failure is a new tool creating a huge build directory that no ru
 ```
 worm check-ignore <path>...     # show the verdict and the deciding rule (source, file, line)
 worm ls-ignored [dir]           # list ignored top-level entries with sizes
-worm ignore <pattern>           # append to the nearest .wormignore
+worm ignore <path>              # add it to the .wormignore in the folder's root
 ```
 
 Example output:

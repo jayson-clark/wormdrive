@@ -24,7 +24,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use wormdrive_core::{FileKind, Record, ShortId};
-use wormdrive_git::{Role, conflict_ref, effective_ref, is_ancestor, packed_refs, role, split, split_modules};
+use wormdrive_git::{Role, conflict_ref, lost_refs, packed_refs, role, split, split_modules};
 use wormdrive_index::Index;
 
 use crate::apply::{Applier, Check, Staged};
@@ -148,6 +148,7 @@ impl Applier {
         // 3. In order; stop at the first job that can't be installed.
         let mut merges: Vec<(String, Losers)> = Vec::new();
         let mut failed = false;
+        let mut objects = false;
         for job in ok {
             if failed {
                 res.outcomes.push(Outcome::Unavailable { job });
@@ -166,6 +167,12 @@ impl Applier {
                 .map(|(i, r)| (r.clone(), staged.remove(&loser_key(&job.path, i))))
                 .collect();
             let path = job.path.clone();
+            // Objects before the refs that name them, also on disk.
+            let object = split(&path).is_some_and(|(_, inner)| role(inner) == Role::Object);
+            if objects && !object {
+                self.sync_dirs();
+            }
+            objects = object;
             let o = self.install(idx, job, mine, std::mem::take(&mut created));
             match &o {
                 Outcome::Done { .. } if !losers.is_empty() => merges.push((path, losers)),
@@ -215,11 +222,8 @@ impl Applier {
         // The (sub)module's git directory, on disk and as a folder path.
         let gd_rel = format!("{folder_git}/{}", prefix.trim_end_matches('/')).trim_end_matches('/').to_string();
         let gd = self.abs(&gd_rel);
+        // `oid` is lost if what the ref says now doesn't contain it.
         let keep = |name: &str, oid: &str, author: ShortId, res: &mut GitApplied| -> io::Result<()> {
-            let now = effective_ref(&gd, name);
-            if now.as_deref() == Some(oid) || now.as_deref().is_some_and(|n| is_ancestor(&gd, oid, n)) {
-                return Ok(());
-            }
             let Some(cref) = conflict_ref(name, &names(author)) else { return Ok(()) };
             let rel = format!("{gd_rel}/{cref}");
             let abs = self.abs(&rel);
@@ -235,7 +239,7 @@ impl Applier {
             Role::PackedRefs => {
                 for (r, st) in losers {
                     let Some(st) = st else { continue };
-                    for (name, oid) in packed_refs(&fs::read(&st.tmp)?) {
+                    for (name, oid) in lost_refs(&gd, packed_refs(&fs::read(&st.tmp)?)) {
                         keep(&name, &oid, r.author, res)?;
                     }
                 }
@@ -246,8 +250,9 @@ impl Applier {
                 // that value.
                 for (r, _) in losers.iter().filter(|(r, _)| r.kind == FileKind::Tombstone) {
                     let packed = fs::read(gd.join("packed-refs")).map(|b| packed_refs(&b)).unwrap_or_default();
-                    if let Some(oid) = packed.get(rest) {
-                        keep(rest, oid, r.author, res)?;
+                    let one = packed.get(rest).map(|oid| (rest.to_string(), oid.clone())).into_iter().collect();
+                    for (_, oid) in lost_refs(&gd, one) {
+                        keep(rest, &oid, r.author, res)?;
                     }
                 }
             }

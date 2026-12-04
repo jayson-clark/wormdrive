@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 ignore.workspace = true
 wormdrive-core.workspace = true
+wormdrive-git.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

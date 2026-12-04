@@ -22,9 +22,21 @@ need() { command -v "$1" >/dev/null 2>&1 || die "$1 is missing. $2"; }
 mac=false
 [ "$(uname)" = Darwin ] && mac=true
 
-# A directory for `worm` that's on PATH and ours to write to.
+# Is this `worm` ours? On macOS, a link into the app.
+ours() {
+    if $mac; then
+        case "$(readlink "$1" 2>/dev/null || true)" in */Wormdrive.app/Contents/MacOS/worm) return 0 ;; esac
+        return 1
+    fi
+    [ -x "$1" ] && [ -x "${1}drived" ]
+}
+
+# Where `worm` is already, or a directory that's on PATH and ours to write to.
 bin_dir() {
     if [ -n "${WORMDRIVE_BIN:-}" ]; then printf %s "$WORMDRIVE_BIN"; return; fi
+    for d in "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin; do
+        if ours "$d/worm"; then printf %s "$d"; return; fi
+    done
     for d in "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin; do
         case ":$PATH:" in *":$d:"*) [ -w "$d" ] && { printf %s "$d"; return; } ;; esac
     done
@@ -46,7 +58,8 @@ if [ "${1:-}" = --uninstall ]; then
         # Only if it's the link this script made.
         case "$(readlink "$bin/worm" 2>/dev/null || true)" in "$app"/*) rm -f "$bin/worm" ;; esac
     else
-        if [ -x "$bin/worm" ]; then "$bin/worm" stop --uninstall; fi
+        ours "$bin/worm" || die "worm and wormdrived aren't in $bin. Set WORMDRIVE_BIN to where they are."
+        "$bin/worm" stop --uninstall
         rm -f "$bin/worm" "$bin/wormdrived"
     fi
     say "Removed. Your folders, keys and settings are untouched."
@@ -61,6 +74,7 @@ out=$(cargo metadata --format-version 1 --no-deps | sed 's/.*"target_directory":
 
 if ! $mac; then
     mkdir -p "$bin"
+    [ ! -e "$bin/worm" ] || ours "$bin/worm" || die "$bin/worm is something else. Set WORMDRIVE_BIN to another directory."
     install -m 755 "$out/worm" "$out/wormdrived" "$bin/"
     "$bin/worm" restart
     say "Installed in $bin. Next: worm folder create <dir>, or worm join <code>."
@@ -90,12 +104,17 @@ sign_all() {
 }
 sign_all || { say "Signing with $id failed; signing without an identity."; id=-; sign_all; }
 
-quit_app
 mkdir -p "$(dirname "$app")"
-rm -rf "$app"
-ditto "$new" "$app"
+# An update that was cut off between the two moves below.
+[ -e "$app" ] || [ ! -e "$app.old" ] || mv "$app.old" "$app"
+rm -rf "$app.new" "$app.old"
+ditto "$new" "$app.new"
+quit_app
+[ ! -e "$app" ] || mv "$app" "$app.old"
+mv "$app.new" "$app"
+rm -rf "$app.old"
 mkdir -p "$bin"
-if [ -e "$bin/worm" ] && [ ! -L "$bin/worm" ]; then
+if { [ -e "$bin/worm" ] || [ -L "$bin/worm" ]; } && ! ours "$bin/worm"; then
     say "$bin/worm is something else; leaving it. The command is $app/Contents/MacOS/worm"
 else
     ln -sf "$app/Contents/MacOS/worm" "$bin/worm"

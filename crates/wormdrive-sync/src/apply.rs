@@ -49,6 +49,8 @@ pub struct Applier {
     /// [`Applier::take_trashed`]: the caller records it in the index (before
     /// committing the outcomes, while the old chunk rows are still there).
     trashed: Mutex<Vec<TrashEntry>>,
+    /// Directories installed into, not synced yet (Linux).
+    unsynced: Mutex<std::collections::BTreeSet<PathBuf>>,
 }
 
 /// A temp file being filled with a record's content. Removed if dropped unfinished.
@@ -82,7 +84,7 @@ impl Applier {
     pub fn new(tree: Arc<IgnoreTree>, trash: PathBuf) -> Applier {
         let root = tree.engine().root().to_path_buf();
         let case_insensitive = probe_case_insensitive(&root);
-        Applier { root, tree, trash, case_insensitive, trashed: Mutex::new(Vec::new()) }
+        Applier { root, tree, trash, case_insensitive, trashed: Mutex::new(Vec::new()), unsynced: Mutex::default() }
     }
 
     pub fn root(&self) -> &Path {
@@ -167,11 +169,8 @@ impl Applier {
 
     /// Does the disk at `path` match the index row (by stat)?
     pub fn disk_matches(&self, path: &str, row: Option<&FileRow>) -> bool {
-        let abs = match row.and_then(|r| r.disk_name.as_ref()) {
-            Some(b) => self.root.join(OsStr::from_bytes(b)),
-            None => self.abs(path),
-        };
-        let md = fs::symlink_metadata(&abs);
+        let abs = self.abs(path);
+        let md = wormdrive_core::disk::lstat(&abs);
         let live = row.filter(|r| r.kind != FileKind::Tombstone && r.local_state != LocalState::Ignored);
         match (live, md) {
             (None, Err(e)) => e.kind() == io::ErrorKind::NotFound,
@@ -187,7 +186,7 @@ impl Applier {
                     m.is_file()
                         && m.len() == r.size
                         && mtime_ns(&m) == r.mtime_ns
-                        && (r.ctime_ns == 0 || m.ctime() * 1_000_000_000 + m.ctime_nsec() == r.ctime_ns)
+                        && m.ctime() * 1_000_000_000 + m.ctime_nsec() == r.ctime_ns
                         && m.ino() == r.inode
                         && m.mode() == r.mode
                 }
@@ -293,15 +292,19 @@ impl Applier {
             }
         }
         if cfg!(target_os = "linux") {
-            dirs.sort();
-            dirs.dedup();
-            for d in dirs.into_iter().flatten() {
-                if let Ok(f) = File::open(&d) {
-                    let _ = f.sync_all();
-                }
-            }
+            self.unsynced.lock().expect("unsynced lock").extend(dirs.into_iter().flatten());
         }
         Outcome::Done { job, written }
+    }
+
+    /// Make what was installed since the last call survive a power cut: call it before
+    /// the index says it's there.
+    pub fn sync_dirs(&self) {
+        for d in std::mem::take(&mut *self.unsynced.lock().expect("unsynced lock")) {
+            if let Ok(f) = File::open(&d) {
+                let _ = f.sync_all();
+            }
+        }
     }
 
     fn place(&self, r: &Record, staged: Option<Staged>, trash: &Path, written: &mut Vec<Written>) -> Result<(), Place> {
@@ -409,7 +412,13 @@ impl Applier {
         }
         for e in entries {
             let name = e.file_name();
-            let child = format!("{rel}/{}", name.to_string_lossy());
+            let name = name.to_string_lossy();
+            if is_wd_temp(&name) {
+                // Ours, half written: whoever was writing it starts over.
+                fs::remove_file(e.path()).map_err(io)?;
+                continue;
+            }
+            let child = format!("{rel}/{name}");
             self.to_trash(&child, &e.path(), trash, true).map_err(io)?;
         }
         fs::remove_dir(abs).map_err(io)
@@ -423,7 +432,17 @@ impl Applier {
             fs::create_dir_all(p)?;
         }
         let dest = unique(dest);
-        if let (Ok(md), Ok(rel_trash)) = (fs::symlink_metadata(abs), dest.strip_prefix(&self.trash)) {
+        let md = fs::symlink_metadata(abs)?;
+        let moved = remove
+            && match fs::rename(abs, &dest) {
+                Ok(()) => true,
+                Err(e) if e.raw_os_error() == Some(libc::EXDEV) => false,
+                Err(e) => return Err(e),
+            };
+        if !moved && (remove || !md.is_file() || fs::hard_link(abs, &dest).is_err()) {
+            copy_tree(abs, &dest)?;
+        }
+        if let Ok(rel_trash) = dest.strip_prefix(&self.trash) {
             let kind = if md.is_dir() {
                 FileKind::Dir
             } else if md.file_type().is_symlink() {
@@ -440,20 +459,11 @@ impl Applier {
                 content_hash: None,
             });
         }
-        if remove {
-            match fs::rename(abs, &dest) {
-                Ok(()) => return Ok(()),
-                Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
-                Err(e) => return Err(e),
-            }
-            copy_tree(abs, &dest)?;
-            return if fs::symlink_metadata(abs)?.is_dir() { fs::remove_dir_all(abs) } else { fs::remove_file(abs) };
+        match (remove && !moved, md.is_dir()) {
+            (false, _) => Ok(()),
+            (true, true) => fs::remove_dir_all(abs),
+            (true, false) => fs::remove_file(abs),
         }
-        let md = fs::symlink_metadata(abs)?;
-        if md.is_file() && fs::hard_link(abs, &dest).is_ok() {
-            return Ok(());
-        }
-        copy_tree(abs, &dest)
     }
 }
 
@@ -512,10 +522,19 @@ impl Staging {
 /// the folder's trash (what sync replaced or deleted, e.g. the old side of a
 /// rename). Verified against its id, since a file may have changed since it was
 /// scanned.
-pub fn read_chunk(root: &Path, trash: &Path, idx: &Index, key: &ChunkKey, id: &ChunkId) -> Option<Vec<u8>> {
-    let live = idx.chunk_locations(id).ok().unwrap_or_default();
+pub fn read_chunk(root: &Path, trash: &Path, ro: &Mutex<Index>, key: &ChunkKey, id: &ChunkId) -> Option<Vec<u8>> {
+    let kept = |idx: &Index| idx.kept_chunk(id).ok().flatten().filter(|d| key.id(d) == *id);
+    // Not locked while reading: a slow disk would hold up every other reader.
+    let (live, trashed) = {
+        let idx = ro.lock().ok()?;
+        let live = idx.chunk_locations(id).unwrap_or_default();
+        let trashed = idx.trash_chunk_locations(id).unwrap_or_default();
+        if live.is_empty() && trashed.is_empty() {
+            return kept(&idx); // most chunks in a first sync: no second turn at the lock
+        }
+        (live, trashed)
+    };
     let live = live.into_iter().filter_map(|(p, off, len)| Some((RelPath::new(&p).ok()?.to_path(root), off, len)));
-    let trashed = idx.trash_chunk_locations(id).ok().unwrap_or_default();
     let trashed = trashed.into_iter().filter_map(|(p, off, len)| Some((trash_file(trash, &p)?, off, len)));
     for (abs, off, len) in live.chain(trashed) {
         let Ok(f) = File::open(&abs) else { continue };
@@ -524,7 +543,7 @@ pub fn read_chunk(root: &Path, trash: &Path, idx: &Index, key: &ChunkKey, id: &C
             return Some(buf);
         }
     }
-    None
+    kept(&*ro.lock().ok()?)
 }
 
 /// A trash entry's file, refusing anything that would leave the trash directory.
@@ -574,7 +593,6 @@ pub(crate) fn stat_row(
     };
     FileRow {
         path: path.to_string(),
-        disk_name: None,
         kind,
         size: m.len(),
         mtime_ns: mtime_ns(m),
@@ -636,4 +654,47 @@ fn probe_case_insensitive(root: &Path) -> bool {
     let res = fs::symlink_metadata(&upper).is_ok();
     let _ = fs::remove_file(&p);
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn applier(t: &Path) -> Applier {
+        let root = t.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let engine = wormdrive_ignore::IgnoreEngine::new(&root, wormdrive_ignore::IgnoreConfig::hermetic());
+        Applier::new(Arc::new(IgnoreTree::new(Arc::new(engine))), t.join("trash"))
+    }
+
+    /// Temp files in a directory that goes away are deleted, not kept as versions.
+    #[test]
+    fn removed_directories_leave_no_temp_files_in_trash() {
+        let t = tempfile::tempdir().unwrap();
+        let a = applier(t.path());
+        let dir = a.root().join("d");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(".~wd-0123.tmp"), "").unwrap();
+        assert!(a.remove_dir("d", &dir, &t.path().join("trash/now")).is_ok());
+        assert!(!dir.exists() && a.trashed.lock().unwrap().is_empty());
+    }
+
+    /// A move to trash that failed leaves no entry.
+    #[test]
+    fn failed_move_to_trash() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, root, trash) = (applier(t.path()), t.path().join("root"), t.path().join("trash"));
+        fs::create_dir_all(trash.join("now")).unwrap();
+        fs::write(root.join("f"), "x").unwrap();
+        let to = trash.join("now");
+        let mode = |m| fs::set_permissions(&to, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o555);
+        let failed = a.to_trash("f", &root.join("f"), &to, true).is_err();
+        mode(0o755);
+        if failed {
+            assert!(root.join("f").exists());
+            assert!(a.trashed.lock().unwrap().is_empty());
+        } // else: root may write anywhere
+    }
 }

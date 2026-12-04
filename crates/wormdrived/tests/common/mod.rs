@@ -188,3 +188,27 @@ pub fn wait_exit(c: &mut Child, timeout: Duration) -> std::process::ExitStatus {
 pub fn free_tcp_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
+
+/// Join `joiner` to `inviter`'s folders with a code; `extra` goes to `worm join`.
+pub fn pair(inviter: &Dev, joiner: &Dev, extra: &[&str]) {
+    let tcp = free_tcp_port();
+    let (mut child, code) = start_pair(inviter, tcp);
+    let from = format!("127.0.0.1:{tcp}");
+    let mut args = vec!["join", &code, "--from", &from];
+    args.extend_from_slice(extra);
+    assert!(joiner.worm(&args).status.success(), "join failed");
+    assert!(wait_exit(&mut child, Duration::from_secs(10)).success(), "worm pair failed");
+}
+
+/// Two paired devices, syncing the folder `setup` fills on the first.
+pub fn paired(tmp: &Path, setup: impl FnOnce(&Path)) -> (Dev, Dev) {
+    let mut a = Dev::new(tmp, "laptop");
+    let mut b = Dev::new(tmp, "desktop");
+    fs::create_dir_all(&a.folder).unwrap();
+    setup(&a.folder);
+    a.worm_ok(&["folder", "create", &a.folder.to_string_lossy()]);
+    pair(&a, &b, &["--to", &b.folder.to_string_lossy()]);
+    a.start_with(&["-v"]);
+    b.start_with(&["-v"]);
+    (a, b)
+}

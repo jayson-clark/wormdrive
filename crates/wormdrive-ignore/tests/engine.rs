@@ -285,3 +285,70 @@ fn bad_rule_lines_are_reported_not_fatal() {
     assert!(ignored(&e, "a.o"));
     assert_eq!(e.take_warnings().len(), 2);
 }
+
+/// The rescue of `.env` is for the file, not for a virtualenv of that name.
+#[test]
+fn rescues_files_not_directories() {
+    let t = tempfile::tempdir().unwrap();
+    write(t.path(), ".gitignore", ".env\n.vscode\n");
+    write(t.path(), "a/.env", "SECRET=1");
+    write(t.path(), "b/.env/lib/site.py", "");
+    write(t.path(), ".vscode/settings.json", "");
+    let e = engine(t.path());
+    assert!(!ignored(&e, "a/.env") && !ignored(&e, ".vscode/settings.json"));
+    assert!(ignored(&e, "b/.env") && ignored(&e, "b/.env/lib/site.py"));
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let s = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+    assert!(s.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&s.stderr));
+}
+
+/// As in git, rules don't apply to what's committed.
+#[test]
+fn files_tracked_by_git_are_not_ignored() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path().canonicalize().unwrap();
+    write(&r, "app/.gitignore", "*.log\n");
+    write(&r, "app/package.json", "{}");
+    for f in ["build/icon.png", "build/out.js", "build/sub/x", "src/coverage/mod.rs", "keep.log", "other.log"] {
+        write(&r, &format!("app/{f}"), "");
+    }
+    let app = r.join("app");
+    git(&app, &["init", "-q"]);
+    git(&app, &["add", "-f", "build/icon.png", "src/coverage/mod.rs", "keep.log"]);
+    let e = engine(&r);
+    for f in ["build", "build/icon.png", "src/coverage", "src/coverage/mod.rs", "keep.log"] {
+        assert!(!ignored(&e, &format!("app/{f}")), "{f}");
+    }
+    for f in ["build/out.js", "build/sub", "build/sub/x", "other.log"] {
+        assert!(ignored(&e, &format!("app/{f}")), "{f}");
+    }
+
+    // Added later: the tree says which paths are affected.
+    let tree = wormdrive_ignore::IgnoreTree::new(std::sync::Arc::new(e));
+    let rel = |p: &str| RelPath::new(p).unwrap();
+    assert!(tree.lookup(&rel("app/build/sub/x"), false).is_ignored());
+    git(&app, &["add", "-f", "build/sub/x"]);
+    assert_eq!(tree.index_changed(&rel("app/.git/index")), vec![rel("app/build/sub/x")]);
+    assert!(!tree.lookup(&rel("app/build/sub/x"), false).is_ignored());
+    assert!(tree.lookup(&rel("app/build/out.js"), false).is_ignored());
+}
+
+/// The rest of the file stays as it is, and special characters are literal.
+#[test]
+fn added_rules() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    fs::write(r.join(".wormignore"), b"caf\xe9\nsecrets/").unwrap();
+    for d in ["web/[id]", "web/i", "{a,b}", "a", "what?", "end "] {
+        mkdir(r, d);
+    }
+    for d in ["web/[id]", "{a,b}", "what?", "end "] {
+        assert!(wormdrive_ignore::add_rule(r, &RelPath::new(d).unwrap()).unwrap().1);
+        assert!(!wormdrive_ignore::add_rule(r, &RelPath::new(d).unwrap()).unwrap().1);
+        assert!(ignored(&engine(r), d), "{d}");
+    }
+    assert!(!ignored(&engine(r), "web/i") && !ignored(&engine(r), "a"));
+    assert!(fs::read(r.join(".wormignore")).unwrap().starts_with(b"caf\xe9\nsecrets/\n"));
+}

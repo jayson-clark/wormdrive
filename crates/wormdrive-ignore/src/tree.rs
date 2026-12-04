@@ -77,7 +77,7 @@ impl IgnoreTree {
             dirs.insert(rel.clone(), DirState::Ignored(d.clone()));
             return Lookup::Ignored { at: rel.clone(), decision: d };
         }
-        let ctx = self.engine.enter(&pctx, rel.clone(), &FsListing::new(rel.to_path(root)));
+        let ctx = self.engine.enter(&pctx, rel.clone(), &FsListing::new(rel.to_path(root)), &d);
         dirs.insert(rel.clone(), DirState::Tracked(ctx.clone()));
         Lookup::Tracked { ctx: Some(ctx), rescued: d.rescued }
     }
@@ -108,15 +108,22 @@ impl IgnoreTree {
         self.dirs.lock().unwrap().retain(|k, _| !k.starts_with(rel));
     }
 
-    /// Forget the direct children of `rel` and everything below them (their verdicts
-    /// may depend on markers in `rel`), keeping `rel` itself.
-    pub fn invalidate_children(&self, rel: &RelPath) {
-        self.dirs.lock().unwrap().retain(|k, _| k == rel || !k.starts_with(rel));
-    }
-
-    /// Forget everything.
-    pub fn clear(&self) {
-        self.dirs.lock().unwrap().clear();
+    /// The git index at `rel` changed: what git tracks now and didn't before. Rules don't
+    /// apply to those paths any more.
+    pub fn index_changed(&self, rel: &RelPath) -> Vec<RelPath> {
+        let root = self.engine.root();
+        let changed = self.engine.tracked.changed(root, &rel.to_path(root));
+        let mut dirs = self.dirs.lock().unwrap();
+        for p in &changed {
+            let mut cur = p.parent();
+            while let Some(d) = cur {
+                if matches!(dirs.get(&d), Some(DirState::Ignored(_))) {
+                    dirs.remove(&d);
+                }
+                cur = d.parent();
+            }
+        }
+        changed
     }
 }
 
@@ -127,6 +134,8 @@ pub enum RuleImpact {
     Subtree(RelPath),
     /// Verdicts of this directory's children may have changed (a marker file).
     Children(RelPath),
+    /// A git index: see [`IgnoreTree::index_changed`].
+    Index,
 }
 
 /// Does a change at `rel` affect ignore verdicts? Rule files, `.git` directories
@@ -134,6 +143,9 @@ pub enum RuleImpact {
 pub fn rule_impact(rel: &RelPath) -> Option<RuleImpact> {
     let name = rel.file_name();
     let parent = rel.parent()?;
+    if name == "index" && (parent.file_name() == ".git" || rel.as_str().contains(".git/")) {
+        return Some(RuleImpact::Index);
+    }
     if name == crate::WORMIGNORE || name == crate::GITIGNORE || name == ".git" {
         return Some(RuleImpact::Subtree(parent));
     }
@@ -196,7 +208,7 @@ mod tests {
         // A marker next to a conditional default.
         fs::write(r.join("rs/Cargo.toml"), "").unwrap();
         assert_eq!(rule_impact(&rel("rs/Cargo.toml")), Some(RuleImpact::Children(rel("rs"))));
-        tree.invalidate_children(&rel("rs"));
+        tree.invalidate_subtree(&rel("rs/target"));
         assert!(tree.dir(&rel("rs/target")).is_ignored());
 
         assert_eq!(rule_impact(&rel("r/.git/info/exclude")), Some(RuleImpact::Subtree(rel("r"))));

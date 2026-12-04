@@ -1,13 +1,14 @@
 //! Convergence under random edits, partitions and reorderings (simulation).
 //! `WD_SIM_SEEDS=n` runs more seeds; the `fuzz` example runs until stopped.
 
-use wormdrive_sync::sim::{Sim, SimConfig};
+use wormdrive_sync::sim::{Sim, SimConfig, SimStats};
 
-fn run(seed: u64, cfg: SimConfig) {
+fn run(seed: u64, cfg: SimConfig) -> SimStats {
     let mut sim = Sim::new(seed, cfg.clone());
     if let Err(e) = sim.run() {
         panic!("seed {seed} ({cfg:?}) failed: {e}");
     }
+    sim.stats
 }
 
 fn seeds(default: u64) -> u64 {
@@ -17,21 +18,21 @@ fn seeds(default: u64) -> u64 {
 #[test]
 fn two_devices_converge() {
     for seed in 0..seeds(150) {
-        run(seed, SimConfig { devices: 2, steps: 300, big_files: false, resets: false, git: false });
+        run(seed, SimConfig { devices: 2, steps: 300, ..SimConfig::default() });
     }
 }
 
 #[test]
 fn three_devices_converge() {
     for seed in 0..seeds(100) {
-        run(1_000_000 + seed, SimConfig { devices: 3, steps: 500, big_files: false, resets: false, git: false });
+        run(1_000_000 + seed, SimConfig { devices: 3, steps: 500, ..SimConfig::default() });
     }
 }
 
 #[test]
 fn five_devices_converge_with_big_files() {
     for seed in 0..seeds(20) {
-        run(2_000_000 + seed, SimConfig { devices: 5, steps: 800, big_files: true, resets: false, git: false });
+        run(2_000_000 + seed, SimConfig { devices: 5, steps: 800, big_files: true, ..SimConfig::default() });
     }
 }
 
@@ -44,7 +45,8 @@ fn one_seed() {
     let big_files = std::env::var("WD_SIM_BIG").is_ok();
     let resets = std::env::var("WD_SIM_RESETS").is_ok();
     let git = std::env::var("WD_SIM_GIT").is_ok();
-    let mut sim = Sim::new(seed, SimConfig { devices, steps, big_files, resets, git });
+    let failures = std::env::var("WD_SIM_FAILURES").is_ok();
+    let mut sim = Sim::new(seed, SimConfig { devices, steps, big_files, resets, git, failures });
     let res = sim.run();
     if let Ok(path) = std::env::var("WD_SIM_PATH") {
         println!("{}", sim.explain(&path));
@@ -54,23 +56,44 @@ fn one_seed() {
     }
 }
 
+/// Two losing values of a ref by one device went to the same conflict ref.
+#[test]
+fn losing_refs_by_one_device_are_kept_apart() {
+    run(770429476979511746, SimConfig { devices: 4, steps: 1400, git: true, failures: true, ..SimConfig::default() });
+}
+
 /// Directories named `.git`: published a batch at a time, applied a repository
 /// at a time, with conflict refs instead of conflict copies (docs/07).
 #[test]
 fn repositories_converge() {
+    let (mut dropped, mut forgotten) = (0, 0);
     for seed in 0..seeds(80) {
         let resets = seed % 3 == 0;
-        run(
+        let s = run(
             4_000_000 + seed,
-            SimConfig { devices: 2 + (seed % 3) as usize, steps: 600, big_files: false, resets, git: true },
+            SimConfig { devices: 2 + (seed % 3) as usize, steps: 600, resets, git: true, ..SimConfig::default() },
         );
+        dropped += s.dropped;
+        forgotten += s.forgotten;
+    }
+    assert!(dropped > 0 && forgotten > 0, "compaction did nothing: {dropped} entries, {forgotten} objects");
+}
+
+/// Transactions that don't commit (a full disk): nothing is lost, and the periodic
+/// consistency check repairs it without reconnecting.
+#[test]
+fn failed_writes_are_repaired() {
+    for seed in 0..seeds(150) {
+        let cfg =
+            SimConfig { failures: true, git: seed % 3 == 0, devices: 2 + (seed % 3) as usize, ..Default::default() };
+        run(5_000_000 + seed, cfg);
     }
 }
 
 #[test]
 fn devices_survive_index_resets() {
     for seed in 0..seeds(60) {
-        run(3_000_000 + seed, SimConfig { devices: 3, steps: 600, big_files: false, resets: true, git: false });
+        run(3_000_000 + seed, SimConfig { devices: 3, steps: 600, resets: true, ..SimConfig::default() });
     }
 }
 
@@ -93,6 +116,6 @@ fn fuzz_regressions() {
         (8922852491553524559, 4, 1478, false, false),
     ];
     for &(seed, devices, steps, big_files, resets) in cases {
-        run(seed, SimConfig { devices, steps, big_files, resets, git: false });
+        run(seed, SimConfig { devices, steps, big_files, resets, ..SimConfig::default() });
     }
 }

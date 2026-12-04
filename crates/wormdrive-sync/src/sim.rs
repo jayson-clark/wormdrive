@@ -18,7 +18,7 @@ use wormdrive_crypto::{DeviceKey, FolderKeys, sign_member};
 use wormdrive_index::{FileRow, Index, LocalState};
 
 use crate::replica::{Crypto, GitPlan, Job, Outcome, Replica, Written};
-use crate::session::Folder;
+use crate::session::{Folder, Outbox};
 
 /// SplitMix64: small, fast, good enough for test schedules.
 #[derive(Clone)]
@@ -125,11 +125,13 @@ pub struct SimConfig {
     /// Directories may be named `.git` (and `refs`): what's below one is published
     /// a batch at a time and applied a repository at a time (docs/07).
     pub git: bool,
+    /// Writing to the index sometimes fails (a full disk).
+    pub failures: bool,
 }
 
 impl Default for SimConfig {
     fn default() -> Self {
-        SimConfig { devices: 3, steps: 600, big_files: false, resets: false, git: false }
+        SimConfig { devices: 3, steps: 600, big_files: false, resets: false, git: false, failures: false }
     }
 }
 
@@ -144,6 +146,9 @@ pub struct SimStats {
     pub conflict_copies: u64,
     pub settle_rounds: u64,
     pub final_paths: usize,
+    /// Log entries whose payload was dropped, and git tombstones forgotten.
+    pub dropped: u64,
+    pub forgotten: u64,
     /// Paths left waiting for content a reset destroyed.
     pub lost_paths: u64,
 }
@@ -158,12 +163,14 @@ pub struct Sim {
     trace: VecDeque<String>,
     pub stats: SimStats,
     cfg: SimConfig,
+    /// Writes may fail now.
+    failing: bool,
     /// Trace every event touching this path (`WD_SIM_PATH`).
     watch: Option<String>,
 }
 
 const DIRS: &[&str] = &["a", "b", "c"];
-const GIT_DIRS: &[&str] = &["a", "b", ".git", "refs"];
+const GIT_DIRS: &[&str] = &["a", ".git", "refs", "objects"];
 const FILES: &[&str] = &["x", "y", "z", "w"];
 const VOCAB: &[&[u8]] = &[b"alpha", b"beta", b"gamma", b""];
 
@@ -173,7 +180,7 @@ impl Sim {
         let folder = FolderId([7; 16]);
         // Real keys, signatures and encryption: every record a device receives is
         // checked and decrypted as in the daemon.
-        let keys = Arc::new(FolderKeys::new(folder, &[(0, [42; 32])]).expect("key"));
+        let keys = Arc::new(FolderKeys::new(folder, &[(0, [42; 32].into())]).expect("key"));
         let key = keys.chunk_key();
         let signers: Vec<DeviceKey> = (0..cfg.devices)
             .map(|_| {
@@ -228,6 +235,7 @@ impl Sim {
             links,
             trace: VecDeque::new(),
             stats: SimStats::default(),
+            failing: cfg.failures,
             cfg,
             watch,
         };
@@ -262,6 +270,18 @@ impl Sim {
         for _ in 0..self.cfg.steps {
             self.step()?;
         }
+        self.settle()?;
+        // Everyone is caught up now, so some compact all they can. Nothing may come back
+        // or get lost, in what follows either.
+        for d in 0..self.devs.len() {
+            if self.rng.chance(70) {
+                self.compact(d)?;
+            }
+        }
+        self.failing = self.cfg.failures;
+        for _ in 0..self.cfg.steps / 3 {
+            self.step()?;
+        }
         self.settle()
     }
 
@@ -275,10 +295,35 @@ impl Sim {
             70..=79 => self.start_jobs(d)?,
             80..=91 => self.finish_one(d)?,
             92 if self.cfg.resets => self.reset(d),
+            93 => self.compact(d)?,
             _ => {
                 let keys: Vec<_> = self.links.keys().copied().collect();
                 let &(a, b) = self.rng.pick(&keys).expect("links");
                 if self.links[&(a, b)].up { self.link_down(a, b) } else { self.link_up(a, b) }
+            }
+        }
+        Ok(())
+    }
+
+    fn compact(&mut self, d: usize) -> Result<(), String> {
+        self.note(format!("d{d} compacts"));
+        let dev = &mut self.devs[d];
+        let count = |idx: &Index| idx.log_dropped(0, usize::MAX >> 1).map_or(0, |d| d.len() as u64);
+        let before = count(&dev.idx);
+        let mut at = Some((ShortId(0), 0));
+        while let Some(from) = at {
+            at = match dev.folder.replica.compact(&mut dev.idx, from, 50, 0) {
+                Ok(next) => next,
+                Err(_) if self.failing => return Ok(()),
+                Err(e) => return Err(format!("compacting d{d}: {e}")),
+            };
+        }
+        self.stats.dropped += count(&dev.idx).saturating_sub(before);
+        for gd in dev.idx.git_dirs().unwrap_or_default() {
+            match dev.folder.replica.forget_deleted_objects(&mut dev.idx, &gd) {
+                Ok(n) => self.stats.forgotten += n as u64,
+                Err(_) if self.failing => {}
+                Err(e) => return Err(format!("forgetting objects of {gd} on d{d}: {e}")),
             }
         }
         Ok(())
@@ -370,8 +415,10 @@ impl Sim {
     fn deliver(&mut self, from: usize, to: usize, msg: FolderMsg) -> Result<(), String> {
         self.stats.messages += 1;
         let desc = match &msg {
-            FolderMsg::Frontier(f) => format!("frontier {f:?}"),
-            FolderMsg::Entries(e) => format!(
+            FolderMsg::Frontier { held, seen } => format!("frontier {held:?} seen {seen}"),
+            FolderMsg::More => "more".into(),
+            FolderMsg::Known(_) => "known".into(),
+            FolderMsg::Entries { envs: e, .. } => format!(
                 "{} entries [{}]",
                 e.len(),
                 e.iter()
@@ -392,7 +439,7 @@ impl Sim {
             FolderMsg::Missing(m) => format!("{} missing chunks", m.len()),
         };
         self.note(format!("deliver {from}->{to}: {desc}"));
-        if let (Some(w), FolderMsg::Entries(es)) = (&self.watch, &msg) {
+        if let (Some(w), FolderMsg::Entries { envs: es, .. }) = (&self.watch, &msg) {
             let hits: Vec<String> = es
                 .iter()
                 .filter_map(|e| {
@@ -409,10 +456,34 @@ impl Sim {
             }
         }
         let from_id = self.devs[from].id;
+        self.trip(to);
         let dev = &mut self.devs[to];
-        let (out, _new, _) = dev.folder.on_msg(&mut dev.idx, from_id, msg).map_err(|e| e.to_string())?;
-        self.enqueue(to, out);
+        let res = dev.folder.on_msg(&mut dev.idx, from_id, msg);
+        if let Some((out, _new, _)) = self.tolerate(to, res)? {
+            self.enqueue(to, out);
+        }
         Ok(())
+    }
+
+    /// Maybe make the next write of `d` fail.
+    fn trip(&mut self, d: usize) {
+        if self.failing && self.rng.chance(8) {
+            self.note(format!("d{d}'s next write fails"));
+            self.devs[d].idx.fail_commits(1);
+        }
+    }
+
+    /// The daemon logs an error and carries on; so do we, if we caused it.
+    fn tolerate<T>(&mut self, d: usize, res: Result<T, crate::Error>) -> Result<Option<T>, String> {
+        self.devs[d].idx.fail_commits(0);
+        match res {
+            Ok(v) => Ok(Some(v)),
+            Err(_) if self.failing => {
+                self.note(format!("d{d}: failed"));
+                Ok(None)
+            }
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     // ---- edits ----
@@ -569,7 +640,6 @@ impl Sim {
         };
         let row = FileRow {
             path: path.to_string(),
-            disk_name: None,
             kind: n.file_kind(),
             size,
             mtime_ns: n.mtime,
@@ -588,6 +658,7 @@ impl Sim {
     /// `wormdrive-scan`'s reconcile; then publish them.
     fn scan(&mut self, d: usize) -> Result<(), String> {
         let key = self.key.clone();
+        self.trip(d);
         let dev = &mut self.devs[d];
         let rows = dev.idx.load_files().map_err(|e| e.to_string())?;
         let mut writes: Vec<(FileRow, Option<Vec<ChunkRef>>)> = Vec::new();
@@ -638,27 +709,25 @@ impl Sim {
             }
         }
         if !writes.is_empty() {
-            dev.idx
-                .write(|w| {
-                    for (r, chunks) in &writes {
-                        w.upsert_file(r)?;
-                        if let Some(c) = chunks {
-                            w.set_chunks(&r.path, c)?;
-                        }
+            let res = dev.idx.write(|w| {
+                for (r, chunks) in &writes {
+                    w.upsert_file(r)?;
+                    if let Some(c) = chunks {
+                        w.set_chunks(&r.path, c)?;
                     }
-                    Ok(())
-                })
-                .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            });
+            if self.tolerate(d, res.map_err(Into::into))?.is_none() {
+                return Ok(());
+            }
+            self.trip(d);
         }
-        let envs = Self::author_all(dev)?;
-        if !envs.is_empty() {
-            let desc: Vec<String> = envs
-                .iter()
-                .filter_map(|e| self.keys.decrypt_record(e).ok())
-                .map(|r| format!("{}@{:?}", r.path, r.version))
-                .collect();
-            let out = dev.folder.push(&envs, None);
-            self.note(format!("d{d} scan: published {}", desc.join(", ")));
+        let res = Self::author_all(&mut self.devs[d]);
+        if let Some(out) = self.tolerate(d, res)?
+            && !out.is_empty()
+        {
+            self.note(format!("d{d} scan: published"));
             self.enqueue(d, out);
         }
         Ok(())
@@ -667,12 +736,14 @@ impl Sim {
     /// Publish local changes: everything outside `.git`, then each repository's as
     /// one batch (the daemon waits for the repository to be quiet; here every scan
     /// is a quiet moment).
-    fn author_all(dev: &mut Dev) -> Result<Vec<wormdrive_core::Envelope>, String> {
-        let mut envs = dev.folder.replica.author_local(&mut dev.idx, false).map_err(|e| e.to_string())?;
-        for gd in dev.idx.git_dirs_local_newer().map_err(|e| e.to_string())? {
-            envs.extend(dev.folder.replica.author_git(&mut dev.idx, &gd).map_err(|e| e.to_string())?);
+    fn author_all(dev: &mut Dev) -> Result<Outbox, crate::Error> {
+        let mut envs = dev.folder.replica.author_local(&mut dev.idx, false)?;
+        let mut out = dev.folder.push(&dev.idx, &envs, None)?;
+        for gd in dev.idx.git_dirs_local_newer()? {
+            envs = dev.folder.replica.author_git(&mut dev.idx, &gd)?.envs;
+            out.extend(dev.folder.push(&dev.idx, &envs, None)?);
         }
-        Ok(envs)
+        Ok(out)
     }
 
     // ---- applier ----
@@ -765,13 +836,17 @@ impl Sim {
         self.note(format!("d{d} {what}"));
         let stale = matches!(outcome, Outcome::Stale { .. });
         let moved = !matches!(outcome, Outcome::Unavailable { .. });
+        self.trip(d);
         let dev = &mut self.devs[d];
-        let envs = dev.folder.replica.commit(&mut dev.idx, vec![outcome]).map_err(|e| e.to_string())?;
-        let mut out = dev.folder.push(&envs, None);
-        // Parent directories created on the way are local changes.
-        let more = Self::author_all(dev)?;
-        out.extend(dev.folder.push(&more, None));
-        self.enqueue(d, out);
+        let res = dev.folder.replica.commit(&mut dev.idx, vec![outcome]).and_then(|envs| {
+            let mut out = dev.folder.push(&dev.idx, &envs, None)?;
+            // Parent directories created on the way are local changes.
+            out.extend(Self::author_all(dev)?);
+            Ok(out)
+        });
+        if let Some(out) = self.tolerate(d, res)? {
+            self.enqueue(d, out);
+        }
         if stale {
             self.scan(d)?;
         }
@@ -958,6 +1033,8 @@ impl Sim {
     /// Heal every link and run until nothing changes; then compare all trees.
     pub fn settle(&mut self) -> Result<(), String> {
         self.note("---- settle ----".into());
+        self.failing = false;
+        let mut resynced = false;
         let keys: Vec<_> = self.links.keys().copied().collect();
         for (a, b) in keys {
             self.link_up(a, b);
@@ -1002,7 +1079,15 @@ impl Sim {
             }
             let quiet = self.links.values().all(|l| l.q[0].is_empty() && l.q[1].is_empty());
             if !progress && quiet {
-                return self.check();
+                if resynced {
+                    return self.check();
+                }
+                // The periodic consistency check: it must repair whatever failed.
+                resynced = true;
+                for d in 0..self.devs.len() {
+                    let out = self.devs[d].folder.resync();
+                    self.enqueue(d, out);
+                }
             }
         }
         Err(format!("didn't settle after 200 rounds\n{}", self.describe()))

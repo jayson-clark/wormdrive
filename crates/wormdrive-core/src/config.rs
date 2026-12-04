@@ -36,10 +36,12 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use toml_edit::DocumentMut;
 
 use crate::{DeviceId, FolderId, RootId};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub device: DeviceConfig,
@@ -75,6 +77,7 @@ impl NetMode {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkSettings {
     /// "default" | "tailnet-only" | "lan-only". Unset: "default".
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,6 +88,7 @@ pub struct NetworkSettings {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GuardSettings {
     #[serde(default = "default_guard_files")]
     pub files: u64,
@@ -117,6 +121,7 @@ fn default_trash_days() -> u64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeviceConfig {
     #[serde(default = "default_name")]
     pub name: String,
@@ -126,20 +131,32 @@ pub struct DeviceConfig {
     pub mdns: bool,
     #[serde(default = "default_trash_days")]
     pub trash_days: u64,
+    /// Only be a blind peer: refuse to run while this device holds any folder's keys.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blind_only: bool,
 }
 
 impl Default for DeviceConfig {
     fn default() -> Self {
-        DeviceConfig { name: default_name(), port: default_port(), mdns: true, trash_days: default_trash_days() }
+        DeviceConfig {
+            name: default_name(),
+            port: default_port(),
+            mdns: true,
+            trash_days: default_trash_days(),
+            blind_only: false,
+        }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FolderConfig {
     pub id: String,
     /// The device that created the folder, with its post-quantum keys' fingerprint:
     /// its membership list starts there (docs/06, "Membership").
     pub root: String,
+    /// Required, except for blind folders.
+    #[serde(default, skip_serializing_if = "is_empty")]
     pub path: PathBuf,
     /// Whether `.git` directories sync (docs/07): "sync" (default) or "ignore".
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -148,14 +165,35 @@ pub struct FolderConfig {
     /// records and chunks, without keys or a working tree. `path` is unused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blind: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore: Option<IgnoreSettings>,
+}
+
+/// `[folder.ignore]`: what this device doesn't sync (docs/02).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IgnoreSettings {
+    /// In gitignore syntax, above `.gitignore` and below `.wormignore`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<String>,
+    /// Sync `.env` and the like although git ignores them.
+    #[serde(default = "default_true", skip_serializing_if = "Clone::clone")]
+    pub rescue: bool,
+    #[serde(default = "default_true", skip_serializing_if = "Clone::clone")]
+    pub use_gitignore: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PeerEntry {
     pub name: String,
     pub id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addrs: Vec<String>,
+}
+
+fn is_empty(p: &Path) -> bool {
+    p.as_os_str().is_empty()
 }
 
 fn default_name() -> String {
@@ -209,29 +247,97 @@ pub enum ConfigError {
     NoHome,
 }
 
+/// Make the `[[key]]` tables of `doc` say `items`, keeping those that already do.
+fn put_tables<T: Serialize>(doc: &mut DocumentMut, key: &str, items: &[T]) -> Result<(), String> {
+    let old = match doc.get(key) {
+        None => Vec::new(),
+        Some(i) if i.as_array().is_some_and(|a| a.is_empty()) => Vec::new(),
+        Some(i) => {
+            let tables = i.clone().into_array_of_tables();
+            tables.map_err(|_| format!("`{key}` isn't a list of tables"))?.into_iter().collect()
+        }
+    };
+    let values = |t: &toml_edit::Table| -> Vec<(String, String)> {
+        let mut v: Vec<_> = t.iter().map(|(k, v)| (k.to_string(), normal(v))).collect();
+        v.sort();
+        v
+    };
+    let mut out = toml_edit::ArrayOfTables::new();
+    for item in items {
+        let new = toml_edit::ser::to_document(item).map_err(|e| e.to_string())?.as_table().clone();
+        let mut t = old.iter().find(|o| values(o) == values(&new)).cloned().unwrap_or(new);
+        t.set_position(None);
+        for (_, v) in t.iter_mut() {
+            if let Some(v) = v.as_table_mut() {
+                v.set_position(None);
+            }
+        }
+        out.push(t);
+    }
+    if out.is_empty() {
+        doc.remove(key);
+    } else {
+        doc.insert(key, toml_edit::Item::ArrayOfTables(out));
+    }
+    Ok(())
+}
+
+/// A value without comments and spacing around it.
+fn normal(v: &toml_edit::Item) -> String {
+    let mut v = v.clone().into_value().unwrap_or_else(|_| "".into());
+    v.decor_mut().clear();
+    if let Some(a) = v.as_array_mut() {
+        a.fmt();
+    }
+    v.to_string()
+}
+
 impl Config {
     /// Load `path`, or the defaults if it doesn't exist.
     pub fn load(path: &Path) -> Result<Config, ConfigError> {
         match std::fs::read_to_string(path) {
-            Ok(s) => toml::from_str(&s).map_err(|e| ConfigError::Parse { path: path.into(), err: e.to_string() }),
+            Ok(s) => {
+                let c: Config =
+                    toml::from_str(&s).map_err(|e| ConfigError::Parse { path: path.into(), err: e.to_string() })?;
+                match c.folders.iter().find(|f| !f.blind && is_empty(&f.path)) {
+                    Some(f) => {
+                        Err(ConfigError::Parse { path: path.into(), err: format!("folder {} has no path", f.id) })
+                    }
+                    None => Ok(c),
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
             Err(err) => Err(ConfigError::Io { path: path.into(), err }),
         }
     }
 
+    /// Write the folders and peers, leaving the rest of the file (settings, comments) and
+    /// the entries that didn't change as they are.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        let s =
-            toml::to_string_pretty(self).map_err(|e| ConfigError::Parse { path: path.into(), err: e.to_string() })?;
+        let parse = |err: String| ConfigError::Parse { path: path.into(), err };
+        let old = match std::fs::read_to_string(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            r => r.map_err(|err| ConfigError::Io { path: path.into(), err })?,
+        };
+        let mut doc: DocumentMut = old.parse().map_err(|e: toml_edit::TomlError| parse(e.to_string()))?;
+        put_tables(&mut doc, "folder", &self.folders).map_err(parse)?;
+        put_tables(&mut doc, "peer", &self.peers).map_err(parse)?;
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).map_err(|err| ConfigError::Io { path: d.into(), err })?;
         }
         let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, s).map_err(|err| ConfigError::Io { path: tmp.clone(), err })?;
+        std::fs::write(&tmp, doc.to_string()).map_err(|err| ConfigError::Io { path: tmp.clone(), err })?;
         std::fs::rename(&tmp, path).map_err(|err| ConfigError::Io { path: path.into(), err })
     }
 
     pub fn folder_for(&self, path: &Path) -> Option<&FolderConfig> {
         self.folders.iter().find(|f| !f.blind && f.path == path)
+    }
+
+    /// The folder that `path` is in: the innermost one.
+    pub fn folder_around(&self, path: &Path) -> Option<&FolderConfig> {
+        let around = self.folders.iter().filter(|f| !f.blind && path.starts_with(&f.path));
+        around.max_by_key(|f| f.path.components().count())
     }
 
     pub fn net_mode(&self) -> Result<NetMode, ConfigError> {
@@ -337,91 +443,6 @@ pub fn folder_dir(id: &FolderId) -> Result<PathBuf, ConfigError> {
     Ok(data_dir()?.join("folders").join(id.to_hex()))
 }
 
-/// A folder's keys, per epoch (`keys/<FolderId>`, mode 0600): one `<epoch> <hex key>`
-/// line each. Kept out of `config.toml` so the config can be shared or shown.
-/// The OS keychain is the planned home for these (docs/06, "Keys").
-pub fn folder_keys_path(id: &FolderId) -> Result<PathBuf, ConfigError> {
-    Ok(data_dir()?.join("keys").join(id.to_hex()))
-}
-
-/// Read a folder's keys: `(epoch, key)`, oldest epoch first.
-pub fn load_folder_keys(id: &FolderId) -> Result<Vec<(u32, [u8; 32])>, ConfigError> {
-    let path = folder_keys_path(id)?;
-    let s = std::fs::read_to_string(&path).map_err(|err| ConfigError::Io { path: path.clone(), err })?;
-    let mut out = Vec::new();
-    for line in s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let (e, k) = line.split_once(' ').ok_or_else(|| ConfigError::Invalid(format!("{}", path.display())))?;
-        let e: u32 = e.parse().map_err(|_| ConfigError::Invalid(format!("{}", path.display())))?;
-        let k = crate::ids::parse_hex::<32>(k).map_err(|_| ConfigError::Invalid(format!("{}", path.display())))?;
-        out.push((e, k));
-    }
-    out.sort_by_key(|(e, _)| *e);
-    if out.is_empty() {
-        return Err(ConfigError::Invalid(format!("{}: no keys", path.display())));
-    }
-    Ok(out)
-}
-
-/// Write a folder's keys (replacing the file atomically, mode 0600).
-pub fn save_folder_keys(id: &FolderId, keys: &[(u32, [u8; 32])]) -> Result<(), ConfigError> {
-    let path = folder_keys_path(id)?;
-    let mut body =
-        String::from("# wormdrive folder keys: <epoch> <key>. Secret: anyone with these can read the folder.\n");
-    for (e, k) in keys {
-        body.push_str(&format!("{e} {}\n", crate::ids::hex(k)));
-    }
-    write_private(&path, body.as_bytes())
-}
-
-/// Write `data` to `path` (mode 0600, via a temp file and rename).
-pub fn write_private(path: &Path, data: &[u8]) -> Result<(), ConfigError> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).map_err(|err| ConfigError::Io { path: d.into(), err })?;
-    }
-    let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|err| ConfigError::Io { path: tmp.clone(), err })?;
-    f.write_all(data).and_then(|_| f.sync_all()).map_err(|err| ConfigError::Io { path: tmp.clone(), err })?;
-    std::fs::rename(&tmp, path).map_err(|err| ConfigError::Io { path: path.into(), err })
-}
-
-/// The device's secret key, created on first use (`device.key`, mode 0600).
-/// The OS keychain is the planned home for it (docs/06, "Keys").
-pub fn device_secret() -> Result<[u8; 32], ConfigError> {
-    let path = data_dir()?.join("device.key");
-    match std::fs::read(&path) {
-        Ok(b) => {
-            let hex = String::from_utf8_lossy(&b);
-            crate::ids::parse_hex::<32>(hex.trim()).map_err(|_| ConfigError::Invalid(format!("{}", path.display())))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let mut k = [0u8; 32];
-            crate::ids::getrandom_fill(&mut k);
-            if let Some(d) = path.parent() {
-                std::fs::create_dir_all(d).map_err(|err| ConfigError::Io { path: d.into(), err })?;
-            }
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-                .map_err(|err| ConfigError::Io { path: path.clone(), err })?;
-            f.write_all(crate::ids::hex(&k).as_bytes()).map_err(|err| ConfigError::Io { path: path.clone(), err })?;
-            Ok(k)
-        }
-        Err(err) => Err(ConfigError::Io { path, err }),
-    }
-}
-
 pub fn hostname() -> Option<String> {
     let mut buf = [0u8; 256];
     // SAFETY: buf is valid for its length; gethostname NUL-terminates on success.
@@ -438,6 +459,20 @@ pub fn hostname() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lists written inline (`peer = []`) can be saved over.
+    #[test]
+    fn inline_lists() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("config.toml");
+        std::fs::write(&p, "peer = []\nfolder = [{ id = \"00\", root = \"r\", path = \"/a\" }]\n").unwrap();
+        let mut c = Config::load(&p).unwrap();
+        c.save(&p).unwrap();
+        assert_eq!(Config::load(&p).unwrap().folders.len(), 1);
+        c.folders.clear();
+        c.save(&p).unwrap();
+        assert!(Config::load(&p).unwrap().folders.is_empty());
+    }
 
     #[test]
     fn roundtrip() {
@@ -466,6 +501,50 @@ mod tests {
         let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
         assert_eq!(back.peers[0].addrs, vec!["10.0.0.1:7464"]);
         assert!(!back.folders[0].blind);
+    }
+
+    /// A typo is an error, and what the user wrote survives a save.
+    #[test]
+    fn the_users_part_is_theirs() {
+        assert!(toml::from_str::<Config>("[network]\nmod = \"tailnet-only\"\n").is_err());
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("config.toml");
+        let mine = "# mine\n[device]\nname = \"mac\" # ours\n\n[[peer]]\n# the NAS\nname = \"nas\"\nid = \"02\"\naddrs = [ \"10.0.0.1:1\" ]\n";
+        std::fs::write(&p, mine).unwrap();
+        let mut c = Config::load(&p).unwrap();
+        c.save(&p).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), mine);
+        c.peers.push(PeerEntry { name: "b".into(), id: "03".into(), addrs: Vec::new() });
+        c.save(&p).unwrap();
+        let now = std::fs::read_to_string(&p).unwrap();
+        assert!(now.starts_with(mine), "{now}");
+        assert_eq!(Config::load(&p).unwrap().peers, c.peers);
+        c.peers.remove(0);
+        c.save(&p).unwrap();
+        assert_eq!(Config::load(&p).unwrap().peers, c.peers);
+    }
+
+    /// A folder's own rules stay with that folder, however the list changes.
+    #[test]
+    fn ignore_settings_survive_a_save() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("config.toml");
+        let mine = "[[folder]]\nid = \"01\"\nroot = \"r\"\npath = \"/a\"\n\n[folder.ignore]\n# discs\nrules = [\"*.iso\"]\n\n\
+                    [[folder]]\nid = \"02\"\nroot = \"r\"\npath = \"/b\"\n";
+        std::fs::write(&p, mine).unwrap();
+        let mut c = Config::load(&p).unwrap();
+        let rules = IgnoreSettings { rules: vec!["*.iso".into()], rescue: true, use_gitignore: true };
+        assert_eq!(c.folders[0].ignore, Some(rules));
+        c.save(&p).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), mine);
+        c.folders.swap(0, 1);
+        c.folders.push(FolderConfig { id: "03".into(), path: "/a/c".into(), ignore: None, ..c.folders[0].clone() });
+        c.save(&p).unwrap();
+        let back = Config::load(&p).unwrap();
+        assert_eq!(format!("{:?}", back.folders), format!("{:?}", c.folders));
+        assert!(std::fs::read_to_string(&p).unwrap().contains("# discs"));
+        assert_eq!(back.folder_around(Path::new("/a/c/d")).unwrap().id, "03");
+        assert_eq!(back.folder_around(Path::new("/a/x")).unwrap().id, "01");
     }
 
     #[test]

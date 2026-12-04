@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use wormdrive_core::{FolderId, MemberEntry, RootId};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::{CryptoError, keys, random};
+use crate::{CryptoError, FolderKey, keys, random};
 
 const MAGIC: &str = "wormdrive recovery kit v2";
 const AAD: &[u8] = b"wormdrive/v1/recovery-kit";
@@ -36,7 +36,7 @@ pub struct KitFolder {
     /// Where it was, with the home directory as `~`.
     #[zeroize(skip)]
     pub path: String,
-    pub keys: Vec<(u32, [u8; 32])>,
+    pub keys: Vec<(u32, FolderKey)>,
     #[zeroize(skip)]
     pub members: Vec<MemberEntry>,
 }
@@ -142,7 +142,7 @@ mod tests {
                 id: FolderId([1; 16]),
                 root: RootId { device: wormdrive_core::DeviceId([2; 32]), keys: [3; 32] },
                 path: "~/code".into(),
-                keys: vec![(0, [3; 32]), (1, [4; 32])],
+                keys: vec![(0, [3; 32].into()), (1, [4; 32].into())],
                 members: Vec::new(),
             }],
         }
@@ -157,7 +157,7 @@ mod tests {
         // Typed back in capitals with odd spacing.
         let typed = format!("  {}  ", phrase.to_uppercase().replace(' ', "   "));
         let back = open_kit(&typed, &kit).unwrap();
-        assert_eq!(back.folders[0].keys, vec![(0, [3; 32]), (1, [4; 32])]);
+        assert_eq!(back.folders[0].keys, vec![(0, [3; 32].into()), (1, [4; 32].into())]);
     }
 
     #[test]

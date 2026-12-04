@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 
 use wormdrive_core::{FileKind, RelPath, RelPathError};
-use wormdrive_ignore::{DirCtx, DirListing, IgnoreEngine, marker_matches};
+use wormdrive_ignore::{Decision, DirCtx, DirListing, IgnoreEngine, marker_matches};
 
 /// Stat fields the index compares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,8 +50,6 @@ impl Stat {
 pub struct Entry {
     pub rel: RelPath,
     pub abs: PathBuf,
-    /// The on-disk relative path bytes, when they differ from `rel` (e.g. NFD names).
-    pub disk_name: Option<Vec<u8>>,
     pub kind: FileKind,
     pub stat: Stat,
     pub symlink_target: Option<Vec<u8>>,
@@ -62,7 +60,7 @@ pub struct Entry {
 pub struct IgnoredEntry {
     pub rel: RelPath,
     pub is_dir: bool,
-    pub decision: wormdrive_ignore::Decision,
+    pub decision: Decision,
 }
 
 #[derive(Debug, Default)]
@@ -124,7 +122,7 @@ pub fn walk_entered(engine: &IgnoreEngine, ctx: Arc<DirCtx>, rel: RelPath) -> Wa
 enum Start {
     Root,
     /// Enter the directory as a child of this context.
-    Child(Arc<DirCtx>),
+    Child(Arc<DirCtx>, Decision),
     /// Already entered.
     Entered(Arc<DirCtx>),
 }
@@ -164,10 +162,9 @@ fn visit<'s>(
     let listing = Listing::new(&entries);
     let ctx = match start {
         Start::Root => engine.root_ctx(&listing),
-        Start::Child(p) => engine.enter(&p, rel.clone(), &listing),
+        Start::Child(p, d) => engine.enter(&p, rel.clone(), &listing, &d),
         Start::Entered(ctx) => ctx,
     };
-    let root = engine.root();
 
     for (entry, name, ft) in entries {
         let child_abs = abs.join(&name);
@@ -203,7 +200,7 @@ fn visit<'s>(
                 continue;
             }
         };
-        let e = match entry_for(root, child_rel.clone(), child_abs.clone(), &md) {
+        let e = match entry_for(child_rel.clone(), child_abs.clone(), &md) {
             Ok(Some(e)) => e,
             Ok(None) => continue, // sockets, fifos, devices: not synced
             Err(e) => {
@@ -213,7 +210,7 @@ fn visit<'s>(
         };
         if is_dir {
             let (ctx, rel, abs, tx) = (ctx.clone(), child_rel, child_abs, tx.clone());
-            scope.spawn(move |s| visit(s, engine, Start::Child(ctx), rel, abs, tx));
+            scope.spawn(move |s| visit(s, engine, Start::Child(ctx, decision), rel, abs, tx));
         }
         out.entries.push(e);
     }
@@ -222,7 +219,7 @@ fn visit<'s>(
 
 /// Build an entry from `lstat` metadata. `None` for things that don't sync (sockets,
 /// fifos, devices).
-pub fn entry_for(root: &Path, rel: RelPath, abs: PathBuf, md: &fs::Metadata) -> std::io::Result<Option<Entry>> {
+pub fn entry_for(rel: RelPath, abs: PathBuf, md: &fs::Metadata) -> std::io::Result<Option<Entry>> {
     let ft = md.file_type();
     let kind = if ft.is_dir() {
         FileKind::Dir
@@ -235,9 +232,7 @@ pub fn entry_for(root: &Path, rel: RelPath, abs: PathBuf, md: &fs::Metadata) -> 
     };
     let symlink_target =
         if kind == FileKind::Symlink { Some(fs::read_link(&abs)?.as_os_str().as_bytes().to_vec()) } else { None };
-    let disk_rel = abs.strip_prefix(root).unwrap_or(&abs).as_os_str().as_bytes();
-    let disk_name = (disk_rel != rel.as_str().as_bytes()).then(|| disk_rel.to_vec());
-    Ok(Some(Entry { rel, abs, disk_name, kind, stat: Stat::of(md), symlink_target }))
+    Ok(Some(Entry { rel, abs, kind, stat: Stat::of(md), symlink_target }))
 }
 
 fn read_dir(dir: &Path) -> std::io::Result<Vec<(DirEntry, OsString, Option<FileType>)>> {

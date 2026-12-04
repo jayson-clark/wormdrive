@@ -8,7 +8,11 @@ rust-version.workspace = true
 
 [dependencies]
 getrandom.workspace = true
+postcard.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
 wormdrive-chunk.workspace = true
 wormdrive-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

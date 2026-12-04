@@ -73,7 +73,13 @@ B → A:  entries from each origin with seq > A's frontier, oldest first
 
 ### Log compaction
 
-Logs grow forever unless compacted. Periodically (e.g. every 10k records), a device writes a **checkpoint**: one record per path whose winning record it authored, plus a marker that says "my entries ≤ seq N are superseded by checkpoint at seq M". Peers holding the checkpoint can drop the superseded entries. Blind peers can do this too, because the checkpoint marker's covered range is in the plaintext envelope header.
+Once a newer version of a path is in place everywhere, the older records only take up room: one for a big file holds its whole chunk list. So every hour, and a minute after starting, a trusted device goes through its log and drops the payloads of superseded entries.
+
+- What's left is the signed header and the payload's hash, so logs keep their numbering without gaps and the author's signature still verifies. The device that dropped it signs that too; others accept the word of any trusted member.
+- An entry is superseded if the version we hold descends from it and every trusted member has said it holds that version (devices tell each other what they hold when they connect, and every 5 minutes). If some member never does, 30 days are enough.
+- Each device drops its own copies. Blind peers can't tell what's superseded, so trusted devices send them the stubs.
+- A new device gets the stubs and the current records.
+- Records inside `.git` stay: their batches are looked up later. But deleted git objects are forgotten (their rows in the index, not their log entries) once every trusted member has the deletion, since each `git gc` leaves thousands. Other deleted paths keep their row.
 
 ## Chunks
 
@@ -99,11 +105,11 @@ For each record to apply (or each batch, atomically as far as possible):
 
 ### Batches
 
-Records that share a `BatchId` (a burst from `git checkout`, or a `.git` update, see [07](07-git.md)) are applied together: stage every temp file first, then do all the renames in a tight loop, ordered by the batch's rules. It isn't a filesystem transaction, but the inconsistency window shrinks from "seconds of network" to microseconds.
+Records of one burst share a `BatchId`. Those of a `.git` update ([07](07-git.md)) are applied together: every temp file is staged first, then all the renames happen in a tight loop, in an order that git can be read in throughout. It isn't a filesystem transaction, but the inconsistency window shrinks from "seconds of network" to microseconds. Other bursts (a `git checkout`) are applied file by file as their content arrives.
 
 ### Trash and version history
 
-- Every overwrite or delete caused by sync keeps the old version in trash for **30 days** (configurable, with a size cap).
+- Every overwrite or delete caused by sync keeps the old version in trash for **30 days** (`trash_days`). What's replaced inside a `.git` that's still there goes after a day: git keeps its own history, and each commit replaces files that would add up. There's no size cap: `worm status` shows how much it holds.
 - `worm restore <path> [--at <time>]` restores from trash.
 - This is the main safety net against sync bugs and against "I deleted it on the other machine".
 

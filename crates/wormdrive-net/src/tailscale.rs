@@ -9,8 +9,9 @@
 //! `$WORMDRIVE_TAILSCALE` names the CLI to run; `WORMDRIVE_TAILSCALE=off` turns the
 //! integration off.
 
+use std::io::Read;
 use std::net::IpAddr;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -154,15 +155,22 @@ pub fn parse_status(json: &[u8]) -> Option<Tailnet> {
 /// seconds; call it off the async runtime.
 pub fn status() -> Option<Tailnet> {
     for cli in cli_candidates() {
+        let mut cmd = Command::new(&cli);
+        cmd.args(["status", "--json"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let Ok(mut child) = cmd.spawn() else { continue };
+        let Some(mut stdout) = child.stdout.take() else { continue };
         let (tx, rx) = std::sync::mpsc::channel();
-        let c = cli.clone();
         std::thread::spawn(move || {
-            let out = Command::new(&c).args(["status", "--json"]).stdin(std::process::Stdio::null()).output();
-            let _ = tx.send(out);
+            let mut out = Vec::new();
+            let _ = tx.send(stdout.read_to_end(&mut out).map(|_| out));
         });
-        match rx.recv_timeout(TIMEOUT) {
-            Ok(Ok(out)) if !out.stdout.is_empty() => {
-                if let Some(t) = parse_status(&out.stdout) {
+        let out = rx.recv_timeout(TIMEOUT);
+        // Done, or stuck.
+        let _ = child.kill();
+        let _ = child.wait();
+        match out {
+            Ok(Ok(out)) if !out.is_empty() => {
+                if let Some(t) = parse_status(&out) {
                     return Some(t);
                 }
             }

@@ -33,9 +33,6 @@ const GC_EVERY: Duration = Duration::from_secs(3600);
 pub const GC_GRACE_NS: i64 = 7 * 86_400 * 1_000_000_000;
 /// Live-set parts kept per live set (at 64k ids each: 64M chunks).
 const MAX_PARTS: u32 = 1024;
-/// New membership entries written by `worm` (none yet for blind folders, but the
-/// index may be shared with a CLI reading it).
-const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(10);
 
 /// The folder's index and packs, shared by the folder thread and the chunk server.
 pub struct BlindStore {
@@ -56,7 +53,6 @@ pub struct BlindActor {
     names: HashMap<DeviceId, String>,
     next_resync: Instant,
     next_gc: Instant,
-    next_housekeeping: Instant,
 }
 
 impl BlindActor {
@@ -81,7 +77,6 @@ impl BlindActor {
             names: HashMap::new(),
             next_resync: now + RESYNC_EVERY,
             next_gc: now + Duration::from_secs(60),
-            next_housekeeping: now + HOUSEKEEPING_EVERY,
         }
     }
 
@@ -120,10 +115,6 @@ impl BlindActor {
             if now >= self.next_gc {
                 self.next_gc = now + GC_EVERY;
                 self.gc();
-            }
-            if now >= self.next_housekeeping {
-                self.next_housekeeping = now + HOUSEKEEPING_EVERY;
-                self.reload_members();
             }
         }
     }
@@ -185,24 +176,6 @@ impl BlindActor {
         }
     }
 
-    fn reload_members(&mut self) {
-        let res = {
-            let mut st = self.store.lock().expect("blind store");
-            let (Ok(m), Ok(r)) = (st.idx.members(), st.idx.removals()) else { return };
-            self.folder.add_members(&mut st.idx, m, None).and_then(|(mut out, a)| {
-                let (o, b) = self.folder.add_removals(&mut st.idx, r, None)?;
-                out.extend(o);
-                Ok((out, !a.is_empty() || !b.is_empty()))
-            })
-        };
-        if let Ok((out, changed)) = res {
-            self.send(out);
-            if changed {
-                self.members_changed();
-            }
-        }
-    }
-
     fn members_changed(&mut self) {
         let folder = self.id();
         let m = self.folder.replica.members();
@@ -211,13 +184,12 @@ impl BlindActor {
             self.log.line(&format!("{}: this device was removed from the folder; not serving it any more", self.label));
             self.book.access.remove_folder(&folder);
         } else {
-            self.book.access.set_folder(folder, 0, m.entries());
+            self.book.access.set_folder(folder, m.entries());
         }
-        for d in m.removed_devices() {
-            if self.net.is_connected(d) {
-                self.net.reconnect(d);
-            }
+        for d in self.folder.peers().copied().filter(|d| m.get(d).is_none()).collect::<Vec<_>>() {
+            self.net.reconnect(&d);
         }
+        self.net.drop_strangers();
         for e in m.entries() {
             if e.device != me && self.net.is_connected(&e.device) && !self.folder.is_connected(&e.device) {
                 self.net.reconnect(&e.device);

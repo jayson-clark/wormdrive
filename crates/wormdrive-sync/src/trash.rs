@@ -5,6 +5,7 @@
 //! layout, so the content can be reused, e.g. for the new side of a rename). This
 //! module expires old entries and restores them.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,20 +15,31 @@ use wormdrive_index::{Index, TrashEntry};
 
 use crate::apply::trash_file;
 
-/// Default retention.
-pub const KEEP_DAYS: u64 = 30;
-
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Expired {
     pub entries: u64,
     pub bytes: u64,
 }
 
+/// How long what git or sync replaced in a repository that's still there is kept: its
+/// history is in the repository.
+const GIT_KEEP_NS: i64 = 86_400 * 1_000_000_000;
+
 /// Delete trash entries older than `cutoff_ns`, plus stamp directories older than
 /// that which the index doesn't know about, and empty ones.
 pub fn expire(idx: &mut Index, trash: &Path, cutoff_ns: i64) -> Result<Expired, crate::Error> {
     let mut out = Expired::default();
-    let old = idx.trash_before(cutoff_ns)?;
+    let mut old = idx.trash_before(cutoff_ns, wormdrive_core::now_ns() - GIT_KEEP_NS)?;
+    let mut alive: HashMap<String, bool> = HashMap::new();
+    old.retain(|e| {
+        e.at_ns < cutoff_ns
+            || wormdrive_git::split(&e.path).is_some_and(|(repo, _)| {
+                let head = format!("{}/HEAD", wormdrive_git::git_dir(repo));
+                *alive
+                    .entry(head)
+                    .or_insert_with_key(|h| idx.get_file(h).is_ok_and(|r| r.is_some_and(|r| r.kind == FileKind::File)))
+            })
+    });
     if !old.is_empty() {
         let tx = idx.tx()?;
         for e in &old {
@@ -41,6 +53,8 @@ pub fn expire(idx: &mut Index, trash: &Path, cutoff_ns: i64) -> Result<Expired, 
         tx.commit()?;
     }
     let cutoff_stamp = wormdrive_core::record::utc_minute(cutoff_ns).replace('-', "T");
+    let tracked: HashSet<String> =
+        idx.trash_under("")?.iter().filter_map(|t| Some(t.trash_path.split_once('/')?.0.to_string())).collect();
     if let Ok(rd) = fs::read_dir(trash) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -50,7 +64,7 @@ pub fn expire(idx: &mut Index, trash: &Path, cutoff_ns: i64) -> Result<Expired, 
             let p = e.path();
             if name < cutoff_stamp {
                 // Untracked old trash: whatever is left in it has expired.
-                if idx.trash_under("")?.iter().all(|t| !t.trash_path.starts_with(&format!("{name}/"))) {
+                if !tracked.contains(&name) {
                     let _ = fs::remove_dir_all(&p);
                     continue;
                 }
@@ -220,5 +234,45 @@ mod tests {
         assert!(!trash.join("20261101T1000").exists());
         assert!(trash.join("20261201T1000/a/x").exists());
         assert!(!trash.join("20250101T0000").exists());
+    }
+
+    /// What's replaced in a repository that's still there goes after a day.
+    #[test]
+    fn git_trash_expires_sooner() {
+        let t = tempfile::tempdir().unwrap();
+        let mut idx = Index::open_in_memory().unwrap();
+        const DAY: i64 = 86_400 * 1_000_000_000;
+        let now = wormdrive_core::now_ns();
+        let entry = |path: &str, days: i64| TrashEntry {
+            trash_path: format!("20261101T1000/{path}"),
+            path: path.into(),
+            at_ns: now - days * DAY,
+            kind: FileKind::File,
+            size: 1,
+            content_hash: None,
+        };
+        let head = wormdrive_index::FileRow {
+            path: "live/.git/HEAD".into(),
+            kind: FileKind::File,
+            size: 1,
+            mtime_ns: 1,
+            ctime_ns: 0,
+            inode: 1,
+            mode: 0o644,
+            content_hash: None,
+            symlink_target: None,
+            local_state: wormdrive_index::LocalState::InSync,
+            racy: false,
+        };
+        idx.write(|w| {
+            w.upsert_file(&head)?;
+            let all =
+                [entry("live/.git/index", 2), entry("live/.git/new", 0), entry("gone/.git/index", 2), entry("a", 2)];
+            all.iter().try_for_each(|e| w.trash_add(e, false))
+        })
+        .unwrap();
+        assert_eq!(expire(&mut idx, t.path(), now - 30 * DAY).unwrap().entries, 1);
+        let left: Vec<String> = idx.trash_under("").unwrap().into_iter().map(|e| e.path).collect();
+        assert!(!left.contains(&"live/.git/index".to_string()) && left.len() == 3, "{left:?}");
     }
 }

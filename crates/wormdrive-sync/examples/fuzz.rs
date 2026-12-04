@@ -28,6 +28,8 @@ fn main() {
     let steps = Arc::new(AtomicU64::new(0));
     let conflicts = Arc::new(AtomicU64::new(0));
     let lost = Arc::new(AtomicU64::new(0));
+    let dropped = Arc::new(AtomicU64::new(0));
+    let forgotten = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     println!("fuzzing on {threads} threads, base seed {base}");
 
@@ -35,6 +37,7 @@ fn main() {
     for t in 0..threads {
         let (runs, failures, steps, conflicts, lost, stop) =
             (runs.clone(), failures.clone(), steps.clone(), conflicts.clone(), lost.clone(), stop.clone());
+        let (dropped, forgotten) = (dropped.clone(), forgotten.clone());
         handles.push(std::thread::spawn(move || {
             let mut rng = Rng::new(base ^ ((t as u64) << 48));
             while !stop.load(Ordering::Relaxed) && deadline.is_none_or(|d| Instant::now() < d) {
@@ -45,6 +48,7 @@ fn main() {
                     big_files: rng.chance(20),
                     resets: rng.chance(30),
                     git: rng.chance(40),
+                    failures: rng.chance(40),
                 };
                 let mut sim = Sim::new(seed, cfg.clone());
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sim.run()));
@@ -52,6 +56,8 @@ fn main() {
                 steps.fetch_add(cfg.steps as u64, Ordering::Relaxed);
                 conflicts.fetch_add(sim.stats.conflict_copies, Ordering::Relaxed);
                 lost.fetch_add(sim.stats.lost_paths, Ordering::Relaxed);
+                dropped.fetch_add(sim.stats.dropped, Ordering::Relaxed);
+                forgotten.fetch_add(sim.stats.forgotten, Ordering::Relaxed);
                 let err = match res {
                     Ok(Ok(())) => continue,
                     Ok(Err(e)) => e,
@@ -64,13 +70,14 @@ fn main() {
                 failures.fetch_add(1, Ordering::Relaxed);
                 let head: String = err.lines().next().unwrap_or("").to_string();
                 println!(
-                    "FAIL seed {seed} {cfg:?}: {head}\n  replay: WD_SIM_SEED={seed} WD_SIM_DEVICES={} WD_SIM_STEPS={}{}{}{} \
+                    "FAIL seed {seed} {cfg:?}: {head}\n  replay: WD_SIM_SEED={seed} WD_SIM_DEVICES={} WD_SIM_STEPS={}{}{}{}{} \
                      cargo test --release -p wormdrive-sync --test sim one_seed -- --nocapture",
                     cfg.devices,
                     cfg.steps,
                     if cfg.big_files { " WD_SIM_BIG=1" } else { "" },
                     if cfg.resets { " WD_SIM_RESETS=1" } else { "" },
-                    if cfg.git { " WD_SIM_GIT=1" } else { "" }
+                    if cfg.git { " WD_SIM_GIT=1" } else { "" },
+                    if cfg.failures { " WD_SIM_FAILURES=1" } else { "" }
                 );
             }
         }));
@@ -81,12 +88,14 @@ fn main() {
         if last.elapsed() >= Duration::from_secs(10) {
             last = Instant::now();
             println!(
-                "[{:>6.0}s] {} runs, {} steps, {} conflict copies, {} paths lost to resets, {} failures",
+                "[{:>6.0}s] {} runs, {} steps, {} conflict copies, {} paths lost to resets, {} entries compacted, {} objects forgotten, {} failures",
                 start.elapsed().as_secs_f64(),
                 runs.load(Ordering::Relaxed),
                 steps.load(Ordering::Relaxed),
                 conflicts.load(Ordering::Relaxed),
                 lost.load(Ordering::Relaxed),
+                dropped.load(Ordering::Relaxed),
+                forgotten.load(Ordering::Relaxed),
                 failures.load(Ordering::Relaxed)
             );
         }

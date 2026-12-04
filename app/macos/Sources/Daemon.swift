@@ -13,6 +13,8 @@ final class Daemon {
     /// What went wrong with the last thing the user asked for.
     var problem: String?
     private(set) var notificationsOff = true
+    /// A code another device can use now.
+    private(set) var pairing: Pairing?
     @ObservationIgnored var onStatus: (Status) -> Void = { _ in }
     @ObservationIgnored private var watcher: Process?
 
@@ -58,8 +60,18 @@ final class Daemon {
         notificationsOff = off
     }
 
+    func pair() { pairing = Pairing() }
+
+    func endPairing() {
+        pairing?.cancel()
+        pairing = nil
+    }
+
     /// Stop following the daemon (the app is quitting).
-    func close() { watcher?.terminate() }
+    func close() {
+        endPairing()
+        watcher?.terminate()
+    }
 
     func start() async {
         busy = true

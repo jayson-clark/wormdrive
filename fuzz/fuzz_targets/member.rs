@@ -1,32 +1,79 @@
-//! Arbitrary bytes as membership entries, removals and key grants: decoding and
-//! verifying never panic, a membership list rooted at a key the fuzzer doesn't
-//! have never grows or shrinks, and no grant opens.
+//! Membership entries, removals and key grants: signed ones with changes the fuzzer
+//! makes, and arbitrary bytes. Decoding and verifying never panic, a changed one never
+//! counts, and no changed grant opens.
 #![no_main]
+
+use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
 use wormdrive_core::wire::Role;
 use wormdrive_core::{FolderId, KeyGrant, MemberEntry, Removal};
-use wormdrive_crypto::{DeviceKey, Membership, open_grant, sign_member};
+use wormdrive_crypto::{DeviceKey, FolderKey, Membership, grant_key, open_grant, sign_member, sign_removal};
+
+struct Fixture {
+    root: DeviceKey,
+    other: DeviceKey,
+    members: Membership,
+    entry: MemberEntry,
+    removal: Removal,
+    grant: KeyGrant,
+}
+
+fn fixture() -> &'static Fixture {
+    static F: OnceLock<Fixture> = OnceLock::new();
+    F.get_or_init(|| {
+        let key = |n: u8| DeviceKey::from_secret(&[n; 32]);
+        let (root, other, third) = (key(1), key(3), key(5));
+        let f = FolderId([1; 16]);
+        let mut members = Membership::new(f, root.root_id());
+        members.add([
+            sign_member(&root, f, &root.identity(), "root", Role::Trusted, 0),
+            sign_member(&root, f, &other.identity(), "other", Role::Trusted, 1),
+        ]);
+        let entry = sign_member(&root, f, &third.identity(), "third", Role::Trusted, 2);
+        let removal = sign_removal(&root, f, other.id(), vec![], 3);
+        let grant = grant_key(&root, f, 1, &FolderKey::from([7; 32]), &other.identity(), 4).unwrap();
+        Fixture { root, other, members, entry, removal, grant }
+    })
+}
+
+/// Change bytes of `b`: every three bytes of `edits` are a position and a value. Real
+/// entries are longer than what libFuzzer makes up.
+fn edit(b: &[u8], edits: &[u8]) -> Vec<u8> {
+    let mut v = b.to_vec();
+    for e in edits.as_chunks::<3>().0 {
+        let at = u16::from_le_bytes([e[0], e[1]]) as usize % v.len();
+        v[at] ^= e[2];
+    }
+    v
+}
 
 fuzz_target!(|data: &[u8]| {
-    let root = DeviceKey::from_secret(&[1; 32]);
-    let other = DeviceKey::from_secret(&[3; 32]);
-    let f = FolderId([1; 16]);
-    let mut m = Membership::new(f, root.root_id());
-    m.add([
-        sign_member(&root, f, &root.identity(), "root", Role::Trusted, 0),
-        sign_member(&root, f, &other.identity(), "other", Role::Trusted, 1),
-    ]);
-    let parts: Vec<&[u8]> = data.split(|b| *b == 0xff).collect();
-    let entries: Vec<MemberEntry> = parts.iter().filter_map(|c| MemberEntry::from_bytes(c).ok()).collect();
-    let removals: Vec<Removal> = parts.iter().filter_map(|c| Removal::from_bytes(c).ok()).collect();
-    m.add(entries);
-    m.add_removals(removals);
-    assert_eq!(m.len(), 2);
-    assert!(m.is_trusted(&root.id()) && m.is_trusted(&other.id()));
-    for c in &parts {
-        if let Ok(g) = KeyGrant::from_bytes(c) {
-            assert!(open_grant(&root, &g, &other.identity().keys).is_err());
+    let Some((which, edits)) = data.split_first() else { return };
+    let f = fixture();
+    match which % 4 {
+        0 => {
+            if let Ok(e) = MemberEntry::from_bytes(&edit(&f.entry.to_bytes(), edits)) {
+                let mut m = f.members.clone();
+                m.add([e.clone()]);
+                assert_eq!(m.len(), if e == f.entry { 3 } else { 2 });
+            }
+        }
+        1 => {
+            if let Ok(r) = Removal::from_bytes(&edit(&f.removal.to_bytes(), edits)) {
+                let mut m = f.members.clone();
+                m.add_removals([r.clone()]);
+                assert_eq!(m.is_trusted(&f.other.id()), r != f.removal);
+                assert!(m.is_trusted(&f.root.id()));
+            }
+        }
+        2 => {
+            if let Ok(g) = KeyGrant::from_bytes(&edit(&f.grant.to_bytes(), edits)) {
+                assert_eq!(open_grant(&f.other, &g, &f.root.identity().keys).is_ok(), g == f.grant);
+            }
+        }
+        _ => {
+            let _ = (MemberEntry::from_bytes(edits), Removal::from_bytes(edits), KeyGrant::from_bytes(edits));
         }
     }
 });

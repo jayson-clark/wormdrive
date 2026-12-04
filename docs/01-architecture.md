@@ -53,7 +53,7 @@ Changes travel transitively. If the laptop and remote box never meet, they still
 └─────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-A single long-running daemon (`wormdrived`) per user owns all folders. The `worm` CLI and the menu bar app talk to it over a local control socket ([09](09-app-and-service.md)).
+A single long-running daemon (`wormdrived`) per user owns all folders. The `worm` CLI and the menu bar app talk to it over a local control socket ([09](09-app-and-service.md)): status, stopping, reloading. For the rest, such as pairing, removing a device or `worm status` per folder, `worm` uses the folder's SQLite index directly and tells the daemon to look again, so it works with the daemon off too.
 
 ## Crate layout (Cargo workspace)
 
@@ -101,4 +101,4 @@ Each crate should be testable on its own. In particular, `wormdrive-sync` must r
   - `keys/<FolderId>`: the folder's keys, one per epoch (mode 0600)
   - `folders/<FolderId>/index.db`: index, logs and membership list
   - `folders/<FolderId>/trash/`: versions replaced or deleted by sync
-- **Config:** `$XDG_CONFIG_HOME/wormdrive/config.toml`: folders (id, membership root, path), an address book of devices, global ignore rules. No secrets.
+- **Config:** `$XDG_CONFIG_HOME/wormdrive/config.toml`: folders (id, membership root, path, ignore settings), an address book of devices, and settings (see the [README](../README.md)). Global ignore rules are in `ignore` beside it. No secrets.

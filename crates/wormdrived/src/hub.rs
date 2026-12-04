@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -19,6 +20,8 @@ use wormdrive_core::wire::Role;
 use wormdrive_core::{DeviceId, FolderId};
 use wormdrive_net::{Access, Net};
 
+use crate::folder::Ev;
+
 /// How often a watcher's connection details (path, round-trip time) are refreshed.
 const REFRESH: Duration = Duration::from_secs(5);
 /// Changes closer together than this are sent as one.
@@ -26,10 +29,13 @@ const COALESCE: Duration = Duration::from_millis(200);
 
 #[derive(Default)]
 struct State {
+    /// The config has been read: `folders` is complete.
+    loaded: bool,
     device: String,
     device_id: String,
     folders: BTreeMap<String, FolderStatus>,
     net: Option<(Net, Arc<Access>, DeviceId)>,
+    threads: Vec<Sender<Ev>>,
     /// Counts changes, for watchers.
     version: u64,
 }
@@ -58,6 +64,19 @@ impl Hub {
             s.device = name.to_string();
             s.device_id = id.to_hex();
         });
+    }
+
+    /// The config has been read, and these are the folders' threads.
+    pub fn set_loaded(&self, threads: Vec<Sender<Ev>>) {
+        self.update(|s| {
+            s.threads = threads;
+            s.loaded = true;
+        });
+    }
+
+    fn wait_loaded(&self) {
+        let s = self.state.lock().expect("hub");
+        let _ = self.changed.wait_timeout_while(s, Duration::from_secs(30), |s| !s.loaded).expect("hub");
     }
 
     pub fn set_net(&self, net: Net, access: Arc<Access>, me: DeviceId) {
@@ -183,6 +202,14 @@ fn client(hub: &Hub, s: UnixStream) {
     };
     match req {
         Request::Status => {
+            hub.wait_loaded();
+            send(&hub.status());
+        }
+        Request::Refresh => {
+            hub.wait_loaded();
+            for t in &hub.state.lock().expect("hub").threads {
+                let _ = t.send(Ev::Refresh);
+            }
             send(&hub.status());
         }
         Request::Stop | Request::Reload => {
@@ -190,6 +217,7 @@ fn client(hub: &Hub, s: UnixStream) {
             let _ = hub.requests.send(req);
         }
         Request::Watch => {
+            hub.wait_loaded();
             let mut version = 0;
             let mut last = Status::default();
             let mut quiet = 0;

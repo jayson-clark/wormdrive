@@ -16,6 +16,7 @@ use crate::CryptoError;
 pub const SIGN_PK: usize = 2592;
 pub const KEM_PK: usize = 1568;
 const KEM_SK: usize = 3168;
+pub const SIG: usize = 4627;
 
 /// A device's post-quantum secret keys.
 pub(crate) struct PqSecret {

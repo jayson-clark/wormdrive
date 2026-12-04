@@ -10,6 +10,7 @@
 pub mod apply;
 pub mod blind;
 pub mod gitapply;
+pub mod log;
 pub mod packs;
 pub mod replica;
 pub mod session;
@@ -17,7 +18,8 @@ pub mod sim;
 pub mod trash;
 
 pub use blind::BlindLog;
-pub use replica::{Base, Copy, GitPlan, Job, Outcome, Received, Replica, Written};
+pub use log::{LogKey, Received, SyncLog};
+pub use replica::{Base, Copy, GitPlan, Job, Outcome, Published, Replica, Written};
 pub use session::{Folder, Log, Outbox};
 
 #[derive(Debug, thiserror::Error)]

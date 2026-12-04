@@ -53,12 +53,6 @@ impl VersionVector {
         *c = (*c + 1).max(to);
     }
 
-    pub fn incremented(&self, id: ShortId) -> Self {
-        let mut v = self.clone();
-        v.increment(id);
-        v
-    }
-
     /// Element-wise maximum.
     pub fn merge(&mut self, other: &VersionVector) {
         for (k, v) in &other.0 {

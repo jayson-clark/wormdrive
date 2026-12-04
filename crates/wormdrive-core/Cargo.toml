@@ -17,3 +17,7 @@ wormdrive-chunk.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 unicode-normalization.workspace = true
+toml_edit = { version = "0.25.21", features = ["serde"] }
+
+[dev-dependencies]
+tempfile.workspace = true

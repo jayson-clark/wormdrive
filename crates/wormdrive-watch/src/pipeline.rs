@@ -217,7 +217,10 @@ impl<S: Sink> Pipeline<S> {
         }
 
         // Rule changes re-evaluate the subtree they govern (docs/02, "Evaluation").
+        // Not in an ignored directory: a package manager writes thousands of them there.
+        let ignored = |d: &RelPath| self.tree.dir(d).is_ignored();
         match rule_impact(&rel) {
+            Some(RuleImpact::Subtree(d) | RuleImpact::Children(d)) if ignored(&d) => {}
             Some(RuleImpact::Subtree(d)) => {
                 self.tree.invalidate_subtree(&d);
                 self.settler.push_subtree(d, at);
@@ -226,6 +229,11 @@ impl<S: Sink> Pipeline<S> {
                 for c in conditional_children(&self.root, &d) {
                     self.tree.invalidate_subtree(&c);
                     self.settler.push_subtree(c, at);
+                }
+            }
+            Some(RuleImpact::Index) => {
+                for p in self.tree.index_changed(&rel) {
+                    self.settler.push_written(p, Hint::Changed, at, None);
                 }
             }
             _ => {}

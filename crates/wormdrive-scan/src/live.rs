@@ -6,12 +6,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wormdrive_chunk::ChunkKey;
+use wormdrive_core::disk::Disk;
 use wormdrive_core::{FileKind, RelPath};
 use wormdrive_ignore::{IgnoreTree, Lookup};
 use wormdrive_index::{FileRow, Index, LocalState};
 use wormdrive_watch::{Batch, DirtyPath, Sink};
 
-use crate::walk::{self, Walk, entry_for};
+use crate::walk::{self, IgnoredEntry, Walk, entry_for};
 use crate::{Error, ScanReport, Unstable, reconcile};
 
 /// After this long, a file that keeps changing is committed as-is (marked racy, so
@@ -41,6 +42,16 @@ impl LiveScanner {
         &mut self.index
     }
 
+    /// [`LiveScanner::scan`] a batch of events. Also returns the paths to try again soon:
+    /// those still changing.
+    pub fn scan_batch(&mut self, batch: &Batch) -> (Result<ScanReport, Error>, Vec<DirtyPath>) {
+        let paths: Vec<(RelPath, Instant)> = batch.paths.iter().map(|d| (d.path.clone(), d.first_event)).collect();
+        let res = self.scan(&paths, &batch.subtrees);
+        let deferred = |d: &&DirtyPath| res.as_ref().is_ok_and(|r| r.deferred.contains(&d.path));
+        let retry = batch.paths.iter().filter(deferred).cloned().collect();
+        (res, retry)
+    }
+
     /// Scan `paths` (with the time each first changed) and rescan `subtrees`, then
     /// commit in one transaction. Files still changing and dirty for less than
     /// [`ACCEPT_UNSTABLE_AFTER`] come back in `report.deferred`.
@@ -54,15 +65,17 @@ impl LiveScanner {
         let mut walk = Walk::default();
 
         // Classify dirty paths. A directory that's new (or was a file), or a tracked
-        // directory that's gone, needs its whole subtree looked at.
+        // directory that's gone or something else now, needs its whole subtree looked at.
         let mut singles = Vec::new();
         let mut dir_known: HashMap<RelPath, bool> = HashMap::new();
+        let mut disk = Disk::new(&root);
         for (p, _) in paths {
-            let md = std::fs::symlink_metadata(p.to_path(&root)).ok();
+            let md = disk.lstat(p);
             let row = self.index.get_file(p.as_str())?;
             let tracked_dir = row.as_ref().is_some_and(is_tracked_dir);
             match &md {
                 Some(m) if m.is_dir() && !tracked_dir => subtrees.push(p.clone()),
+                Some(m) if tracked_dir && !m.is_dir() => subtrees.push(p.clone()),
                 None if tracked_dir => subtrees.push(p.clone()),
                 // A path in a directory the index doesn't know yet (its own event
                 // hasn't settled): scan from the highest unknown ancestor, so a file
@@ -72,7 +85,14 @@ impl LiveScanner {
             }
         }
         subtrees.sort();
-        subtrees.dedup_by(|b, a| b.starts_with(a)); // sorted: ancestors come first
+        let mut kept: Vec<RelPath> = Vec::new();
+        for s in subtrees {
+            // Ancestors come first, though not right before (`a`, `a-b`, `a/c`).
+            if !std::iter::successors(Some(s.clone()), RelPath::parent).any(|a| kept.binary_search(&a).is_ok()) {
+                kept.push(s);
+            }
+        }
+        let subtrees = kept;
         report.first_scan = subtrees.iter().any(RelPath::is_root) && self.index.stats()?.files == 0;
 
         for s in &subtrees {
@@ -85,14 +105,17 @@ impl LiveScanner {
                 continue;
             }
             let abs = s.to_path(&root);
-            let Ok(md) = std::fs::symlink_metadata(&abs) else { continue }; // gone: rows become tombstones
+            let Some(md) = disk.lstat(s) else { continue }; // gone: rows become tombstones
             match self.tree.lookup(s, md.is_dir()) {
-                Lookup::Ignored { .. } => {} // rows become "newly ignored"
+                // Rows become "newly ignored".
+                Lookup::Ignored { at, decision } => {
+                    walk.ignored.push(IgnoredEntry { rel: at, is_dir: md.is_dir(), decision })
+                }
                 Lookup::Tracked { ctx, rescued } => {
                     if rescued {
                         walk.rescued.push(s.clone());
                     }
-                    match entry_for(&root, s.clone(), abs, &md) {
+                    match entry_for(s.clone(), abs, &md) {
                         Ok(Some(e)) => entries.push(e),
                         Ok(None) => {}
                         Err(e) => walk.failed.push((s.clone(), e.to_string())),
@@ -112,14 +135,19 @@ impl LiveScanner {
                 prev.insert(r.path.clone(), r);
             }
             let Some(md) = md else { continue }; // missing: becomes a tombstone if tracked
-            if let Lookup::Tracked { rescued, .. } = self.tree.lookup(&p, md.is_dir()) {
-                if rescued {
-                    walk.rescued.push(p.clone());
+            match self.tree.lookup(&p, md.is_dir()) {
+                Lookup::Ignored { at, decision } => {
+                    walk.ignored.push(IgnoredEntry { rel: at, is_dir: md.is_dir(), decision })
                 }
-                match entry_for(&root, p.clone(), p.to_path(&root), &md) {
-                    Ok(Some(e)) => entries.push(e),
-                    Ok(None) => {}
-                    Err(e) => walk.failed.push((p.clone(), e.to_string())),
+                Lookup::Tracked { rescued, .. } => {
+                    if rescued {
+                        walk.rescued.push(p.clone());
+                    }
+                    match entry_for(p.clone(), p.to_path(&root), &md) {
+                        Ok(Some(e)) => entries.push(e),
+                        Ok(None) => {}
+                        Err(e) => walk.failed.push((p.clone(), e.to_string())),
+                    }
                 }
             }
         }
@@ -196,13 +224,8 @@ impl LiveSink {
 
 impl Sink for LiveSink {
     fn process(&mut self, batch: &Batch) -> Vec<DirtyPath> {
-        let paths: Vec<(RelPath, Instant)> = batch.paths.iter().map(|d| (d.path.clone(), d.first_event)).collect();
-        let res = self.scanner.scan(&paths, &batch.subtrees);
+        let (res, retry) = self.scanner.scan_batch(batch);
         let done = Instant::now();
-        let retry = match &res {
-            Ok(r) => batch.paths.iter().filter(|d| r.deferred.contains(&d.path)).cloned().collect(),
-            Err(_) => Vec::new(),
-        };
         (self.hook)(batch, &res, done);
         retry
     }

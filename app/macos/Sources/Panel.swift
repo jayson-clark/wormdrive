@@ -5,14 +5,16 @@ struct Panel: View {
     let daemon: Daemon
     @State private var page = Page.main
 
-    enum Page { case main, pair, join }
+    enum Page { case main, join }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            switch page {
-            case .main: MainPage(daemon: daemon, page: $page)
-            case .pair: PairPage(page: $page)
-            case .join: JoinPage(page: $page)
+            if let pairing = daemon.pairing {
+                PairPage(pairing: pairing) { daemon.endPairing() }
+            } else if page == .join {
+                JoinPage(page: $page)
+            } else {
+                MainPage(daemon: daemon, page: $page)
             }
         }
         .frame(width: 340)
@@ -26,7 +28,11 @@ private struct MainPage: View {
     private var status: Status { daemon.status }
 
     var body: some View {
-        header.padding(14).task { await daemon.checkNotifications() }
+        // Each time the panel opens: they may have been turned on since.
+        header.padding(14)
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+                Task { await daemon.checkNotifications() }
+            }
         Divider()
         if let p = daemon.problem {
             Text(p).font(.callout).foregroundStyle(.red).textSelection(.enabled)
@@ -137,7 +143,7 @@ private struct MainPage: View {
         HStack {
             if status.running && !status.folders.isEmpty {
                 Button("Add Folder…") { Task { await daemon.addFolder() } }
-                Button("Add Device…") { page = .pair }
+                Button("Add Device…") { daemon.pair() }
             }
             Spacer()
             Menu {

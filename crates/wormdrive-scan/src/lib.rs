@@ -9,13 +9,13 @@
 pub mod live;
 pub mod walk;
 
-use std::collections::HashMap;
-use std::os::unix::ffi::OsStrExt;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use wormdrive_chunk::{ChunkKey, ChunkRef, FileDigest};
+use wormdrive_core::disk::Disk;
 use wormdrive_core::{FileKind, RelPath};
 use wormdrive_ignore::{IgnoreEngine, Warning};
 use wormdrive_index::{FileRow, Index, LocalState};
@@ -23,8 +23,15 @@ use wormdrive_index::{FileRow, Index, LocalState};
 pub use live::{LiveScanner, LiveSink};
 pub use walk::{Entry, IgnoredEntry, Stat, Walk, disk_usage, walk};
 
-/// A file modified within this window of the scan can't be trusted by stat alone.
-pub const RACY_WINDOW_NS: i64 = 2_000_000_000;
+/// Could a file changed at `s` change again without its stat showing it, after it was
+/// hashed at `now`? Only within the resolution of the filesystem's timestamps: a few
+/// milliseconds (Linux takes them from the timer tick), or up to 2 s where they're whole
+/// seconds.
+fn is_racy(s: &Stat, now: i64) -> bool {
+    let coarse = s.ctime_ns % 1_000_000_000 == 0;
+    let window = if coarse { 2_000_000_000 } else { 20_000_000 };
+    now.saturating_sub(s.ctime_ns) < window
+}
 
 /// Backoff between re-hashes of a file that changed while we hashed it (full scans).
 const UNSTABLE_BACKOFF: &[Duration] =
@@ -209,10 +216,17 @@ pub(crate) fn reconcile(
         writes.push((row(e, None, LocalState::LocalNewer, false), clear_chunks.then(Vec::new)));
     }
 
-    // Hash in parallel, with a stability check around each file.
+    // Hash with a stability check around each file: several files at once, then the ones
+    // so big that the rest would wait for them, one after another on all threads.
     let t = Instant::now();
     let wait = matches!(unstable, Unstable::Wait);
-    let hashed: Vec<Hashed> = to_hash.par_iter().map(|(e, _)| hash_stable(e, key, wait)).collect();
+    let total: u64 = to_hash.iter().map(|(e, _)| e.stat.size).sum();
+    let limit = wormdrive_chunk::PARALLEL_MIN.max(total / rayon::current_num_threads() as u64);
+    let big = |e: &Entry| e.stat.size >= limit;
+    let small: Vec<Option<Hashed>> =
+        to_hash.par_iter().map(|(e, _)| (!big(e)).then(|| hash_stable(e, key, wait, false))).collect();
+    let hashed: Vec<Hashed> =
+        to_hash.iter().zip(small).map(|((e, _), h)| h.unwrap_or_else(|| hash_stable(e, key, wait, true))).collect();
     report.timings.hash += t.elapsed();
 
     for ((e, p), h) in to_hash.into_iter().zip(hashed) {
@@ -243,9 +257,10 @@ pub(crate) fn reconcile(
             }
             c.unstable += 1;
         }
-        let racy = !stable || scan_ns.saturating_sub(stat.mtime_ns) < RACY_WINDOW_NS;
+        let racy = !stable || is_racy(&stat, scan_ns);
         let mut entry = e.clone();
         entry.stat = stat;
+        let known = p.is_some();
         match p.filter(is_tracked) {
             Some(p) if p.kind == FileKind::File && p.content_hash == Some(digest.content_hash) => {
                 let exec_changed = exec_bit(p.mode) != exec_bit(stat.mode);
@@ -266,6 +281,16 @@ pub(crate) fn reconcile(
                 }
                 writes.push((row(&entry, Some(&digest), state, racy), None));
             }
+            // No longer ignored, and as it was when it last synced.
+            None if known
+                && index
+                    .synced_record(e.rel.as_str())?
+                    .is_some_and(|r| r.content_hash == Some(digest.content_hash) && r.exec == exec_bit(stat.mode)) =>
+            {
+                count(c, ChangeKind::Added);
+                changes.push(Change { path: e.rel.as_str().to_string(), kind: ChangeKind::Added });
+                writes.push((row(&entry, Some(&digest), LocalState::InSync, racy), Some(digest.chunks)));
+            }
             tracked => {
                 let kind = if tracked.is_some() { ChangeKind::Modified } else { ChangeKind::Added };
                 count(c, kind);
@@ -276,6 +301,11 @@ pub(crate) fn reconcile(
     }
 
     // Index rows not seen on disk: deleted, or newly ignored.
+    let ignored: HashSet<RelPath> = report.walk.ignored.iter().map(|i| i.rel.clone()).collect();
+    let is_ignored =
+        |p: &RelPath| std::iter::successors(Some(p.clone()), RelPath::parent).any(|a| ignored.contains(&a));
+    let mut on_disk = Disk::new(root);
+    let mut waiting = Vec::new();
     let mut removals: Vec<(FileRow, bool)> = Vec::new(); // (row, delete the row entirely)
     for (_, p) in prev {
         if p.kind == FileKind::Tombstone {
@@ -285,15 +315,22 @@ pub(crate) fn reconcile(
         if report.walk.is_failed(&rel) || report.deferred.contains(&rel) {
             continue;
         }
-        let disk = match &p.disk_name {
-            Some(b) => root.join(std::ffi::OsStr::from_bytes(b)),
-            None => rel.to_path(root),
-        };
-        let exists = std::fs::symlink_metadata(&disk).is_ok();
+        let syncable = |m: &std::fs::Metadata| m.is_file() || m.is_dir() || m.file_type().is_symlink();
+        let exists = on_disk.lstat(&rel).is_some_and(|m| syncable(&m));
         if p.local_state == LocalState::Ignored {
             if !exists {
-                removals.push((p, true)); // was untracked anyway: just forget it
+                // Was untracked anyway: forget it. Other devices' version comes back if
+                // the rules change.
+                if let Some(o) = index.get_synced(&p.path)?.and_then(|(_, s)| s.origin) {
+                    waiting.push((p.path.clone(), o));
+                }
+                removals.push((p, true));
             }
+            continue;
+        }
+        if exists && !is_ignored(&rel) {
+            // Back since the walk (an editor replacing it).
+            report.deferred.push(rel);
             continue;
         }
         let kind = if exists { ChangeKind::NewlyIgnored } else { ChangeKind::Deleted };
@@ -332,6 +369,10 @@ pub(crate) fn reconcile(
                     w.upsert_file(r)?;
                 }
             }
+            for (path, (origin, seq)) in &waiting {
+                w.pending_add(path, *origin, *seq)?;
+                w.pending_ignore(path)?;
+            }
             Ok(())
         })?;
     }
@@ -341,14 +382,14 @@ pub(crate) fn reconcile(
 
 /// Hash + chunk, checking the file didn't change while we read it.
 /// With `wait`, re-hash with backoff while it keeps changing; otherwise hash once.
-fn hash_stable(e: &Entry, key: &ChunkKey, wait: bool) -> Hashed {
+fn hash_stable(e: &Entry, key: &ChunkKey, wait: bool, parallel: bool) -> Hashed {
     let backoff: &[Duration] = if wait { UNSTABLE_BACKOFF } else { &[] };
     let mut expected = e.stat;
     for attempt in 0..=backoff.len() {
         if attempt > 0 {
             std::thread::sleep(backoff[attempt - 1]);
         }
-        let digest = match wormdrive_chunk::digest_file(&e.abs, key) {
+        let digest = match wormdrive_chunk::digest_file(&e.abs, key, parallel) {
             Ok(d) => d,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Hashed::Vanished,
             Err(err) => return Hashed::Err(err.to_string()),
@@ -383,11 +424,10 @@ fn is_tracked(p: &FileRow) -> bool {
     p.kind != FileKind::Tombstone && p.local_state != LocalState::Ignored
 }
 
-/// Content unchanged as far as stat can tell. ctime is compared when the row has
-/// it: mtimes can be set (and the applier sets them to the author's), so an edit
-/// can keep size and mtime, but it always moves ctime.
+/// Content unchanged as far as stat can tell. mtimes can be set (and the applier sets
+/// them to the author's), so an edit can keep size and mtime, but it always moves ctime.
 fn same_stat(p: &FileRow, s: &Stat) -> bool {
-    p.size == s.size && p.mtime_ns == s.mtime_ns && p.inode == s.inode && (p.ctime_ns == 0 || p.ctime_ns == s.ctime_ns)
+    p.size == s.size && p.mtime_ns == s.mtime_ns && p.inode == s.inode && p.ctime_ns == s.ctime_ns
 }
 
 fn exec_bit(mode: u32) -> bool {
@@ -397,7 +437,6 @@ fn exec_bit(mode: u32) -> bool {
 fn row(e: &Entry, digest: Option<&FileDigest>, local_state: LocalState, racy: bool) -> FileRow {
     FileRow {
         path: e.rel.as_str().to_string(),
-        disk_name: e.disk_name.clone(),
         kind: e.kind,
         size: e.stat.size,
         mtime_ns: e.stat.mtime_ns,

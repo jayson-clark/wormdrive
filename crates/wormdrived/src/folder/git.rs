@@ -26,14 +26,17 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use wormdrive_chunk::{FileDigest, digest_bytes};
 use wormdrive_core::{FileKind, Record, RelPath};
 use wormdrive_git::{find_lock, git_dir, index_digest, is_our_lock, oid_len, split};
 use wormdrive_index::{LocalState, TransferStats};
+use wormdrive_scan::ScanReport;
 use wormdrive_sync::apply::Staged;
 use wormdrive_sync::gitapply::{loser_key, optional_key};
 use wormdrive_sync::{GitPlan, Job, Outcome};
 
-use super::{Ev, FolderActor, StageFail, StageResult, stage_keyed};
+use super::staging::{Kept, stage_keyed};
+use super::{Ev, FolderActor, StageResult};
 use crate::guard::under;
 use crate::log::{bytes, ms};
 
@@ -69,9 +72,13 @@ pub struct GitState {
     /// New records arrived (or a repository published): plan again soon.
     pub plan_due: bool,
     last_plan: Option<Instant>,
+    /// Something in a `.git` changed since the status last looked at its refs.
+    pub refs_changed: bool,
     /// Lock files holding back an apply: since when, and whether we said so.
     apply_locked: HashMap<String, (Instant, bool)>,
     warned_worktrees: HashSet<String>,
+    /// Repositories that can't be published, and why.
+    failed: HashMap<String, String>,
     /// Repositories waiting for objects they're bringing back: since when.
     optional_since: HashMap<String, Instant>,
 }
@@ -90,6 +97,22 @@ fn git_dir_of(path: &str) -> Option<String> {
     (path == ".git" || path.ends_with("/.git")).then(|| path.to_string())
 }
 
+/// What a repository's jobs need staged, by key: targets, conflict refs, and losing
+/// versions to merge.
+fn staged_files(jobs: &[Job]) -> Vec<(String, Record)> {
+    let mut files: Vec<(String, Record)> = Vec::new();
+    for j in jobs {
+        if j.write && j.target.kind == FileKind::File {
+            let key = if j.optional { optional_key(&j.path) } else { j.path.clone() };
+            files.push((key, j.target.clone()));
+        }
+        let copies = j.copies.iter().map(|c| (c.record.path.clone(), &c.record));
+        let losers = j.losers.iter().enumerate().map(|(i, l)| (loser_key(&j.path, i), l));
+        files.extend(copies.chain(losers).filter(|(_, r)| r.kind == FileKind::File).map(|(k, r)| (k, r.clone())));
+    }
+    files
+}
+
 fn digest_key(gd: &str) -> String {
     format!("git_index_digest:{gd}")
 }
@@ -103,6 +126,7 @@ impl FolderActor {
     pub(super) fn git_note<'a>(&mut self, paths: impl Iterator<Item = &'a str>, at: Instant) {
         for p in paths {
             if let Some(gd) = git_dir_of(p) {
+                self.git.refs_changed = true;
                 let t = self.git.dirty.entry(gd).or_insert(at);
                 *t = (*t).max(at);
             }
@@ -111,6 +135,9 @@ impl FolderActor {
 
     /// When the next repository is due (to publish, or to try applying again).
     pub(super) fn git_deadline(&self) -> Option<Instant> {
+        if !self.scanned {
+            return None;
+        }
         let publish = self.git.dirty.values().map(|t| *t + QUIET).min();
         let apply = self.git.wait_until.values().min().copied();
         let plan = (self.git.plan_due).then(|| self.git.last_plan.map(|t| t + PLAN_MIN).unwrap_or_else(Instant::now));
@@ -119,6 +146,7 @@ impl FolderActor {
 
     /// Remove `index.lock` files we left behind (a crash while applying).
     pub(super) fn git_startup(&mut self) {
+        self.git.refs_changed = true;
         let dirs = self.scanner.index().git_dirs().unwrap_or_default();
         for gd in dirs {
             let lock = self.abs(&gd).join("index.lock");
@@ -126,6 +154,7 @@ impl FolderActor {
                 self.log.line(&format!("{}: removed {} left by an interrupted apply", self.label, lock.display()));
             }
         }
+        let _ = self.scanner.index_mut().write(|w| w.kept_prune());
         // Changes scanned but not published before we stopped.
         let pending = self.scanner.index().git_dirs_local_newer().unwrap_or_default();
         self.git_note(pending.iter().map(String::as_str), Instant::now());
@@ -168,21 +197,25 @@ impl FolderActor {
                 return;
             }
             Err(e) => {
-                self.log.line(&format!("{label}: scanning {gd} failed: {e}"));
+                // Housekeeping tries again.
+                if self.git.failed.insert(gd.to_string(), e.clone()).as_ref() != Some(&e) {
+                    self.log.line(&format!("{label}: {} isn't syncing: {e}", repo_name(gd)));
+                }
                 self.git.dirty.remove(gd);
                 return;
             }
         }
+        self.git.failed.remove(gd);
         if self.git_locked(gd, &abs) {
             return;
         }
         self.git.dirty.remove(gd);
         self.git_skip_refresh(gd);
-        let envs = match self.folder.replica.author_git(self.scanner.index_mut(), gd) {
+        let published = match self.folder.replica.author_git(self.scanner.index_mut(), gd) {
             Ok(e) => e,
             Err(e) => return self.log.line(&format!("{label}: publishing {gd} failed: {e}")),
         };
-        if envs.is_empty() {
+        if published.envs.is_empty() {
             return;
         }
         self.git_remember_index(gd);
@@ -197,8 +230,8 @@ impl FolderActor {
                 ));
             }
         }
-        let n = envs.len();
-        self.send_published(&envs);
+        let n = published.envs.len();
+        self.send_published(published);
         self.git.plan_due = true;
         self.log.line(&format!("{label}: → git {}: {n} change{}, one batch", repo_name(gd), plural(n)));
     }
@@ -236,12 +269,23 @@ impl FolderActor {
     /// anything the index didn't already have.
     fn git_stable(&mut self, gd: &str) -> Result<bool, String> {
         let rel = RelPath::new(gd).map_err(|e| e.to_string())?;
+        // Without an object that can't be read, refs may point at nothing.
+        let unread = |r: &ScanReport| {
+            let (p, why) = r.errors.iter().chain(&r.walk.failed).next()?;
+            Some(format!("can't read {p}: {why}"))
+        };
         let first = self.scanner.scan(&[], std::slice::from_ref(&rel)).map_err(|e| e.to_string())?;
+        if let Some(why) = unread(&first) {
+            return Err(why);
+        }
         let mut found = first.changes;
         let mut quiet = found.is_empty() && first.deferred.is_empty();
         let objects = rel.join("objects").map_err(|e| e.to_string())?;
         if quiet && objects.to_path(&self.ctx.root).is_dir() {
             let second = self.scanner.scan(&[], &[objects]).map_err(|e| e.to_string())?;
+            if let Some(why) = unread(&second) {
+                return Err(why);
+            }
             quiet = second.changes.is_empty() && second.deferred.is_empty();
             found = second.changes;
         }
@@ -272,10 +316,40 @@ impl FolderActor {
         }
     }
 
-    /// Remember what the `index` on disk says (after publishing or applying it).
+    /// Give staged `config` files this device's filesystem settings. Returns what they
+    /// are now, by path.
+    fn git_localize(&mut self, jobs: &[Job], staged: &HashMap<String, Staged>) -> HashMap<String, FileDigest> {
+        let mut out = HashMap::new();
+        for j in jobs.iter().filter(|j| j.write) {
+            let is_config = split(&j.path).is_some_and(|(_, i)| wormdrive_git::split_modules(i).1 == "config");
+            let Some(st) = staged.get(&j.path).filter(|_| is_config) else { continue };
+            let Ok(theirs) = std::fs::read(&st.tmp) else { continue };
+            let ours = std::fs::read(self.abs(&j.path)).ok();
+            let insensitive = self.applier.case_insensitive();
+            let Some(new) = wormdrive_git::localize_config(&theirs, ours.as_deref(), insensitive) else { continue };
+            // Their version stays available to other devices.
+            let chunks = digest_bytes(&theirs, &self.ctx.key).chunks;
+            let kept = self.scanner.index_mut().write(|w| w.keep_chunks(&j.path, &theirs, &chunks));
+            if kept.is_ok() && std::fs::write(&st.tmp, &new).is_ok() {
+                out.insert(j.path.clone(), digest_bytes(&new, &self.ctx.key));
+            }
+        }
+        out
+    }
+
+    /// Remember what the `index` on disk says (after publishing or applying it), and keep
+    /// its content: git rewrites the file here, and other devices may still need this one.
     fn git_remember_index(&mut self, gd: &str) {
         let abs = self.abs(gd);
         let Ok(data) = std::fs::read(abs.join("index")) else { return };
+        let path = format!("{gd}/index");
+        let row = self.scanner.index().get_file(&path).ok().flatten();
+        let d = digest_bytes(&data, &self.ctx.key);
+        if row.is_some_and(|r| r.content_hash == Some(d.content_hash))
+            && let Err(e) = self.scanner.index_mut().write(|w| w.keep_chunks(&path, &data, &d.chunks))
+        {
+            self.log.line(&format!("{}: keeping {path} failed: {e}", self.label));
+        }
         if let Some(d) = index_digest(&data, oid_len(&abs)) {
             let _ = self.scanner.index().set_meta(&digest_key(gd), &d);
         }
@@ -284,13 +358,15 @@ impl FolderActor {
     /// Plan repositories with pending changes and start the ones that are ready.
     pub(super) fn git_pump(&mut self) {
         let now = Instant::now();
+        let waiting = self.git.wait_until.len();
+        self.git.wait_until.retain(|_, t| *t > now);
+        self.git.plan_due |= self.git.wait_until.len() < waiting;
         let since = self.git.last_plan.map(|t| now.duration_since(t)).unwrap_or(Duration::MAX);
         if since < PLAN_MIN || (!self.git.plan_due && since < PLAN_MAX) {
             return;
         }
         self.git.plan_due = false;
         self.git.last_plan = Some(now);
-        self.git.wait_until.retain(|_, t| *t > now);
         let Ok(dirs) = self.scanner.index().git_dirs_pending() else { return };
         let busy: HashSet<String> = self.git.inflight.values().map(|(gd, _)| gd.clone()).collect();
         for gd in dirs {
@@ -371,23 +447,7 @@ impl FolderActor {
     /// Stage everything a repository's jobs need: targets, conflict refs, and
     /// losing versions to merge.
     fn git_start(&mut self, gd: String, jobs: Vec<Job>) {
-        let mut files: Vec<(String, Record)> = Vec::new();
-        for j in &jobs {
-            if j.write && j.target.kind == FileKind::File {
-                let key = if j.optional { optional_key(&j.path) } else { j.path.clone() };
-                files.push((key, j.target.clone()));
-            }
-            for c in &j.copies {
-                if c.record.kind == FileKind::File {
-                    files.push((c.record.path.clone(), c.record.clone()));
-                }
-            }
-            for (i, l) in j.losers.iter().enumerate() {
-                if l.kind == FileKind::File {
-                    files.push((loser_key(&j.path, i), l.clone()));
-                }
-            }
-        }
+        let files = staged_files(&jobs);
         self.next_job += 1;
         let id = self.next_job;
         let origin = jobs.iter().find_map(|j| j.from).and_then(|(o, _)| self.folder.replica.device_of(o));
@@ -428,7 +488,7 @@ impl FolderActor {
         let started = Instant::now();
         let (staged, created, stats) = match result {
             Ok(r) => r,
-            Err(StageFail::Unavailable(why)) | Err(StageFail::Io(why)) => {
+            Err(why) => {
                 if self.verbose {
                     self.log.line(&format!("{}: can't get {gd}'s changes yet: {why}", self.label));
                 }
@@ -458,7 +518,14 @@ impl FolderActor {
                         some.join(", ")
                     ));
                 }
-                drop(staged);
+                let mut staged = staged;
+                let mut kept = self.ctx.kept.lock().expect("kept stages");
+                for (key, r) in staged_files(&jobs) {
+                    if let Some(s) = staged.remove(&key) {
+                        kept.put(&r, true, Kept::Whole((s, Vec::new(), TransferStats::default())));
+                    }
+                }
+                drop(kept);
                 self.git.wait_until.insert(gd, Instant::now() + BUSY_RETRY);
                 return;
             }
@@ -468,9 +535,19 @@ impl FolderActor {
             ));
         }
         self.git.optional_since.remove(&gd);
-        let replica = &self.folder.replica;
-        let names = |s| replica.name_of(s);
-        let res = self.applier.install_git(self.scanner.index(), &gd, jobs, staged, created, &names);
+        self.git.refs_changed = true;
+        let local = self.git_localize(&jobs, &staged);
+        let names = |s| self.folder.replica.name_of(s);
+        let mut res = self.applier.install_git(self.scanner.index(), &gd, jobs, staged, created, &names);
+        for w in res.outcomes.iter_mut().flat_map(|o| match o {
+            Outcome::Done { written, .. } => written.as_mut_slice(),
+            _ => &mut [],
+        }) {
+            if let Some(d) = local.get(&w.row.path) {
+                w.row.content_hash = Some(d.content_hash);
+                w.chunks = d.chunks.clone();
+            }
+        }
         self.record_trash();
         if let Some(why) = &res.busy {
             self.git.wait_until.insert(gd.clone(), Instant::now() + BUSY_RETRY);

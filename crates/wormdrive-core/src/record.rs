@@ -36,7 +36,7 @@ pub struct Record {
     /// Set on the last record of a batch (so a receiver knows it has all of it), to
     /// the author's frontier when it wrote the batch: everything the batch may
     /// depend on. A `.git` batch is applied only once the receiver holds all of that
-    /// too (docs/07, "Applying changes"). Added in protocol 5.
+    /// too (docs/07, "Applying changes").
     pub batch_end: Option<crate::wire::Frontier>,
 }
 
@@ -105,11 +105,28 @@ pub struct Envelope {
     pub epoch: u32,
     /// `nonce || XChaCha20-Poly1305(record key, padded record)`.
     pub payload: Vec<u8>,
-    /// Ed25519 by `origin` over all of the above.
+    /// Ed25519 by `origin` over all of the above (the payload by its hash).
+    pub signature: Vec<u8>,
+    /// Superseded, so the payload was dropped (docs/04, "Log compaction").
+    pub dropped: Option<Dropped>,
+}
+
+/// What's left of a payload once a newer record replaced it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dropped {
+    /// SHA-256 of the payload, for the origin's signature.
+    pub hash: [u8; 32],
+    /// The trusted member that says so, and its signature.
+    pub by: DeviceId,
     pub signature: Vec<u8>,
 }
 
 impl Envelope {
+    /// About how much room it takes in a message.
+    pub fn wire_size(&self) -> usize {
+        self.payload.len() + self.signature.len() + 70 + if self.dropped.is_some() { 130 } else { 0 }
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         postcard::to_stdvec(self).expect("serializing an envelope can't fail")
     }
@@ -160,12 +177,16 @@ pub fn conflict_copy_path(path: &str, device_name: &str, loser: &Record) -> Stri
     let name: String =
         device_name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
     let name = if name.is_empty() { "device".to_string() } else { name };
+    format!("{path}.conflict-{name}-{}-{}", utc_minute(loser.mtime_ns), fingerprint(loser))
+}
+
+/// Short, for the content of a record that lost a conflict.
+pub fn fingerprint(r: &Record) -> String {
     let mut h = blake3::Hasher::new_derive_key("wormdrive 2026-12-01 conflict-copy v1");
-    h.update(&[loser.kind as u8, loser.exec as u8]);
-    h.update(loser.content_hash.as_ref().map(|c| &c.0[..]).unwrap_or(&[]));
-    h.update(loser.symlink_target.as_deref().unwrap_or(&[]));
-    let fp = crate::ids::hex(&h.finalize().as_bytes()[..3]);
-    format!("{path}.conflict-{name}-{}-{fp}", utc_minute(loser.mtime_ns))
+    h.update(&[r.kind as u8, r.exec as u8]);
+    h.update(r.content_hash.as_ref().map(|c| &c.0[..]).unwrap_or(&[]));
+    h.update(r.symlink_target.as_deref().unwrap_or(&[]));
+    crate::ids::hex(&h.finalize().as_bytes()[..3])
 }
 
 /// Is this path a conflict copy?

@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+postcard = { version = "1", features = ["alloc"] }
 wormdrive-core = { path = "../crates/wormdrive-core" }
 wormdrive-crypto = { path = "../crates/wormdrive-crypto" }
 

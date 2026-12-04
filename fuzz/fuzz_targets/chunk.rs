@@ -7,7 +7,7 @@ use wormdrive_core::FolderId;
 use wormdrive_crypto::FolderKeys;
 
 fuzz_target!(|data: &[u8]| {
-    let keys = FolderKeys::new(FolderId([1; 16]), &[(0, [9; 32])]).unwrap();
+    let keys = FolderKeys::new(FolderId([1; 16]), &[(0, [9; 32].into())]).unwrap();
     let id = keys.chunk_key().id(b"the chunk we asked for");
     if let Ok(p) = keys.open_chunk(&id, data) {
         assert_eq!(keys.chunk_key().id(&p), id);

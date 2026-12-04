@@ -121,12 +121,25 @@ impl RelPath {
                 && self.0.as_bytes()[ancestor.0.len()] == b'/')
     }
 
-    /// The absolute path under `root`. Uses the normalized name, which is the on-disk
-    /// name except on file systems that store a different normalization.
+    /// The absolute path under `root`. On Linux, a name may be stored decomposed (NFD,
+    /// from an archive made on a Mac): then that's the name returned.
     pub fn to_path(&self, root: &Path) -> PathBuf {
         let mut p = root.to_path_buf();
         for c in self.components() {
             p.push(c);
+        }
+        if cfg!(target_os = "macos") || self.0.is_ascii() || p.symlink_metadata().is_ok() {
+            return p;
+        }
+        let mut p = root.to_path_buf();
+        for c in self.components() {
+            p.push(c);
+            if !c.is_ascii() && p.symlink_metadata().is_err() {
+                let decomposed = p.with_file_name(c.nfd().collect::<String>());
+                if decomposed.symlink_metadata().is_ok() {
+                    p = decomposed;
+                }
+            }
         }
         p
     }
@@ -158,11 +171,6 @@ pub fn nfc(s: &str) -> String {
     }
 }
 
-/// True if the string is already NFC (so the on-disk name equals the stored path).
-pub fn is_nfc(s: &str) -> bool {
-    matches!(is_nfc_quick(s.chars()), IsNormalized::Yes) || s.nfc().eq(s.chars())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,7 +190,19 @@ mod tests {
         let nfd = "cafe\u{301}";
         let p = RelPath::new(nfd).unwrap();
         assert_eq!(p.as_str(), "caf\u{e9}");
-        assert!(!is_nfc(nfd));
+    }
+
+    /// Names an archive made on a Mac stored decomposed.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn finds_names_stored_decomposed() {
+        let t = std::env::temp_dir().join(format!("wd-nfd-{}", std::process::id()));
+        std::fs::create_dir_all(t.join("e\u{301}")).unwrap();
+        std::fs::write(t.join("e\u{301}/u\u{308}.txt"), "").unwrap();
+        let at = |p: &str| RelPath::new(p).unwrap().to_path(&t);
+        assert_eq!(at("\u{e9}/\u{fc}.txt"), t.join("e\u{301}/u\u{308}.txt"));
+        assert_eq!(at("\u{e9}/new-\u{e9}"), t.join("e\u{301}/new-\u{e9}"));
+        std::fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]

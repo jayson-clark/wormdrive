@@ -8,13 +8,13 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use wormdrive_chunk::{ChunkId, ChunkKey};
-use wormdrive_core::{DeviceId, DeviceKeys, Envelope, FolderId, Identity, Record, RootId, ShortId};
+use wormdrive_core::{DeviceId, DeviceKeys, Dropped, Envelope, FolderId, Identity, Record, RootId, ShortId};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::pq::{self, PqSecret};
 use crate::{CryptoError, random};
 
-const ENVELOPE_SIG: &[u8] = b"wormdrive/v1/envelope";
+const ENVELOPE_SIG: &[u8] = b"wormdrive/v2/envelope";
 const NONCE: usize = 24;
 const TAG: usize = 16;
 /// Record plaintext is padded to a multiple of this (docs/06, "Padding").
@@ -102,12 +102,32 @@ pub fn verify_hybrid(device: &DeviceId, keys: &DeviceKeys, msg: &[u8], sig: &[u8
 /// The Ed25519 half of a hybrid signature: what can be checked before the signer's
 /// post-quantum keys are known. Never enough to trust anything.
 pub(crate) fn verify_classical_half(device: &DeviceId, msg: &[u8], sig: &[u8]) -> bool {
-    sig.len() > 64 && verify(device, msg, &sig[..64])
+    sig.len() == 64 + pq::SIG && verify(device, msg, &sig[..64])
 }
 
 /// A 256-bit folder key for one epoch.
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop, serde::Serialize, serde::Deserialize)]
 pub struct FolderKey([u8; 32]);
+
+impl std::fmt::Debug for FolderKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FolderKey(…)")
+    }
+}
+
+impl PartialEq for FolderKey {
+    fn eq(&self, other: &FolderKey) -> bool {
+        crate::ct_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for FolderKey {}
+
+impl From<[u8; 32]> for FolderKey {
+    fn from(b: [u8; 32]) -> FolderKey {
+        FolderKey(b)
+    }
+}
 
 impl FolderKey {
     pub fn generate() -> FolderKey {
@@ -170,12 +190,12 @@ fn fingerprint(k: &FolderKey) -> [u8; 32] {
 
 impl FolderKeys {
     /// `keys`: `(epoch, key)`; must not be empty.
-    pub fn new(folder: FolderId, keys: &[(u32, [u8; 32])]) -> Result<FolderKeys, CryptoError> {
+    pub fn new(folder: FolderId, keys: &[(u32, FolderKey)]) -> Result<FolderKeys, CryptoError> {
         let mut raw: BTreeMap<u32, Vec<FolderKey>> = BTreeMap::new();
         for (e, k) in keys {
             let v = raw.entry(*e).or_default();
-            if !v.iter().any(|x| x.bytes() == k) {
-                v.push(FolderKey::from_bytes(*k));
+            if !v.contains(k) {
+                v.push(k.clone());
             }
         }
         for v in raw.values_mut() {
@@ -200,20 +220,20 @@ impl FolderKeys {
     }
 
     /// These keys plus `key` for `epoch` (a rotation, or a key granted to us).
-    pub fn with_key(&self, epoch: u32, key: [u8; 32]) -> FolderKeys {
+    pub fn with_key(&self, epoch: u32, key: FolderKey) -> FolderKeys {
         let mut all = self.export();
         all.push((epoch, key));
         FolderKeys::new(self.folder, &all).expect("not empty")
     }
 
     /// Do we hold this key already?
-    pub fn has_key(&self, epoch: u32, key: &[u8; 32]) -> bool {
-        self.raw.get(&epoch).is_some_and(|v| v.iter().any(|k| k.bytes() == key))
+    pub fn has_key(&self, epoch: u32, key: &FolderKey) -> bool {
+        self.raw.get(&epoch).is_some_and(|v| v.contains(key))
     }
 
     /// A new folder: one random key at epoch 0.
     pub fn generate(folder: FolderId) -> FolderKeys {
-        FolderKeys::new(folder, &[(0, *FolderKey::generate().bytes())]).expect("one key")
+        FolderKeys::new(folder, &[(0, FolderKey::generate())]).expect("one key")
     }
 
     pub fn folder(&self) -> FolderId {
@@ -227,8 +247,8 @@ impl FolderKeys {
 
     /// `(epoch, key)` for every key of every epoch, for storing or handing to a
     /// paired device.
-    pub fn export(&self) -> Vec<(u32, [u8; 32])> {
-        self.raw.iter().flat_map(|(e, ks)| ks.iter().map(|k| (*e, *k.bytes()))).collect()
+    pub fn export(&self) -> Vec<(u32, FolderKey)> {
+        self.raw.iter().flat_map(|(e, ks)| ks.iter().map(|k| (*e, k.clone()))).collect()
     }
 
     pub fn chunk_key(&self) -> ChunkKey {
@@ -259,15 +279,27 @@ impl FolderKeys {
         plain.resize(padded, 0);
         let aad = envelope_aad(&self.folder, &origin, replica, seq, epoch);
         let payload = seal(&keys.record, &plain, &aad);
-        let signature = signer.sign(&envelope_signed(&self.folder, &origin, replica, seq, epoch, &payload)).to_vec();
-        Envelope { folder: self.folder, origin, replica, seq, epoch, payload, signature }
+        let hash = payload_hash(&payload);
+        let signature = signer.sign(&envelope_signed(&self.folder, &origin, replica, seq, epoch, &hash)).to_vec();
+        Envelope { folder: self.folder, origin, replica, seq, epoch, payload, signature, dropped: None }
     }
 
     /// Check an envelope's signature (no key needed beyond the origin's public key:
     /// blind peers can do this too).
     pub fn verify_envelope(env: &Envelope) -> Result<(), CryptoError> {
-        let msg = envelope_signed(&env.folder, &env.origin, env.replica, env.seq, env.epoch, &env.payload);
-        if verify(&env.origin, &msg, &env.signature) { Ok(()) } else { Err(CryptoError::BadSignature) }
+        let (hash, dropped) = match &env.dropped {
+            None => (payload_hash(&env.payload), true),
+            Some(d) => (d.hash, env.payload.is_empty() && verify(&d.by, &dropped_signed(env), &d.signature)),
+        };
+        let msg = envelope_signed(&env.folder, &env.origin, env.replica, env.seq, env.epoch, &hash);
+        if dropped && verify(&env.origin, &msg, &env.signature) { Ok(()) } else { Err(CryptoError::BadSignature) }
+    }
+
+    /// The envelope without its payload, which `signer` says was superseded.
+    pub fn drop_payload(signer: &DeviceKey, env: &Envelope) -> Envelope {
+        let hash = env.dropped.as_ref().map_or_else(|| payload_hash(&env.payload), |d| d.hash);
+        let signature = signer.sign(&dropped_signed(env)).to_vec();
+        Envelope { payload: Vec::new(), dropped: Some(Dropped { hash, by: signer.id(), signature }), ..env.clone() }
     }
 
     /// Verify and decrypt a received envelope.
@@ -337,11 +369,28 @@ fn envelope_aad(folder: &FolderId, origin: &DeviceId, replica: ShortId, seq: u64
     a
 }
 
-fn envelope_signed(folder: &FolderId, origin: &DeviceId, replica: ShortId, seq: u64, epoch: u32, ct: &[u8]) -> Vec<u8> {
+fn envelope_signed(
+    folder: &FolderId,
+    origin: &DeviceId,
+    replica: ShortId,
+    seq: u64,
+    epoch: u32,
+    payload: &[u8; 32],
+) -> Vec<u8> {
     let mut m = ENVELOPE_SIG.to_vec();
     m.extend(envelope_aad(folder, origin, replica, seq, epoch));
-    m.extend_from_slice(ct);
+    m.extend_from_slice(payload);
     m
+}
+
+fn payload_hash(payload: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(payload).into()
+}
+
+/// The origin's signature stands for the whole envelope.
+fn dropped_signed(env: &Envelope) -> Vec<u8> {
+    [b"wormdrive/v1/superseded", &env.signature[..]].concat()
 }
 
 fn chunk_aad(folder: &FolderId, id: &ChunkId) -> Vec<u8> {
@@ -432,8 +481,9 @@ mod tests {
         // Re-signed by another device under the original origin: still rejected.
         let mut e = env.clone();
         let other = DeviceKey::generate();
-        e.signature =
-            other.sign(&envelope_signed(&e.folder, &e.origin, e.replica, e.seq, e.epoch, &e.payload)).to_vec();
+        e.signature = other
+            .sign(&envelope_signed(&e.folder, &e.origin, e.replica, e.seq, e.epoch, &payload_hash(&e.payload)))
+            .to_vec();
         assert!(keys.open_record(&e).is_err(), "forged signature");
         // Correctly signed, but by a device without the folder key.
         let outsider = FolderKeys::generate(FolderId([1; 16]));
@@ -466,8 +516,8 @@ mod tests {
     #[test]
     fn derivation_is_stable_and_separated() {
         let f = FolderId([3; 16]);
-        let k1 = FolderKeys::new(f, &[(0, [9; 32])]).unwrap();
-        let k2 = FolderKeys::new(f, &[(0, [9; 32]), (1, [8; 32])]).unwrap();
+        let k1 = FolderKeys::new(f, &[(0, [9; 32].into())]).unwrap();
+        let k2 = FolderKeys::new(f, &[(0, [9; 32].into()), (1, [8; 32].into())]).unwrap();
         // The chunk-id key stays across epochs; new records use the newest.
         assert_eq!(k1.chunk_key().id(b"x"), k2.chunk_key().id(b"x"));
         assert_eq!(k2.current_epoch(), 1);
@@ -487,10 +537,10 @@ mod tests {
     #[test]
     fn two_keys_for_one_epoch() {
         let f = FolderId([3; 16]);
-        let a = FolderKeys::new(f, &[(0, [9; 32]), (1, [1; 32])]).unwrap();
-        let b = FolderKeys::new(f, &[(0, [9; 32]), (1, [2; 32])]).unwrap();
-        let both = a.with_key(1, [2; 32]);
-        let both2 = b.with_key(1, [1; 32]);
+        let a = FolderKeys::new(f, &[(0, [9; 32].into()), (1, [1; 32].into())]).unwrap();
+        let b = FolderKeys::new(f, &[(0, [9; 32].into()), (1, [2; 32].into())]).unwrap();
+        let both = a.with_key(1, [2; 32].into());
+        let both2 = b.with_key(1, [1; 32].into());
         let dev = DeviceKey::generate();
         let ea = a.seal_record(&dev, ShortId(1), 1, &record("a"));
         let eb = b.seal_record(&dev, ShortId(1), 2, &record("b"));
@@ -500,7 +550,7 @@ mod tests {
         assert_eq!(both2.open_chunk(&id, &both.seal_chunk(&id, b"c")).unwrap(), b"c");
         assert_eq!(both.writing().1.record.as_slice(), both2.writing().1.record.as_slice());
         assert_eq!(both.export().len(), 3);
-        assert!(both.has_key(1, &[1; 32]) && !a.has_key(1, &[2; 32]));
+        assert!(both.has_key(1, &[1; 32].into()) && !a.has_key(1, &[2; 32].into()));
     }
 
     #[test]

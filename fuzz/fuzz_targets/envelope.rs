@@ -1,5 +1,5 @@
-//! Arbitrary bytes as a received envelope: must never open unless it's the exact
-//! envelope we sealed.
+//! Arbitrary bytes as a received envelope (must never open unless it's the exact
+//! envelope we sealed) and as the record inside one.
 #![no_main]
 
 use std::sync::OnceLock;
@@ -16,7 +16,7 @@ struct Fixture {
 fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
     F.get_or_init(|| {
-        let keys = FolderKeys::new(FolderId([1; 16]), &[(0, [9; 32])]).unwrap();
+        let keys = FolderKeys::new(FolderId([1; 16]), &[(0, [9; 32].into())]).unwrap();
         let dev = DeviceKey::from_secret(&[4; 32]);
         let r = Record {
             path: "src/main.rs".into(),
@@ -43,6 +43,10 @@ fn fixture() -> &'static Fixture {
 }
 
 fuzz_target!(|data: &[u8]| {
+    if let Ok(r) = Record::from_bytes(data) {
+        assert_eq!(Record::from_bytes(&r.to_bytes()).unwrap(), r);
+        let _ = wormdrive_core::RelPath::new(&r.path);
+    }
     let f = fixture();
     let Ok(e) = Envelope::from_bytes(data) else { return };
     if f.keys.open_record(&e).is_ok() {

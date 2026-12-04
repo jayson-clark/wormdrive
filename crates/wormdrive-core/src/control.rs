@@ -26,6 +26,8 @@ pub enum Request {
     Stop,
     /// Start over with the current config (and binary).
     Reload,
+    /// `worm` changed a folder's members or held directories in its index: look again.
+    Refresh,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -73,6 +75,10 @@ pub struct FolderStatus {
     pub conflicts: Vec<String>,
     pub diverged: Vec<Diverged>,
     pub collisions: Vec<String>,
+    /// Paths that can't be read, or whose names can't be synced, and why.
+    pub problems: Vec<String>,
+    /// Files synced although git ignores them (`.env`): for a day after the first ones.
+    pub rescued: Vec<String>,
     /// Latest changes, newest first.
     pub recent: Vec<Recent>,
 }
@@ -123,7 +129,7 @@ pub struct PeerStatus {
 pub struct Alert {
     /// Stable for as long as the problem lasts, so it's notified once.
     pub id: String,
-    /// "held", "conflict", "diverged", "collision" or "folder".
+    /// "held", "conflict", "diverged", "collision", "rescued" or "folder".
     pub kind: String,
     pub title: String,
     pub body: String,
@@ -192,10 +198,22 @@ impl FolderStatus {
                 "A name differing only in case is already there. Rename one of them.".into(),
             ));
         }
+        if !self.rescued.is_empty() {
+            let shown = self.rescued.iter().take(4).map(String::as_str).collect::<Vec<_>>().join(", ");
+            let more = if self.rescued.len() > 4 { ", …" } else { "" };
+            out.push(alert(
+                "rescued",
+                "",
+                self.path.clone(),
+                format!("Syncing files that git ignores in {}", self.name),
+                format!("{shown}{more}. They stay end-to-end encrypted. To keep one out: worm ignore <path>"),
+            ));
+        }
         out
     }
 }
 
+/// "512 bytes", "1.4 MB": powers of 1000, as macOS shows sizes.
 pub fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if n < 1000 {

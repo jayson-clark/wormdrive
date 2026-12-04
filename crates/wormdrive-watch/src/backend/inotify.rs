@@ -151,6 +151,17 @@ impl State {
         ) {
             match rule_impact(&rel) {
                 Some(RuleImpact::Subtree(d)) => self.resync(&d),
+                Some(RuleImpact::Index) => {
+                    for p in self.tree.index_changed(&rel) {
+                        // Its directory may have been ignored until now.
+                        let parent = p.parent().unwrap_or_default();
+                        if !self.watches.contains_key(&parent) && !self.tree.dir(&parent).is_ignored() {
+                            self.watch_parents(&parent);
+                        }
+                        let path = p.to_path(&self.root);
+                        let _ = self.tx.send(Msg::Event { path, kind: RawKind::Modified, at });
+                    }
+                }
                 Some(RuleImpact::Children(d)) => {
                     for c in conditional_children(&self.root, &d) {
                         self.resync(&c);
@@ -214,6 +225,15 @@ impl State {
                 }
             }
         }
+    }
+
+    /// Watch the highest unwatched directory above `dir` (or `dir`), and what's below it.
+    fn watch_parents(&mut self, dir: &RelPath) {
+        let mut top = dir.clone();
+        while let Some(p) = top.parent().filter(|p| !self.watches.contains_key(p)) {
+            top = p;
+        }
+        self.add_tree(&top);
     }
 
     /// Stop watching `rel` and everything below it.

@@ -8,23 +8,25 @@
 //! [`Replica::commit`], which records the new state and publishes resolutions.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
-
-use rayon::prelude::*;
 
 use wormdrive_chunk::ChunkRef;
 use wormdrive_core::wire::Frontier;
 use wormdrive_core::{
-    Causal, DeviceId, Envelope, FileKind, FolderId, KeyGrant, MemberEntry, Record, Removal, RootId, ShortId,
-    VersionVector, conflict_copy_path, now_ns,
+    Causal, Envelope, FileKind, KeyGrant, Record, RootId, ShortId, VersionVector, conflict_copy_path, now_ns,
 };
-use wormdrive_crypto::{CryptoError, DeviceKey, FolderKeys, Membership};
-use wormdrive_index::{FileRow, Index, LocalState, SyncState};
+use wormdrive_crypto::{CryptoError, DeviceKey, FolderKeys};
+use wormdrive_index::{FileRow, Index, LocalState, SyncState, Tx};
 
 use crate::Error;
+use crate::log::{LogKey, Received, Refused, SyncLog};
+use crate::session::Log;
 
-/// Where a record in the pending set came from.
-pub type LogKey = (ShortId, u64);
+mod compact;
+mod git;
+
+pub use git::GitPlan;
 
 /// What the index says is on disk at a path when a job was planned. The driver
 /// checks the disk still matches before writing; if not, the path has an unscanned
@@ -89,34 +91,13 @@ pub enum Outcome {
     Stale { job: Job },
     /// The content couldn't be had right now (no peer has it): plan again later.
     Unavailable { job: Job },
-    /// The path is ignored on this device: drop the remote records.
+    /// The path is ignored on this device: its records wait until the rules change
+    /// (`Writer::pending_reconsider`).
     Ignored { job: Job },
     /// A name differing only in case (or normalization) is in the way on this
     /// filesystem. The records stay pending, and the path is skipped until the
     /// driver sees the other name gone (docs/04, "Case collisions").
     Collision { job: Job },
-}
-
-/// Counters for one [`Replica::receive`].
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Received {
-    pub new: usize,
-    pub duplicate: usize,
-    /// Failed a check: bad signature, didn't decrypt, malformed.
-    pub invalid: usize,
-    /// From a device that isn't (yet) a trusted member here. Asked for again once
-    /// the membership list grows.
-    pub unknown: usize,
-    /// Log keys of the entries counted as invalid or unknown: the sender's view of
-    /// what we hold mustn't advance over them.
-    pub rejected: Vec<LogKey>,
-    /// Membership entries that were new.
-    pub members: usize,
-    /// Removals that were new.
-    pub removals: usize,
-    /// Folder keys granted to this device that were new: `(epoch, key)`. The
-    /// replica uses them already; the driver stores them.
-    pub new_keys: Vec<(u32, [u8; 32])>,
 }
 
 /// What a replica needs to write and read its folder's log.
@@ -129,28 +110,78 @@ pub struct Crypto {
     pub root: RootId,
 }
 
+/// Records we just published, and their (sealed) log entries.
+#[derive(Debug, Default)]
+pub struct Published {
+    pub envs: Vec<Envelope>,
+    pub records: Vec<Record>,
+}
+
 /// Folder keys a grant gave us: (epoch, key).
-pub type NewKeys = Vec<(u32, [u8; 32])>;
+pub type NewKeys = Vec<u32>;
 
 pub struct Replica {
-    folder: FolderId,
-    me: DeviceId,
+    log: SyncLog,
     keys: Arc<FolderKeys>,
     signer: DeviceKey,
-    members: Membership,
-    /// Key grants we know (to anyone): stored and passed on.
-    grants: Vec<KeyGrant>,
     /// Our replica id: the key of our log and of our counter in version vectors.
     my_short: ShortId,
-    frontier: Frontier,
-    /// Replica → the device it belongs to.
-    devices: HashMap<ShortId, DeviceId>,
-    /// Device names (from `Hello`).
-    dev_names: HashMap<DeviceId, String>,
     next_batch: u64,
 }
 
 const REPLICA_META: &str = "replica_id";
+
+impl Deref for Replica {
+    type Target = SyncLog;
+    fn deref(&self) -> &SyncLog {
+        &self.log
+    }
+}
+
+impl DerefMut for Replica {
+    fn deref_mut(&mut self) -> &mut SyncLog {
+        &mut self.log
+    }
+}
+
+impl Log for Replica {
+    /// Each entry must come from a trusted member, carry its signature, and decrypt
+    /// under the folder key (docs/06); then its record joins the pending set.
+    fn receive(&mut self, idx: &mut Index, envs: Vec<Envelope>) -> Result<(Vec<Envelope>, Received), Error> {
+        let total = envs.len();
+        let envs: Vec<Envelope> = envs.into_iter().filter(|e| e.replica != self.my_short).collect();
+        let ours = total - envs.len();
+        let keys = &self.keys;
+        let open = |env: &Envelope| match keys.open_record(env) {
+            // Superseded: what replaced it is in the log too.
+            _ if env.dropped.is_some() => FolderKeys::verify_envelope(env).map(|_| None).map_err(|_| Refused::Invalid),
+            Ok(r) if wormdrive_core::RelPath::new(&r.path).is_ok_and(|p| p.as_str() == r.path && !p.is_root()) => {
+                Ok(Some(r))
+            }
+            // Sealed with a key we haven't been granted yet.
+            Err(CryptoError::UnknownEpoch(_)) => Err(Refused::Unknown),
+            _ => Err(Refused::Invalid),
+        };
+        let (new, mut stats) = self.log.receive_with(idx, envs, open, |tx, env, r| {
+            let Some(r) = r else { return Ok(tx.w().log_insert_sealed(env.replica, env.seq, env)?) };
+            let new = tx.w().log_insert(env.replica, env.seq, env, &r)?;
+            if new {
+                fold(tx, &r, (env.replica, env.seq))?;
+            }
+            Ok(new)
+        })?;
+        stats.duplicate += ours;
+        Ok((new, stats))
+    }
+
+    /// Those made out to us are opened, and their keys used from now on.
+    fn add_grants(&mut self, idx: &mut Index, grants: Vec<KeyGrant>) -> Result<(Vec<KeyGrant>, NewKeys), Error> {
+        let fresh = self.log.fresh_grants(grants);
+        self.log.keep_grants(idx, &fresh)?;
+        let keys = self.open_grants();
+        Ok((fresh, keys))
+    }
+}
 
 impl Replica {
     /// Open the folder's replica. A new index gets a new random replica id.
@@ -163,7 +194,6 @@ impl Replica {
     /// [`Replica::open`], with the id to use if the index has none yet
     /// (deterministic simulations).
     pub fn open_seeded(idx: &mut Index, crypto: Crypto, name: &str, fresh: ShortId) -> Result<Replica, Error> {
-        let folder = crypto.keys.folder();
         let me = crypto.signer.id();
         let rows = idx.devices()?;
         let my_short = match idx.meta(REPLICA_META)?.and_then(|v| <[u8; 4]>::try_from(v).ok()) {
@@ -181,42 +211,46 @@ impl Replica {
             w.upsert_device(my_short, &me, Some(name))?;
             w.name_device(&me, name)
         })?;
-        let mut devices = HashMap::new();
-        let mut dev_names = HashMap::new();
-        for (s, d, n) in idx.devices()? {
-            devices.insert(s, d);
-            if let Some(n) = n {
-                dev_names.insert(d, n);
-            }
-        }
-        dev_names.insert(me, name.to_string());
-        let mut members = Membership::new(folder, crypto.root);
-        members.add(idx.members()?);
-        members.add_removals(idx.removals()?);
-        // Names from the membership list are the same on every device, so conflict
-        // copies get the same names everywhere.
-        for m in members.entries() {
-            dev_names.insert(m.device, m.name.clone());
-        }
-        let frontier = idx.frontier()?;
-        let grants = idx.grants()?;
-        Ok(Replica {
-            folder,
-            me,
-            keys: crypto.keys,
-            signer: crypto.signer,
-            members,
-            grants,
-            my_short,
-            frontier,
-            devices,
-            dev_names,
-            next_batch: now_ns() as u64,
-        })
+        let log = SyncLog::open(idx, crypto.keys.folder(), crypto.root, me)?;
+        let mut r = Replica { log, keys: crypto.keys, signer: crypto.signer, my_short, next_batch: now_ns() as u64 };
+        // A key granted to us may not have reached the keystore (a crash, a full disk).
+        r.open_grants();
+        Ok(r)
     }
 
-    pub fn members(&self) -> &Membership {
-        &self.members
+    /// Use every key granted to us that we don't have yet. Returns those.
+    fn open_grants(&mut self) -> NewKeys {
+        let mut new = Vec::new();
+        for g in self.log.grants().iter().filter(|g| g.to == self.log.me()) {
+            if let Some(by) = self.log.members().get(&g.by)
+                && let Ok(k) = wormdrive_crypto::open_grant(&self.signer, g, &by.keys)
+                && !self.keys.has_key(g.epoch, &k)
+            {
+                self.keys = Arc::new(self.keys.with_key(g.epoch, k));
+                new.push(g.epoch);
+            }
+        }
+        new
+    }
+
+    /// `(epoch, member)` for keys made in a rotation that no one granted to a trusted
+    /// member.
+    pub fn missing_grants(&self) -> Vec<(u32, wormdrive_core::DeviceId)> {
+        let epochs: std::collections::BTreeSet<u32> =
+            self.keys.export().into_iter().map(|(e, _)| e).filter(|e| *e > 0).collect();
+        let me = self.log.me();
+        let trusted =
+            || self.log.members().entries().filter(|m| m.role == wormdrive_core::wire::Role::Trusted && m.device != me);
+        let has = |e, d| self.log.grants().iter().any(|g| g.epoch == e && g.to == d);
+        epochs.iter().flat_map(|e| trusted().map(|m| (*e, m.device))).filter(|(e, d)| !has(*e, *d)).collect()
+    }
+
+    /// Our grants of an epoch's keys to a member.
+    pub fn grant(&self, (epoch, to): &(u32, wormdrive_core::DeviceId)) -> Result<Vec<KeyGrant>, CryptoError> {
+        let to = self.log.members().get(to).ok_or(CryptoError::Malformed)?.identity();
+        let keys = self.keys.export().into_iter().filter(|(e, _)| e == epoch);
+        keys.map(|(_, k)| wormdrive_crypto::grant_key(&self.signer, self.log.folder(), *epoch, &k, &to, now_ns()))
+            .collect()
     }
 
     pub fn keys(&self) -> &Arc<FolderKeys> {
@@ -228,103 +262,14 @@ impl Replica {
         self.keys = keys;
     }
 
-    pub fn grants(&self) -> &[KeyGrant] {
-        &self.grants
-    }
-
-    /// Add removals (received, or written by `worm device remove`). Returns the new
-    /// ones; they're stored.
-    pub fn add_removals(&mut self, idx: &mut Index, removals: Vec<Removal>) -> Result<Vec<Removal>, Error> {
-        let changed = self.members.add_removals(removals);
-        if !changed.is_empty() {
-            idx.write(|w| changed.iter().try_for_each(|r| w.removal_put(r)))?;
-        }
-        Ok(changed)
-    }
-
-    /// Add key grants. Those from trusted members are kept (and passed on); those
-    /// made out to us are opened, and their keys used from now on. Returns the new
-    /// grants and the new keys.
-    pub fn add_grants(&mut self, idx: &mut Index, grants: Vec<KeyGrant>) -> Result<(Vec<KeyGrant>, NewKeys), Error> {
-        let fresh = fresh_grants(&self.members, &self.grants, self.folder, grants);
-        let mut keys = Vec::new();
-        for g in &fresh {
-            if g.to == self.me
-                && let Some(by) = self.members.get(&g.by)
-                && let Ok(k) = wormdrive_crypto::open_grant(&self.signer, g, &by.keys)
-                && !self.keys.has_key(g.epoch, &k)
-            {
-                self.keys = Arc::new(self.keys.with_key(g.epoch, k));
-                keys.push((g.epoch, k));
-            }
-        }
-        if !fresh.is_empty() {
-            idx.write(|w| fresh.iter().try_for_each(|g| w.grant_put(g)))?;
-            self.grants.extend(fresh.iter().cloned());
-        }
-        Ok((fresh, keys))
-    }
-
-    /// Add membership entries (received, or written by `worm pair`). Returns the
-    /// ones that changed the list; they're stored.
-    pub fn add_members(&mut self, idx: &mut Index, entries: Vec<MemberEntry>) -> Result<Vec<MemberEntry>, Error> {
-        let changed = self.members.add(entries);
-        if changed.is_empty() {
-            return Ok(changed);
-        }
-        idx.write(|w| {
-            for e in &changed {
-                w.member_put(e)?;
-                w.name_device(&e.device, &e.name)?;
-            }
-            Ok(())
-        })?;
-        for e in &changed {
-            self.dev_names.insert(e.device, e.name.clone());
-        }
-        Ok(changed)
-    }
-
-    pub fn folder(&self) -> FolderId {
-        self.folder
-    }
-
-    pub fn me(&self) -> DeviceId {
-        self.me
-    }
-
     pub fn short(&self) -> ShortId {
         self.my_short
-    }
-
-    pub fn frontier(&self) -> &Frontier {
-        &self.frontier
-    }
-
-    /// Learn a device's name (from `Hello`); conflict copies are named after it.
-    pub fn set_name(&mut self, idx: &mut Index, id: &DeviceId, name: &str) -> Result<(), Error> {
-        if self.dev_names.get(id).map(String::as_str) == Some(name) {
-            return Ok(());
-        }
-        idx.write(|w| w.name_device(id, name))?;
-        self.dev_names.insert(*id, name.to_string());
-        Ok(())
-    }
-
-    /// The name of the device a replica belongs to.
-    pub fn name_of(&self, short: ShortId) -> String {
-        self.devices.get(&short).and_then(|d| self.dev_names.get(d)).cloned().unwrap_or_else(|| format!("{short}"))
-    }
-
-    /// The device a replica belongs to, if known.
-    pub fn device_of(&self, short: ShortId) -> Option<DeviceId> {
-        self.devices.get(&short).copied()
     }
 
     /// Publish every locally changed path as a record of ours. `burst` groups them
     /// under one batch id (docs/04, "Batches").
     pub fn author_local(&mut self, idx: &mut Index, burst: bool) -> Result<Vec<Envelope>, Error> {
-        self.author_local_except(idx, burst, &|_| false)
+        Ok(self.author_local_except(idx, burst, &|_| false)?.envs)
     }
 
     /// [`Replica::author_local`], leaving paths for which `hold` is true unpublished
@@ -334,7 +279,7 @@ impl Replica {
         idx: &mut Index,
         burst: bool,
         hold: &dyn Fn(&str) -> bool,
-    ) -> Result<Vec<Envelope>, Error> {
+    ) -> Result<Published, Error> {
         let mut rows = idx.local_newer()?;
         // `.git` changes are published by [`Replica::author_git`], once the
         // repository is quiet.
@@ -348,7 +293,7 @@ impl Replica {
     /// (docs/07, "Publishing changes"): objects before the refs that point at them,
     /// `index` last, deletions after everything. The last record carries our
     /// frontier: the receiver applies the batch only once it holds all of that too.
-    pub fn author_git(&mut self, idx: &mut Index, git_dir: &str) -> Result<Vec<Envelope>, Error> {
+    pub fn author_git(&mut self, idx: &mut Index, git_dir: &str) -> Result<Published, Error> {
         let mut rows = idx.local_newer_under(git_dir)?;
         rows.sort_by(|(a, _), (b, _)| {
             let rank = |r: &FileRow| {
@@ -358,7 +303,7 @@ impl Replica {
             rank(a).cmp(&rank(b)).then(a.path.cmp(&b.path))
         });
         let batch = Some(self.now_batch());
-        let deps = self.frontier.clone();
+        let deps = self.frontier().clone();
         self.author_rows(idx, rows, batch, Some(deps))
     }
 
@@ -368,9 +313,9 @@ impl Replica {
         rows: Vec<(FileRow, SyncState)>,
         batch: Option<u64>,
         deps: Option<Frontier>,
-    ) -> Result<Vec<Envelope>, Error> {
+    ) -> Result<Published, Error> {
         if rows.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Published::default());
         }
         let now = now_ns();
         let mut records = Vec::with_capacity(rows.len());
@@ -391,10 +336,11 @@ impl Replica {
         {
             last.batch_end = Some(deps.unwrap_or_default());
         }
+        let mut frontier = self.frontier().clone();
         let tx = idx.tx()?;
-        let mut out = Vec::with_capacity(records.len());
-        for mut r in records {
-            let env = self.append(&tx, &mut r)?;
+        let mut envs = Vec::with_capacity(records.len());
+        for r in &mut records {
+            let env = self.append(&tx, &mut frontier, r)?;
             let sync = SyncState {
                 version: r.version.clone(),
                 author: Some(r.author),
@@ -402,122 +348,24 @@ impl Replica {
             };
             tx.w().set_sync_state(&r.path, &sync)?;
             tx.w().set_local_state(&r.path, LocalState::InSync)?;
-            out.push(env);
+            envs.push(env);
         }
         tx.commit()?;
-        Ok(out)
+        self.log.set_frontier(frontier);
+        Ok(Published { envs, records })
     }
 
     /// Append one of our own records to our log, stamping its version with our
-    /// dot: our counter becomes (at least) the entry's seq.
-    fn append(&mut self, tx: &wormdrive_index::Tx<'_>, r: &mut Record) -> Result<Envelope, Error> {
-        let seq = self.frontier.get(&self.my_short).copied().unwrap_or(0) + 1;
+    /// dot: our counter becomes (at least) the entry's seq. `frontier` becomes ours
+    /// once the transaction commits.
+    fn append(&self, tx: &Tx<'_>, frontier: &mut Frontier, r: &mut Record) -> Result<Envelope, Error> {
+        let seq = frontier.get(&self.my_short).copied().unwrap_or(0) + 1;
         r.version.advance(self.my_short, seq);
         let env = self.keys.seal_record(&self.signer, self.my_short, seq, r);
         tx.w().log_insert(self.my_short, seq, &env, r)?;
         tx.w().set_frontier(self.my_short, seq)?;
-        self.frontier.insert(self.my_short, seq);
+        frontier.insert(self.my_short, seq);
         Ok(env)
-    }
-
-    /// Store received log entries and fold their records into the pending set.
-    /// Each entry must come from a trusted member, carry its signature, and decrypt
-    /// under the folder key (docs/06). Returns the entries that were new to us (to
-    /// forward to other peers).
-    pub fn receive(&mut self, idx: &mut Index, envs: Vec<Envelope>) -> Result<(Vec<Envelope>, Received), Error> {
-        let mut stats = Received::default();
-        let mut candidates = Vec::new();
-        for env in envs {
-            let origin = env.replica;
-            // A replica belongs to one device.
-            if env.folder != self.folder || env.seq == 0 || self.devices.get(&origin).is_some_and(|d| *d != env.origin)
-            {
-                stats.invalid += 1;
-                stats.rejected.push((origin, env.seq));
-                continue;
-            }
-            if origin == self.my_short || idx.log_has(origin, env.seq)? {
-                stats.duplicate += 1;
-                continue;
-            }
-            if !self.members.accepts_entry(&env.origin, origin, env.seq) {
-                stats.unknown += 1;
-                stats.rejected.push((origin, env.seq));
-                continue;
-            }
-            candidates.push(env);
-        }
-        // Signature checks and decryption, in parallel for bulk syncs.
-        let keys = &self.keys;
-        let opened: Vec<Result<Record, CryptoError>> = if candidates.len() > 8 {
-            candidates.par_iter().map(|e| keys.open_record(e)).collect()
-        } else {
-            candidates.iter().map(|e| keys.open_record(e)).collect()
-        };
-        let mut new = Vec::new();
-        let tx = idx.tx()?;
-        let mut seen_devices: HashSet<ShortId> = HashSet::new();
-        for (env, record) in candidates.into_iter().zip(opened) {
-            let origin = env.replica;
-            let valid_path =
-                |r: &Record| wormdrive_core::RelPath::new(&r.path).is_ok_and(|p| p.as_str() == r.path && !p.is_root());
-            let record = match record {
-                Ok(r) if valid_path(&r) => r,
-                // Sealed with a key we haven't been granted yet: asked for again
-                // once it arrives.
-                Err(CryptoError::UnknownEpoch(_)) if wormdrive_crypto::FolderKeys::verify_envelope(&env).is_ok() => {
-                    stats.unknown += 1;
-                    stats.rejected.push((origin, env.seq));
-                    continue;
-                }
-                _ => {
-                    stats.invalid += 1;
-                    stats.rejected.push((origin, env.seq));
-                    continue;
-                }
-            };
-            // The same replica claimed by two devices within one batch.
-            if self.devices.get(&origin).is_some_and(|d| *d != env.origin) {
-                stats.invalid += 1;
-                stats.rejected.push((origin, env.seq));
-                continue;
-            }
-            if !tx.w().log_insert(origin, env.seq, &env, &record)? {
-                stats.duplicate += 1;
-                continue;
-            }
-            if seen_devices.insert(origin) && !self.devices.contains_key(&origin) {
-                tx.w().upsert_device(origin, &env.origin, self.dev_names.get(&env.origin).map(String::as_str))?;
-                self.devices.insert(origin, env.origin);
-            }
-            // Advance the frontier over any contiguous run this fills.
-            let mut f = self.frontier.get(&origin).copied().unwrap_or(0);
-            if env.seq == f + 1 {
-                f += 1;
-                while tx.log_has(origin, f + 1)? {
-                    f += 1;
-                }
-                self.frontier.insert(origin, f);
-                tx.w().set_frontier(origin, f)?;
-            }
-            fold(&tx, &record, (origin, env.seq))?;
-            stats.new += 1;
-            new.push(env);
-        }
-        tx.commit()?;
-        Ok((new, stats))
-    }
-
-    /// Entries a peer holding `theirs` is missing, oldest first per origin.
-    pub fn entries_after(&self, idx: &Index, theirs: &Frontier, limit: usize) -> Result<Vec<Envelope>, Error> {
-        let mut out = Vec::new();
-        for (origin, head) in idx.log_heads()? {
-            let have = theirs.get(&origin).copied().unwrap_or(0);
-            if head > have && out.len() < limit {
-                out.extend(idx.log_after(origin, have, limit - out.len())?);
-            }
-        }
-        Ok(out)
     }
 
     /// Plan up to `limit` jobs, skipping paths in `busy` (jobs in flight).
@@ -527,6 +375,7 @@ impl Replica {
         let mut jobs = Vec::new();
         let mut drop: Vec<(String, LogKey)> = Vec::new();
         let mut merges: Vec<(String, SyncState)> = Vec::new();
+        let mut ignored: Vec<String> = Vec::new();
         let mut after: Option<String> = None;
         'pages: loop {
             let paths = idx.pending_paths(after.as_deref(), 512)?;
@@ -539,6 +388,7 @@ impl Replica {
                 }
                 match self.plan_path(idx, &path, &mut drop)? {
                     Plan::Nothing | Plan::Wait => {}
+                    Plan::Ignored => ignored.push(path),
                     Plan::Merge(s) => merges.push((path, s)),
                     Plan::Job(j) => {
                         jobs.push(*j);
@@ -549,22 +399,7 @@ impl Replica {
                 }
             }
         }
-        if !drop.is_empty() || !merges.is_empty() {
-            let tx = idx.tx()?;
-            for (path, (o, s)) in &drop {
-                tx.w().pending_remove(path, *o, *s)?;
-            }
-            for (path, s) in &merges {
-                // Agreed deletions of a path we never had still need a row to
-                // hold the version.
-                if tx.get_file(path)?.is_none() {
-                    tombstone_row(&tx, path, None)?;
-                }
-                tx.w().set_sync_state(path, s)?;
-                remove_dominated(&tx, path, &s.version)?;
-            }
-            tx.commit()?;
-        }
+        settle(idx, drop, merges, ignored)?;
         Ok(jobs)
     }
 
@@ -580,13 +415,8 @@ impl Replica {
             match r.local_state {
                 // Publish the local change first; it may conflict.
                 LocalState::LocalNewer => return Ok(Plan::Wait),
-                LocalState::Ignored | LocalState::Conflict => {
-                    for k in idx.pending_for(path)? {
-                        drop.push((path.to_string(), k));
-                    }
-                    return Ok(Plan::Nothing);
-                }
-                LocalState::InSync | LocalState::PendingApply => {}
+                LocalState::Ignored => return Ok(Plan::Ignored),
+                LocalState::InSync => {}
             }
         }
         let cur_version = sync.version.clone();
@@ -729,7 +559,18 @@ impl Replica {
                     if r.kind == FileKind::Tombstone {
                         losers.push(r.clone());
                     } else if let Some(cref) = wormdrive_git::conflict_ref(inner, &self.name_of(r.author)) {
-                        let cpath = format!("{}/{cref}", wormdrive_git::git_dir(repo));
+                        let mut cpath = format!("{}/{cref}", wormdrive_git::git_dir(repo));
+                        // Several values by one device: named by content, so that everyone
+                        // who resolves this names them alike.
+                        let shares = |o: &&Record| {
+                            o.kind != FileKind::Tombstone
+                                && !o.same_content(r)
+                                && !o.same_content(&winner)
+                                && wormdrive_git::conflict_ref(inner, &self.name_of(o.author)).as_ref() == Some(&cref)
+                        };
+                        if set.iter().any(|o| shares(&o)) {
+                            cpath += &format!("-{}", wormdrive_core::fingerprint(r));
+                        }
                         if let Some(c) = self.copy_at(idx, &cpath, r)? {
                             copies.push(c);
                         }
@@ -817,6 +658,7 @@ impl Replica {
     /// and conflict copies), to push to peers.
     pub fn commit(&mut self, idx: &mut Index, outcomes: Vec<Outcome>) -> Result<Vec<Envelope>, Error> {
         let mut out = Vec::new();
+        let mut frontier = self.frontier().clone();
         let tx = idx.tx()?;
         for o in outcomes {
             match o {
@@ -831,8 +673,8 @@ impl Replica {
                     if job.publish {
                         let mut r = job.target.clone();
                         r.committed_ns = now_ns();
-                        self.stamp_batch(&mut r);
-                        let env = self.append(&tx, &mut r)?;
+                        self.stamp_batch(&frontier, &mut r);
+                        let env = self.append(&tx, &mut frontier, &mut r)?;
                         ensure_row(&tx, &job.path, &r)?;
                         let s = SyncState {
                             version: r.version.clone(),
@@ -858,8 +700,8 @@ impl Replica {
                         let mut r = c.record.clone();
                         r.version = c.base.version.clone();
                         r.committed_ns = now_ns();
-                        self.stamp_batch(&mut r);
-                        let env = self.append(&tx, &mut r)?;
+                        self.stamp_batch(&frontier, &mut r);
+                        let env = self.append(&tx, &mut frontier, &mut r)?;
                         let s = SyncState {
                             version: r.version.clone(),
                             author: Some(r.author),
@@ -878,9 +720,7 @@ impl Replica {
                     }
                 }
                 Outcome::Ignored { job } => {
-                    for k in tx.pending_for(&job.path)? {
-                        tx.w().pending_remove(&job.path, k.0, k.1)?;
-                    }
+                    tx.w().pending_ignore(&job.path)?;
                 }
                 Outcome::Collision { job } => {
                     tx.w().collision_add(&job.path, now_ns())?;
@@ -889,6 +729,7 @@ impl Replica {
             }
         }
         tx.commit()?;
+        self.log.set_frontier(frontier);
         Ok(out)
     }
 
@@ -901,377 +742,21 @@ impl Replica {
     /// A record we publish on our own (a conflict resolution): no batch, unless
     /// it's inside `.git`, where it's a batch of one that depends on everything we
     /// hold (it may point at objects we got from anyone).
-    fn stamp_batch(&mut self, r: &mut Record) {
+    fn stamp_batch(&mut self, frontier: &Frontier, r: &mut Record) {
         if wormdrive_git::is_git_path(&r.path) {
             r.batch = Some(self.now_batch());
-            r.batch_end = Some(self.frontier.clone());
+            r.batch_end = Some(frontier.clone());
         } else {
             r.batch = None;
             r.batch_end = None;
         }
     }
-
-    /// Plan one repository's pending `.git` changes, all together (docs/07,
-    /// "Applying changes"). `git_dir` is the folder path of its `.git` directory.
-    ///
-    /// Nothing is planned until every pending record there can be applied: its
-    /// whole batch is here, and so is everything its author held when publishing
-    /// it (objects a ref points at may have come from any device). Nor while the
-    /// repository has local changes not yet published: they go out first, and
-    /// conflict. Directories still waiting for their children are left for the
-    /// next round.
-    pub fn plan_git(&mut self, idx: &mut Index, git_dir: &str, head: Option<&str>) -> Result<GitPlan, Error> {
-        let paths = idx.pending_under(git_dir)?;
-        if paths.is_empty() {
-            return Ok(GitPlan::Nothing);
-        }
-        if idx.has_local_newer_under(git_dir)? {
-            return Ok(GitPlan::Wait("unpublished local changes"));
-        }
-        let mut ready: HashMap<(ShortId, u64), bool> = HashMap::new();
-        for path in &paths {
-            for (origin, seq) in idx.pending_for(path)? {
-                if !self.git_ready(idx, origin, seq, &mut ready)? {
-                    return Ok(GitPlan::Wait("waiting for the rest of a batch"));
-                }
-            }
-        }
-        let mut jobs = Vec::new();
-        let mut drop: Vec<(String, LogKey)> = Vec::new();
-        let mut merges: Vec<(String, SyncState)> = Vec::new();
-        for path in paths {
-            match self.plan_path(idx, &path, &mut drop)? {
-                Plan::Nothing | Plan::Wait => {}
-                Plan::Merge(s) => merges.push((path, s)),
-                Plan::Job(j) => jobs.push(*j),
-            }
-        }
-        if !drop.is_empty() || !merges.is_empty() {
-            let tx = idx.tx()?;
-            for (path, (o, s)) in &drop {
-                tx.w().pending_remove(path, *o, *s)?;
-            }
-            for (path, s) in &merges {
-                if tx.get_file(path)?.is_none() {
-                    tombstone_row(&tx, path, None)?;
-                }
-                tx.w().set_sync_state(path, s)?;
-                remove_dominated(&tx, path, &s.version)?;
-            }
-            tx.commit()?;
-        }
-        if jobs.is_empty() {
-            return Ok(GitPlan::Nothing);
-        }
-        // What the authors of the records being applied held when they wrote them.
-        // Each batch is walked once: keys in order, skipping those inside the last
-        // batch walked for that origin.
-        let mut keys: Vec<LogKey> = ready.keys().copied().filter(|k| k.0 != self.my_short).collect();
-        keys.sort();
-        let mut deps: Vec<(ShortId, Option<Frontier>)> = Vec::new();
-        let mut walked_to: HashMap<ShortId, u64> = HashMap::new();
-        for (origin, seq) in keys {
-            if walked_to.get(&origin).is_some_and(|&end| seq <= end) {
-                continue;
-            }
-            let (end, d) = self.batch_deps(idx, origin, seq)?;
-            walked_to.insert(origin, end);
-            if !deps.contains(&(origin, d.clone())) {
-                deps.push((origin, d));
-            }
-        }
-        self.keep_needed_objects(idx, git_dir, &mut jobs, &deps)?;
-        if let Some(head) = head {
-            self.keep_checked_out_branch(idx, git_dir, head, &mut jobs)?;
-        }
-        Ok(GitPlan::Ready(jobs))
-    }
-
-    /// Objects are immutable, so a deletion of one (a pack or loose object that a
-    /// `gc` or `repack` dropped) is never concurrent with an edit here, and would
-    /// always win. But the device that dropped it judged it unreachable from its own
-    /// refs: if this repository has changes it didn't hold (a commit, a branch, a
-    /// reflog entry made meanwhile), they can still need it. Then the deletion
-    /// loses, as an edit beats a delete: the file stays, and is published again.
-    ///
-    /// The other way around too: when a record being applied comes from a device
-    /// that didn't hold an object deletion made here (by our `gc`, or one we
-    /// applied), its refs can name what was deleted. Those objects are brought back
-    /// in the same unit (any file record of an object path has its content, since
-    /// the name is its hash), so the repository waits until they're here.
-    fn keep_needed_objects(
-        &self,
-        idx: &Index,
-        git_dir: &str,
-        jobs: &mut Vec<Job>,
-        deps: &[(ShortId, Option<Frontier>)],
-    ) -> Result<(), Error> {
-        let is_object = |p: &str| {
-            wormdrive_git::split(p).is_some_and(|(_, inner)| wormdrive_git::role(inner) == wormdrive_git::Role::Object)
-        };
-        let covered = |v: &VersionVector, d: &Frontier| v.iter().all(|(r, c)| d.get(&r).copied().unwrap_or(0) >= c);
-        let drops = |j: &Job| {
-            j.target.kind == FileKind::Tombstone
-                && j.base.row.as_ref().is_some_and(|r| r.kind == FileKind::File)
-                && is_object(&j.path)
-        };
-        let local = idx.synced_under(git_dir)?;
-        // Deleted objects an author didn't know were deleted.
-        let planned: HashSet<String> = jobs.iter().map(|j| j.path.clone()).collect();
-        // Each with the frontiers of the authors that may need it: they didn't hold
-        // our deletion, and didn't delete it themselves.
-        let mut wanted: Vec<(&FileRow, &SyncState, Option<Record>, Vec<&Frontier>)> = Vec::new();
-        for (row, sync) in &local {
-            if row.kind != FileKind::Tombstone || planned.contains(&row.path) || !is_object(&row.path) {
-                continue;
-            }
-            let mut need: Vec<&Frontier> = Vec::new();
-            for (author, d) in deps {
-                if let Some(d) = d
-                    && !covered(&sync.version, d)
-                    && !Self::deleted_by(idx, &row.path, &sync.version, *author)?
-                {
-                    need.push(d);
-                }
-            }
-            if need.is_empty() {
-                continue;
-            }
-            // The record that wrote it is usually named by the version...
-            let mut found = None;
-            for (r, c) in sync.version.iter() {
-                if let Some(rec) = idx.log_record(r, c)?
-                    && rec.path == row.path
-                    && rec.kind == FileKind::File
-                {
-                    found = Some(rec);
-                    break;
-                }
-            }
-            wanted.push((row, sync, found, need));
-        }
-        // ...but not when we wrote it and deleted it too (our deletion's dot
-        // replaced our own earlier one): then it's in our log. One pass, newest
-        // first, for all of them.
-        if wanted.iter().any(|(_, _, f, _)| f.is_none()) {
-            let mut missing: HashMap<&str, usize> = HashMap::new();
-            for (i, (row, _, f, _)) in wanted.iter().enumerate() {
-                if f.is_none() {
-                    missing.insert(row.path.as_str(), i);
-                }
-            }
-            let mut seq = idx.log_heads()?.get(&self.my_short).copied().unwrap_or(0);
-            while seq > 0 && !missing.is_empty() {
-                if let Some(rec) = idx.log_record(self.my_short, seq)?
-                    && rec.kind == FileKind::File
-                    && let Some(i) = missing.remove(rec.path.as_str())
-                {
-                    wanted[i].2 = Some(rec);
-                }
-                seq -= 1;
-            }
-        }
-        for (row, sync, found, need) in wanted {
-            let Some(mut target) = found else { continue };
-            // Only an author that held the file can have relied on it; one that
-            // never saw it got its objects some other way (in a pack).
-            if !need.iter().any(|d| covered(&target.version, d)) {
-                continue;
-            }
-            target.version.merge(&sync.version);
-            jobs.push(Job {
-                path: row.path.clone(),
-                base: Base { row: Some(row.clone()), version: sync.version.clone() },
-                write: true,
-                publish: true,
-                copies: Vec::new(),
-                from: None,
-                target,
-                losers: Vec::new(),
-                optional: true,
-            });
-        }
-        if !jobs.iter().any(&drops) {
-            return Ok(());
-        }
-        let mut deps_of: HashMap<LogKey, Option<Frontier>> = HashMap::new();
-        for j in jobs.iter_mut().filter(|j| drops(j)) {
-            let deps = match j.from {
-                Some(key) => match deps_of.get(&key) {
-                    Some(d) => d.clone(),
-                    None => {
-                        let (_, d) = self.batch_deps(idx, key.0, key.1)?;
-                        deps_of.insert(key, d.clone());
-                        d
-                    }
-                },
-                None => None,
-            };
-            // Something here the deleting device didn't hold (or we can't tell).
-            let unseen = deps.is_none_or(|deps| {
-                local.iter().any(|(_, s)| s.version.iter().any(|(r, c)| deps.get(&r).copied().unwrap_or(0) < c))
-            });
-            if !unseen {
-                continue;
-            }
-            self.keep_local(idx, j)?;
-        }
-        Ok(())
-    }
-
-    /// Did `author` delete `path` itself (a `gc` there too)? Then whatever its refs
-    /// need is in files it still has, which sync as usual. Its deletion is either
-    /// merged into `version` already or still pending here.
-    fn deleted_by(idx: &Index, path: &str, version: &VersionVector, author: ShortId) -> Result<bool, Error> {
-        let c = version.get(author);
-        if c > 0
-            && let Some(r) = idx.log_record(author, c)?
-            && r.path == path
-            && r.kind == FileKind::Tombstone
-        {
-            return Ok(true);
-        }
-        for (o, seq) in idx.pending_for(path)? {
-            if o == author
-                && let Some(r) = idx.log_record(o, seq)?
-                && r.kind == FileKind::Tombstone
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Turn a job that would replace what's here into one that keeps it: a
-    /// resolution where our version wins, published with our dot.
-    fn keep_local(&self, idx: &Index, j: &mut Job) -> Result<(), Error> {
-        let (Some(row), Some((_, sync))) = (j.base.row.as_ref(), idx.get_synced(&j.path)?) else { return Ok(()) };
-        let chunks = idx.chunks_of(&j.path)?;
-        let mut keep = record_of(row, &sync, chunks, self.my_short);
-        keep.version.merge(&j.target.version);
-        j.target = keep;
-        j.write = false;
-        j.publish = true;
-        j.from = None;
-        Ok(())
-    }
-
-    /// A deletion of the branch checked out here (another device ran `git branch
-    /// -D` on it) loses, as git itself refuses to delete a branch a worktree has
-    /// checked out: otherwise `HEAD` names nothing, and the next commit here would
-    /// start a new root commit. Unless the same changes move `HEAD` too. `head` is
-    /// what `HEAD` says here.
-    fn keep_checked_out_branch(&self, idx: &Index, git_dir: &str, head: &str, jobs: &mut [Job]) -> Result<(), Error> {
-        let head_path = format!("{git_dir}/HEAD");
-        if jobs.iter().any(|j| j.path == head_path) {
-            return Ok(());
-        }
-        let Some(branch) = head.trim().strip_prefix("ref: ") else { return Ok(()) };
-        let doomed = [format!("{git_dir}/{branch}"), format!("{git_dir}/logs/{branch}")];
-        for j in jobs.iter_mut() {
-            if doomed.contains(&j.path)
-                && j.target.kind == FileKind::Tombstone
-                && j.base.row.as_ref().is_some_and(|r| r.kind == FileKind::File)
-            {
-                self.keep_local(idx, j)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The frontier the batch holding `(origin, seq)` carries at its end (what its
-    /// author held when publishing it; None if it has no end marker), and the seq
-    /// the walk stopped at.
-    fn batch_deps(&self, idx: &Index, origin: ShortId, seq: u64) -> Result<(u64, Option<Frontier>), Error> {
-        let Some(first) = idx.log_record(origin, seq)? else { return Ok((seq, None)) };
-        let Some(batch) = first.batch else { return Ok((seq, first.batch_end)) };
-        let mut s = seq;
-        loop {
-            let Some(r) = (if s == seq { Some(first.clone()) } else { idx.log_record(origin, s)? }) else {
-                return Ok((s, None));
-            };
-            if r.batch != Some(batch) {
-                return Ok((s - 1, None));
-            }
-            if r.batch_end.is_some() {
-                return Ok((s, r.batch_end));
-            }
-            s += 1;
-        }
-    }
-
-    /// Can pending record `(origin, seq)` inside `.git` be applied? Its batch must
-    /// be complete here (we hold its log up to the batch's last record), and we
-    /// must hold everything that last record says the author held. Answers are
-    /// cached per batch in `cache` (keyed by origin and the batch's first seq seen).
-    fn git_ready(
-        &self,
-        idx: &Index,
-        origin: ShortId,
-        seq: u64,
-        cache: &mut HashMap<(ShortId, u64), bool>,
-    ) -> Result<bool, Error> {
-        if origin == self.my_short {
-            return Ok(true);
-        }
-        let held = self.frontier.get(&origin).copied().unwrap_or(0);
-        if seq > held {
-            return Ok(false);
-        }
-        let Some(first) = idx.log_record(origin, seq)? else { return Ok(false) };
-        let Some(batch) = first.batch else {
-            // From before batches carried an end (or not a batch): on its own.
-            return Ok(first.batch_end.as_ref().is_none_or(|d| self.holds(d)));
-        };
-        let mut s = seq;
-        let mut walked = Vec::new();
-        let answer = loop {
-            if let Some(a) = cache.get(&(origin, s)) {
-                break *a;
-            }
-            walked.push(s);
-            let r = if s == seq { Some(first.clone()) } else { idx.log_record(origin, s)? };
-            let Some(r) = r else { break false };
-            if r.batch != Some(batch) {
-                break true; // ended without a marker
-            }
-            if let Some(deps) = &r.batch_end {
-                break self.holds(deps);
-            }
-            s += 1;
-            if s > held {
-                break false;
-            }
-        };
-        for w in walked {
-            cache.insert((origin, w), answer);
-        }
-        Ok(answer)
-    }
-
-    /// Do we hold everything in `deps` (a frontier)? Logs of devices that were
-    /// removed don't count: we may never get the rest of them.
-    fn holds(&self, deps: &Frontier) -> bool {
-        deps.iter().all(|(o, &c)| {
-            *o == self.my_short
-                || self.frontier.get(o).copied().unwrap_or(0) >= c
-                || self.devices.get(o).is_some_and(|d| self.members.removed(d).is_some())
-        })
-    }
-}
-
-/// What [`Replica::plan_git`] found for a repository.
-#[derive(Debug)]
-pub enum GitPlan {
-    Nothing,
-    /// Not yet, and why.
-    Wait(&'static str),
-    /// Apply these together.
-    Ready(Vec<Job>),
 }
 
 enum Plan {
     Nothing,
+    /// Ignored on this device: keep the records, in case the rules change.
+    Ignored,
     /// Not yet: something else must happen first.
     Wait,
     /// Concurrent versions with equal content: just adopt the merged version.
@@ -1279,9 +764,38 @@ enum Plan {
     Job(Box<Job>),
 }
 
+/// Write down what planning settled without any job: obsolete records, agreed versions,
+/// ignored paths.
+fn settle(
+    idx: &mut Index,
+    drop: Vec<(String, LogKey)>,
+    merges: Vec<(String, SyncState)>,
+    ignored: Vec<String>,
+) -> Result<(), Error> {
+    if drop.is_empty() && merges.is_empty() && ignored.is_empty() {
+        return Ok(());
+    }
+    let tx = idx.tx()?;
+    for (path, (o, s)) in &drop {
+        tx.w().pending_remove(path, *o, *s)?;
+    }
+    for (path, s) in &merges {
+        // Agreed deletions of a path we never had still need a row to hold the version.
+        if tx.get_file(path)?.is_none() {
+            tombstone_row(&tx, path, None)?;
+        }
+        tx.w().set_sync_state(path, s)?;
+        remove_dominated(&tx, path, &s.version)?;
+    }
+    for path in &ignored {
+        tx.w().pending_ignore(path)?;
+    }
+    Ok(tx.commit()?)
+}
+
 /// Add a received record to the pending set, unless something we have or already
 /// expect supersedes it; drop pending records it supersedes.
-fn fold(tx: &wormdrive_index::Tx<'_>, r: &Record, key: LogKey) -> Result<(), Error> {
+fn fold(tx: &Tx<'_>, r: &Record, key: LogKey) -> Result<(), Error> {
     let cur = tx.get_synced(&r.path)?.map(|(_, s)| s.version).unwrap_or_default();
     if r.version.le(&cur) {
         return Ok(());
@@ -1302,7 +816,7 @@ fn fold(tx: &wormdrive_index::Tx<'_>, r: &Record, key: LogKey) -> Result<(), Err
 }
 
 /// Drop pending records for `path` that `version` covers.
-fn remove_dominated(tx: &wormdrive_index::Tx<'_>, path: &str, version: &VersionVector) -> Result<(), Error> {
+fn remove_dominated(tx: &Tx<'_>, path: &str, version: &VersionVector) -> Result<(), Error> {
     for k in tx.pending_for(path)? {
         let covered = tx.log_record(k.0, k.1)?.is_none_or(|p| p.version.le(version));
         if covered {
@@ -1312,7 +826,7 @@ fn remove_dominated(tx: &wormdrive_index::Tx<'_>, path: &str, version: &VersionV
     Ok(())
 }
 
-fn write_row(tx: &wormdrive_index::Tx<'_>, w: &Written) -> Result<(), Error> {
+fn write_row(tx: &Tx<'_>, w: &Written) -> Result<(), Error> {
     tx.w().upsert_file(&w.row)?;
     if w.row.kind == FileKind::File {
         tx.w().set_chunks(&w.row.path, &w.chunks)?;
@@ -1322,10 +836,9 @@ fn write_row(tx: &wormdrive_index::Tx<'_>, w: &Written) -> Result<(), Error> {
     Ok(())
 }
 
-fn tombstone_row(tx: &wormdrive_index::Tx<'_>, path: &str, prev: Option<&FileRow>) -> Result<(), Error> {
+fn tombstone_row(tx: &Tx<'_>, path: &str, prev: Option<&FileRow>) -> Result<(), Error> {
     let row = FileRow {
         path: path.to_string(),
-        disk_name: None,
         kind: FileKind::Tombstone,
         size: 0,
         mtime_ns: prev.map(|p| p.mtime_ns).unwrap_or(0),
@@ -1344,7 +857,7 @@ fn tombstone_row(tx: &wormdrive_index::Tx<'_>, path: &str, prev: Option<&FileRow
 
 /// Make sure a row exists for a path whose version we're about to set (a version-only
 /// update can reach a path we never had, e.g. an agreed deletion).
-fn ensure_row(tx: &wormdrive_index::Tx<'_>, path: &str, r: &Record) -> Result<(), Error> {
+fn ensure_row(tx: &Tx<'_>, path: &str, r: &Record) -> Result<(), Error> {
     match tx.get_file(path)? {
         Some(row) if row.local_state == LocalState::InSync => Ok(()),
         Some(mut row) => {
@@ -1399,26 +912,4 @@ fn absent(path: &str, sync: &SyncState) -> Record {
         batch: None,
         batch_end: None,
     }
-}
-
-/// Grants not yet in `known`, for this folder, correctly signed by a trusted member.
-pub(crate) fn fresh_grants(
-    members: &Membership,
-    known: &[KeyGrant],
-    folder: FolderId,
-    grants: Vec<KeyGrant>,
-) -> Vec<KeyGrant> {
-    let mut fresh: Vec<KeyGrant> = Vec::new();
-    for g in grants {
-        if g.folder != folder
-            || known.iter().chain(fresh.iter()).any(|k| k.signature == g.signature)
-            || !members.role(&g.to).is_some_and(|r| r == wormdrive_core::wire::Role::Trusted)
-            || !members.is_trusted(&g.by)
-            || !members.get(&g.by).is_some_and(|by| wormdrive_crypto::verify_grant(&g, &by.keys))
-        {
-            continue;
-        }
-        fresh.push(g);
-    }
-    fresh
 }

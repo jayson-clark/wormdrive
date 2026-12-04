@@ -50,7 +50,7 @@ const BATCH_BYTES: u64 = 1024 * 1024;
 pub enum Got {
     Chunk(ChunkId, Arc<Vec<u8>>),
     /// No connected peer has it.
-    Missing(ChunkId),
+    Missing,
 }
 
 /// Lower is sooner.
@@ -129,7 +129,7 @@ impl Fetcher {
         self.rt.spawn(async move {
             tokio::time::sleep(GRACE).await;
             let mut st = this.state.lock().expect("fetch state");
-            this.fail_exhausted(&mut st);
+            this.fail_exhausted(&mut st, None);
             drop(st);
             this.dispatch();
         });
@@ -187,19 +187,20 @@ impl Fetcher {
         rx
     }
 
-    /// Answer waiters of chunks that no connected peer can still be asked for.
-    fn fail_exhausted(&self, st: &mut State) {
-        let peers = st.peers.clone();
-        let dead: Vec<ChunkId> = st
-            .wants
-            .iter()
-            .filter(|(_, w)| !w.inflight && peers.iter().all(|p| w.tried.contains(p)))
-            .map(|(id, _)| *id)
-            .collect();
+    /// Answer waiters of chunks (of `ids`, or any) that no connected peer can still be
+    /// asked for.
+    fn fail_exhausted(&self, st: &mut State, ids: Option<&[ChunkId]>) {
+        let dead = |id: &ChunkId| {
+            st.wants.get(id).is_some_and(|w| !w.inflight && st.peers.iter().all(|p| w.tried.contains(p)))
+        };
+        let dead: Vec<ChunkId> = match ids {
+            Some(ids) => ids.iter().filter(|id| dead(id)).copied().collect(),
+            None => st.wants.keys().filter(|id| dead(id)).copied().collect(),
+        };
         for id in dead {
             if let Some(w) = st.wants.remove(&id) {
                 for t in w.waiters {
-                    let _ = t.send(Got::Missing(id));
+                    let _ = t.send(Got::Missing);
                 }
             }
         }
@@ -216,7 +217,7 @@ impl Fetcher {
 
     fn next_request(&self) -> Option<(DeviceId, Vec<ChunkId>)> {
         let mut st = self.state.lock().expect("fetch state");
-        let rtt = |p: &DeviceId| self.net.peer_stats(p).and_then(|s| s.rtt).unwrap_or(Duration::from_secs(1));
+        let rtt = |p: &DeviceId| self.net.rtt(p).unwrap_or(Duration::from_secs(1));
         let mut skipped = Vec::new();
         let mut chosen: Option<DeviceId> = None;
         let mut ids = Vec::new();
@@ -225,6 +226,10 @@ impl Fetcher {
             let Some(w) = st.wants.get(&id) else { continue };
             if w.inflight || w.prio != prio {
                 continue; // stale queue entry
+            }
+            if w.waiters.iter().all(|t| t.is_closed()) {
+                st.wants.remove(&id);
+                continue;
             }
             let peer = match chosen {
                 Some(p) => {
@@ -321,7 +326,7 @@ impl Fetcher {
         if let Some(n) = st.inflight.get_mut(&peer) {
             *n = n.saturating_sub(1);
         }
-        self.fail_exhausted(&mut st);
+        self.fail_exhausted(&mut st, Some(&ids));
         drop(st);
         self.dispatch();
     }

@@ -1,13 +1,14 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use wormdrive_chunk::ChunkKey;
-use wormdrive_core::FileKind;
-use wormdrive_ignore::{IgnoreConfig, IgnoreEngine};
+use wormdrive_core::{FileKind, RelPath};
+use wormdrive_ignore::{IgnoreConfig, IgnoreEngine, IgnoreTree};
 use wormdrive_index::{Index, LocalState};
-use wormdrive_scan::{Counts, ScanReport, Scanner};
+use wormdrive_scan::{ChangeKind, Counts, LiveScanner, ScanReport, Scanner};
 
 fn write(root: &Path, rel: &str, body: &[u8]) {
     let p = root.join(rel);
@@ -16,10 +17,15 @@ fn write(root: &Path, rel: &str, body: &[u8]) {
     age(&p);
 }
 
-/// Push mtime out of the racy window so stat comparisons are trusted.
+/// Set an old mtime, as a checkout or an archive does.
 fn age(p: &Path) {
     let f = fs::File::options().write(true).open(p).unwrap();
     f.set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
+}
+
+/// Let what was just written get old enough for its stat to be trusted.
+fn settle() {
+    std::thread::sleep(Duration::from_millis(30));
 }
 
 fn scan(root: &Path, idx: &mut Index) -> ScanReport {
@@ -42,6 +48,7 @@ fn fixture() -> tempfile::TempDir {
     write(r, ".gitignore", b".env\n");
     write(r, ".env", b"SECRET=1");
     write(r, ".DS_Store", b"junk");
+    settle();
     t
 }
 
@@ -153,7 +160,7 @@ fn symlinks_are_tracked_by_target() {
 fn racy_files_are_rehashed() {
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
-    fs::write(r.join("fresh.txt"), b"one").unwrap(); // mtime = now: racy
+    fs::write(r.join("fresh.txt"), b"one").unwrap(); // changed just now: racy
     let mut idx = Index::open_in_memory().unwrap();
     scan(r, &mut idx);
     assert!(idx.get_file("fresh.txt").unwrap().unwrap().racy);
@@ -184,4 +191,97 @@ fn large_file_chunks() {
     let chunks = idx.chunks_of("blob.bin").unwrap();
     assert!(chunks.len() > 10, "{}", chunks.len());
     assert_eq!(chunks.iter().map(|c| c.len as u64).sum::<u64>(), 3_000_000);
+}
+
+/// A live scanner, with the folder scanned once.
+fn live(root: &Path) -> LiveScanner {
+    let idx = Index::open_in_memory().unwrap();
+    let key = ChunkKey::derive(&idx.dev_folder_key().unwrap());
+    let tree = IgnoreTree::new(Arc::new(IgnoreEngine::new(root, IgnoreConfig::hermetic())));
+    let mut s = LiveScanner::new(Arc::new(tree), idx, key);
+    s.scan(&[], &[RelPath::root()]).unwrap();
+    s
+}
+
+/// Scan `paths`, as if events had arrived for them.
+fn dirty(s: &mut LiveScanner, paths: &[&str]) -> Vec<(String, ChangeKind)> {
+    let at = Instant::now() - Duration::from_secs(10);
+    let paths: Vec<_> = paths.iter().map(|p| (RelPath::new(p).unwrap(), at)).collect();
+    let mut c: Vec<_> = s.scan(&paths, &[]).unwrap().changes.into_iter().map(|c| (c.path, c.kind)).collect();
+    c.sort_by(|a, b| a.0.cmp(&b.0));
+    c
+}
+
+/// On a case-insensitive filesystem, the old name must not stay tracked.
+#[test]
+fn case_only_rename() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    write(r, "Foo.txt", b"foo");
+    write(r, "Dir/a.txt", b"a");
+    let mut s = live(r);
+    fs::rename(r.join("Foo.txt"), r.join("foo.txt")).unwrap();
+    fs::rename(r.join("Dir"), r.join("dir")).unwrap();
+    let got = dirty(&mut s, &["Foo.txt", "foo.txt", "Dir", "dir"]);
+    let want = |p: &str, k| (p.to_string(), k);
+    use ChangeKind::*;
+    assert_eq!(
+        got,
+        vec![
+            want("Dir", Deleted),
+            want("Dir/a.txt", Deleted),
+            want("Foo.txt", Deleted),
+            want("dir", Added),
+            want("dir/a.txt", Added),
+            want("foo.txt", Added)
+        ]
+    );
+    // The whole-folder scan agrees.
+    assert!(s.scan(&[], &[RelPath::root()]).unwrap().changes.is_empty());
+}
+
+/// What was in a directory isn't "ignored" because a symlink to it is there now.
+#[test]
+fn directory_replaced_by_a_symlink() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path().join("folder");
+    write(&r, "data/f", b"f");
+    let mut s = live(&r);
+    fs::rename(r.join("data"), t.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink("../moved", r.join("data")).unwrap();
+    let got = dirty(&mut s, &["data"]);
+    assert_eq!(got, vec![("data".into(), ChangeKind::Modified), ("data/f".into(), ChangeKind::Deleted)]);
+    assert_eq!(s.index().get_file("data").unwrap().unwrap().kind, FileKind::Symlink);
+}
+
+/// `a-b` sorts between `a` and `a/c`.
+#[test]
+fn overlapping_subtrees_are_scanned_once() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    for p in ["a/c/x", "a-b/x"] {
+        write(r, p, b"x");
+    }
+    let mut s = live(r);
+    write(r, "a/c/new", b"new");
+    let sub: Vec<_> = ["a", "a-b", "a/c"].iter().map(|p| RelPath::new(p).unwrap()).collect();
+    assert_eq!(s.scan(&[], &sub).unwrap().counts.added, 1);
+}
+
+/// What hasn't changed since it last synced isn't a new version once it's no longer ignored.
+#[test]
+fn ignored_and_back() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    write(r, "data/f", b"f");
+    let mut s = live(r);
+    write(r, ".wormignore", b"data/\n");
+    s.tree().invalidate_subtree(&RelPath::root());
+    s.scan(&[], &[RelPath::root()]).unwrap();
+    assert_eq!(s.index().get_file("data/f").unwrap().unwrap().local_state, LocalState::Ignored);
+    fs::remove_file(r.join(".wormignore")).unwrap();
+    s.tree().invalidate_subtree(&RelPath::root());
+    s.scan(&[], &[RelPath::root()]).unwrap();
+    // Never published: still to be.
+    assert_eq!(s.index().get_file("data/f").unwrap().unwrap().local_state, LocalState::LocalNewer);
 }

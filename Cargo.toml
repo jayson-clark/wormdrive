@@ -23,7 +23,7 @@ wormdrive-git = { path = "crates/wormdrive-git" }
 anyhow = "1"
 aws-lc-rs = "1.19"
 aws-lc-sys = "0.47"
-blake3 = { version = "1.8", features = ["rayon", "mmap"] }
+blake3 = { version = "1.8", features = ["rayon"] }
 clap = { version = "4.6", features = ["derive"] }
 fastcdc = "5"
 getrandom = "0.4"

@@ -176,10 +176,21 @@ mod os {
         Ok(())
     }
 
+    fn file() -> Result<(PathBuf, String)> {
+        let label = label()?;
+        Ok((plist_path(&label)?, plist(&label, &daemon()?, &log_path()?, &env())))
+    }
+
+    /// Is the service installed, but not as [`start`] would now?
+    pub fn outdated() -> Result<bool> {
+        let (path, text) = file()?;
+        Ok(std::fs::read_to_string(path).is_ok_and(|old| old != text))
+    }
+
     pub fn start() -> Result<()> {
         let label = label()?;
-        let path = plist_path(&label)?;
-        let changed = write_if_changed(&path, &plist(&label, &daemon()?, &log_path()?, &env()))?;
+        let (path, text) = file()?;
+        let changed = write_if_changed(&path, &text)?;
         let domain = domain()?;
         let target = format!("{domain}/{label}");
         if changed {
@@ -237,9 +248,20 @@ mod os {
         Ok(())
     }
 
+    fn file() -> Result<(PathBuf, String)> {
+        Ok((unit_path(&label()?)?, unit(&daemon()?, &env())))
+    }
+
+    /// Is the service installed, but not as [`start`] would now?
+    pub fn outdated() -> Result<bool> {
+        let (path, text) = file()?;
+        Ok(std::fs::read_to_string(path).is_ok_and(|old| old != text))
+    }
+
     pub fn start() -> Result<()> {
         let label = label()?;
-        if write_if_changed(&unit_path(&label)?, &unit(&daemon()?, &env()))? {
+        let (path, text) = file()?;
+        if write_if_changed(&path, &text)? {
             systemctl(&["daemon-reload"])?;
         }
         let _ = run("systemctl", &["--user", "reset-failed", &label]);
@@ -298,17 +320,23 @@ pub fn start() -> Result<()> {
     Ok(())
 }
 
-/// `worm stop`.
-pub fn stop(uninstall: bool) -> Result<()> {
-    let was = Client::send(Request::Stop).and_then(|mut c| c.next_status());
-    if was.is_some() && !wait_until(Duration::from_secs(20), || control::status().is_none()) {
+/// Was it running?
+fn stop_running() -> Result<bool> {
+    let was = Client::send(Request::Stop).and_then(|mut c| c.next_status()).is_some();
+    if was && !wait_until(Duration::from_secs(20), || control::status().is_none()) {
         bail!("wormdrive is still finishing something ({})", os::log_hint());
     }
     os::halt()?;
+    Ok(was)
+}
+
+/// `worm stop`.
+pub fn stop(uninstall: bool) -> Result<()> {
+    let was = stop_running()?;
     if uninstall {
         os::uninstall()?;
         println!("Stopped, and removed the background service. Your folders and keys are untouched.");
-    } else if was.is_some() {
+    } else if was {
         println!("Stopped. `worm start` runs it again, and so does logging in.");
     } else {
         println!("wormdrive isn't running.");
@@ -318,6 +346,12 @@ pub fn stop(uninstall: bool) -> Result<()> {
 
 /// `worm restart`.
 pub fn restart() -> Result<()> {
+    // An update can move the programs, or change how the service runs them.
+    if os::outdated().unwrap_or(false) {
+        println!("Restarting wormdrive.");
+        stop_running()?;
+        return start();
+    }
     if !reload() {
         return start();
     }
@@ -327,6 +361,11 @@ pub fn restart() -> Result<()> {
 
 fn reload() -> bool {
     Client::send(Request::Reload).and_then(|mut c| c.next_status()).is_some()
+}
+
+/// The daemon's view of a folder's members or held directories is out of date.
+pub fn index_changed() {
+    let _ = Client::send(Request::Refresh).and_then(|mut c| c.next_status());
 }
 
 /// The config changed: have a running daemon pick it up, or say how to start one.

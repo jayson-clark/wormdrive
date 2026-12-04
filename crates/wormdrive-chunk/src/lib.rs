@@ -1,11 +1,11 @@
 //! Hash + chunk a file in one read (docs/03-change-detection.md, "Hash + chunk in one pass").
 //!
-//! - FastCDC boundaries: min 16 KiB, avg 64 KiB, max 256 KiB.
+//! - FastCDC boundaries: min 16 KiB, avg 64 KiB, max 256 KiB; larger in very large
+//!   files ([`sizes`]).
 //! - Each chunk gets a keyed BLAKE3 hash: its [`ChunkId`].
 //! - The whole file gets a plain BLAKE3 hash: its [`ContentHash`].
 //!
-//! Files up to [`IN_MEMORY_MAX`] are read into memory and chunk ids are hashed in
-//! parallel; bigger files are streamed so memory stays bounded. We don't mmap: a file
+//! Files are read a few MiB at a time, so memory stays bounded. We don't mmap: a file
 //! truncated by another process while mapped raises SIGBUS and would kill the daemon.
 
 use std::fmt;
@@ -13,18 +13,34 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
-use fastcdc::v2020::{FastCDC, StreamCDC};
+use fastcdc::v2020::FastCDC;
 use rayon::prelude::*;
 
+/// Chunk sizes for all but very large files.
 pub const MIN_CHUNK: usize = 16 * 1024;
 pub const AVG_CHUNK: usize = 64 * 1024;
 pub const MAX_CHUNK: usize = 256 * 1024;
 
-/// Files at most this big are read whole; larger ones are streamed.
-pub const IN_MEMORY_MAX: u64 = 32 * 1024 * 1024;
+/// No chunk of any file is larger.
+pub const LARGEST_CHUNK: usize = 16 * MAX_CHUNK;
 
-/// Above this size, chunk ids and the content hash use several threads.
-const PARALLEL_MIN: usize = 4 * 1024 * 1024;
+/// Read at once.
+const BUFFER: usize = 4 * 1024 * 1024;
+
+/// Files at least this big are worth hashing on several threads.
+pub const PARALLEL_MIN: u64 = 4 * 1024 * 1024;
+
+/// Chunk sizes (min, avg, max) for a file of `size` bytes. A change to a file carries
+/// its whole chunk list, so very large files get fewer, larger chunks: 2 GiB is a list
+/// of about 1 MiB, 1 TiB one of about 35 MiB.
+fn sizes(size: u64) -> (usize, usize, usize) {
+    let by = match size >> 30 {
+        0..2 => 1,
+        2..32 => 4,
+        _ => 16,
+    };
+    (MIN_CHUNK * by, AVG_CHUNK * by, MAX_CHUNK * by)
+}
 
 macro_rules! hash_type {
     ($name:ident, $doc:literal) => {
@@ -95,72 +111,67 @@ pub struct FileDigest {
 
 /// Hash and chunk an in-memory buffer.
 pub fn digest_bytes(data: &[u8], key: &ChunkKey) -> FileDigest {
-    let parallel = data.len() >= PARALLEL_MIN;
-    let bounds: Vec<(usize, usize)> = if data.len() <= MIN_CHUNK {
-        // FastCDC yields nothing for an empty input; small files are a single chunk.
-        vec![(0, data.len())]
-    } else {
-        FastCDC::new(data, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK).map(|c| (c.offset, c.length)).collect()
-    };
-    let make = |&(off, len): &(usize, usize)| ChunkRef {
-        id: key.id(&data[off..off + len]),
-        offset: off as u64,
-        len: len as u32,
-    };
-    let chunks = if parallel { bounds.par_iter().map(make).collect() } else { bounds.iter().map(make).collect() };
-    let mut hasher = blake3::Hasher::new();
-    if parallel {
-        hasher.update_rayon(data);
-    } else {
-        hasher.update(data);
-    }
-    FileDigest { size: data.len() as u64, content_hash: ContentHash(*hasher.finalize().as_bytes()), chunks }
+    digest_reader(data, data.len() as u64, key, false).expect("reading memory")
 }
 
-/// Hash and chunk a file, reading it once.
-pub fn digest_file(path: &Path, key: &ChunkKey) -> io::Result<FileDigest> {
-    let mut f = File::open(path)?;
+/// Hash and chunk a file, reading it once. `parallel`: on several threads (for one
+/// file at a time: each takes a buffer).
+pub fn digest_file(path: &Path, key: &ChunkKey, parallel: bool) -> io::Result<FileDigest> {
+    let f = File::open(path)?;
     let len = f.metadata()?.len();
-    if len <= IN_MEMORY_MAX {
-        let mut buf = Vec::with_capacity(len as usize + 1);
-        f.read_to_end(&mut buf)?;
-        return Ok(digest_bytes(&buf, key));
-    }
-    digest_reader(f, key)
+    digest_reader(f, len, key, parallel)
 }
 
-/// Hash and chunk a stream with bounded memory.
-pub fn digest_reader(r: impl Read, key: &ChunkKey) -> io::Result<FileDigest> {
-    // Chunk boundaries are found serially; chunk ids for a batch are hashed in
-    // parallel while the whole-file hash runs over the same batch.
-    const BATCH: usize = 128; // ~8 MiB
+/// Hash and chunk a stream expected to hold `expected` bytes.
+pub fn digest_reader(mut r: impl Read, expected: u64, key: &ChunkKey, parallel: bool) -> io::Result<FileDigest> {
+    let (min, avg, max) = sizes(expected);
+    let full = if parallel { BUFFER.max(4 * max) * 2 } else { BUFFER.max(4 * max) };
     let mut hasher = blake3::Hasher::new();
-    let mut chunks = Vec::new();
-    let mut size = 0u64;
-    let mut batch = Vec::with_capacity(BATCH);
-    let mut flush = |batch: &mut Vec<fastcdc::v2020::ChunkData>, chunks: &mut Vec<ChunkRef>| {
-        let (ids, ()) = rayon::join(
-            || batch.par_iter().map(|c| key.id(&c.data)).collect::<Vec<_>>(),
-            || batch.iter().for_each(|c| _ = hasher.update(&c.data)),
-        );
-        chunks.extend(batch.drain(..).zip(ids).map(|(c, id)| ChunkRef { id, offset: c.offset, len: c.length as u32 }));
-    };
-    for c in StreamCDC::new(r, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK) {
-        let c = c.map_err(|e| match e {
-            fastcdc::v2020::Error::IoError(e) => e,
-            other => io::Error::other(other.to_string()),
-        })?;
-        size += c.length as u64;
-        batch.push(c);
-        if batch.len() == BATCH {
-            flush(&mut batch, &mut chunks);
+    let mut chunks: Vec<ChunkRef> = Vec::new();
+    let mut offset = 0u64;
+    let mut buf: Vec<u8> = Vec::with_capacity(full.min(expected as usize + 1));
+    loop {
+        let room = full - buf.len();
+        let got = (&mut r).take(room as u64).read_to_end(&mut buf)?;
+        let end = got < room;
+        // A chunk is final once everything that can affect its length is here.
+        let mut bounds: Vec<(usize, usize)> = Vec::new();
+        let mut done = 0;
+        if end && buf.len() <= min {
+            if !buf.is_empty() || offset == 0 {
+                bounds.push((0, buf.len()));
+            }
+            done = buf.len();
+        } else {
+            for c in FastCDC::new(&buf, min, avg, max) {
+                if !end && buf.len() - c.offset < max {
+                    break;
+                }
+                bounds.push((c.offset, c.length));
+                done = c.offset + c.length;
+            }
         }
+        let make = |&(at, len): &(usize, usize)| ChunkRef {
+            id: key.id(&buf[at..at + len]),
+            offset: offset + at as u64,
+            len: len as u32,
+        };
+        if parallel {
+            let (c, _) = rayon::join(
+                || bounds.par_iter().map(make).collect::<Vec<_>>(),
+                || _ = hasher.update_rayon(&buf[..done]),
+            );
+            chunks.extend(c);
+        } else {
+            chunks.extend(bounds.iter().map(make));
+            hasher.update(&buf[..done]);
+        }
+        offset += done as u64;
+        if end {
+            return Ok(FileDigest { size: offset, content_hash: ContentHash(*hasher.finalize().as_bytes()), chunks });
+        }
+        buf.drain(..done);
     }
-    flush(&mut batch, &mut chunks);
-    if chunks.is_empty() {
-        chunks.push(ChunkRef { id: key.id(&[]), offset: 0, len: 0 });
-    }
-    Ok(FileDigest { size, content_hash: ContentHash(*hasher.finalize().as_bytes()), chunks })
 }
 
 #[cfg(test)]
@@ -213,9 +224,30 @@ mod tests {
 
     #[test]
     fn streaming_matches_in_memory() {
-        for n in [0, 100, MIN_CHUNK + 1, 3 * 1024 * 1024 + 17] {
+        for n in [0, 100, MIN_CHUNK + 1, 3 * 1024 * 1024 + 17, BUFFER, 2 * BUFFER + 5, 5 * BUFFER + MIN_CHUNK] {
             let buf = data(n, 3);
-            assert_eq!(digest_reader(&buf[..], &key()).unwrap(), digest_bytes(&buf, &key()), "n={n}");
+            let whole: Vec<_> = if n <= MIN_CHUNK {
+                vec![n]
+            } else {
+                FastCDC::new(&buf, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK).map(|c| c.length).collect()
+            };
+            let d = digest_bytes(&buf, &key());
+            assert_eq!(d.chunks.iter().map(|c| c.len as usize).collect::<Vec<_>>(), whole, "n={n}");
+            assert_eq!(d.content_hash.0, *blake3::hash(&buf).as_bytes());
+            assert_eq!(digest_reader(&buf[..], n as u64, &key(), true).unwrap(), d, "n={n}");
+        }
+    }
+
+    /// A file that's still growing: the sizes follow what was expected, whatever comes.
+    #[test]
+    fn very_large_files_get_larger_chunks() {
+        let buf = data(40 * 1024 * 1024, 7);
+        for (expected, by) in [(0, 1), (2 << 30, 4), (64 << 30, 16)] {
+            let d = digest_reader(&buf[..], expected, &key(), expected > 0).unwrap();
+            assert_eq!(d.size, buf.len() as u64);
+            assert!(d.chunks.iter().all(|c| c.len as usize <= LARGEST_CHUNK && c.len as usize <= MAX_CHUNK * by));
+            let avg = buf.len() / d.chunks.len();
+            assert!(avg > AVG_CHUNK * by / 2 && avg < AVG_CHUNK * by * 2, "{avg}");
         }
     }
 
@@ -245,6 +277,6 @@ mod tests {
         let p = t.path().join("f");
         let buf = data(1024 * 1024 + 5, 6);
         std::fs::write(&p, &buf).unwrap();
-        assert_eq!(digest_file(&p, &key()).unwrap(), digest_bytes(&buf, &key()));
+        assert_eq!(digest_file(&p, &key(), true).unwrap(), digest_bytes(&buf, &key()));
     }
 }

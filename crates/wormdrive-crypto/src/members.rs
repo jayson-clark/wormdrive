@@ -13,17 +13,18 @@
 //! The root's are pinned by fingerprint ([`RootId`]), so the whole tree is.
 //!
 //! 1. The devices ever added: the tree from the root, ignoring removals.
-//! 2. Removals in a fixed order (the root's first, then by time and signature).
-//!    One counts if its signer was ever a trusted member and isn't removed by one
-//!    that counted before it. So a removed device can't remove the others back,
-//!    unless it's the root (whose removals come first).
-//! 3. The members: the tree again, without removed devices and without entries
-//!    they signed. Whoever removes a device signs new entries for the members it
-//!    had added, so they stay. If the root itself was removed, the device that
-//!    removed it is the new root (it signs an entry adding itself, and entries for
-//!    everyone else).
+//! 2. Every removal signed by one that was trusted counts, always. Nothing the signer
+//!    controls (a time, an order) can undo another, so a removed device can't get back
+//!    in. The price: two devices that remove each other are both out, and whoever holds
+//!    a stolen device's keys can take others out too. Those have to pair again.
+//! 3. The members: the tree again, without removed devices and without entries they
+//!    signed. Whoever removes a device signs new entries for the members it had added,
+//!    so they stay. If the root itself was removed, the device that removed it is the
+//!    new root (it signs an entry adding itself, and entries for everyone else). If
+//!    several did, they're all roots, provided they vouch for each other. To remove a
+//!    device that became the root this way, remove the first root again too.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use wormdrive_core::wire::Role;
 use wormdrive_core::{DeviceId, DeviceKeys, FolderId, Identity, MemberEntry, Removal, RootId, ShortId};
@@ -35,6 +36,8 @@ const MEMBER_SIG: &[u8] = b"wormdrive/v1/member";
 const REMOVAL_SIG: &[u8] = b"wormdrive/v1/removal";
 /// Correctly signed entries kept while their signer isn't known to be a member.
 const MAX_ORPHANS: usize = 1024;
+/// Longest device name, in bytes.
+const MAX_NAME: usize = 255;
 
 fn signed_bytes(e: &MemberEntry) -> Vec<u8> {
     let unsigned = MemberEntry { signature: Vec::new(), ..e.clone() };
@@ -63,7 +66,7 @@ pub fn sign_member(
         folder,
         device: device.device,
         keys: device.keys.clone(),
-        name: name.to_string(),
+        name: name[..name.floor_char_boundary(MAX_NAME)].to_string(),
         role,
         added_by: signer.id(),
         at_ns,
@@ -109,8 +112,8 @@ pub struct Membership {
     orphans: Vec<MemberEntry>,
     /// Computed: the members, one entry per device.
     members: BTreeMap<DeviceId, MemberEntry>,
-    /// Computed: removed devices, with the removal that counted.
-    removed: BTreeMap<DeviceId, Removal>,
+    /// Computed: removed devices, with their removals.
+    removed: BTreeMap<DeviceId, Vec<Removal>>,
 }
 
 impl Membership {
@@ -139,7 +142,11 @@ impl Membership {
     pub fn add(&mut self, entries: impl IntoIterator<Item = MemberEntry>) -> Vec<MemberEntry> {
         let mut fresh = Vec::new();
         for e in entries {
-            if e.folder != self.folder || self.known.contains_key(&e.signature) || !pq::well_formed(&e.keys) {
+            if e.folder != self.folder
+                || self.known.contains_key(&e.signature)
+                || !pq::well_formed(&e.keys)
+                || e.name.len() > MAX_NAME
+            {
                 continue;
             }
             // The rest of the signature is checked once the signer's keys are known.
@@ -209,7 +216,7 @@ impl Membership {
 
     /// The devices ever added, removals ignored.
     fn ever(&self) -> BTreeMap<DeviceId, MemberEntry> {
-        tree(self.root.device, self.known.values(), &HashSet::new())
+        tree(&[self.root.device], self.known.values(), &HashSet::new())
     }
 
     /// The root adding itself, with the keys pinned for it.
@@ -227,25 +234,35 @@ impl Membership {
 
     fn recompute(&mut self) {
         let ever = self.ever();
-        let mut order: Vec<&Removal> = self.removals.values().collect();
-        order.sort_by(|a, b| {
-            (a.by != self.root.device, a.at_ns, &a.signature).cmp(&(b.by != self.root.device, b.at_ns, &b.signature))
-        });
-        let mut removed: BTreeMap<DeviceId, Removal> = BTreeMap::new();
-        for r in order {
-            if r.device == r.by
-                || removed.contains_key(&r.by)
-                || removed.contains_key(&r.device)
-                || !ever.get(&r.by).is_some_and(|m| m.role == Role::Trusted)
-            {
-                continue;
+        let mut removed: BTreeMap<DeviceId, Vec<Removal>> = BTreeMap::new();
+        for r in self.removals.values() {
+            if r.device != r.by && ever.get(&r.by).is_some_and(|m| m.role == Role::Trusted) {
+                removed.entry(r.device).or_default().push(r.clone());
             }
-            removed.insert(r.device, r.clone());
         }
         let out: HashSet<DeviceId> = removed.keys().copied().collect();
-        let root = removed.get(&self.root.device).map(|r| r.by).unwrap_or(self.root.device);
-        self.members = tree(root, self.known.values(), &out);
+        let roots = match removed.get(&self.root.device) {
+            None => vec![self.root.device],
+            Some(by) => self.new_roots(by, &out),
+        };
+        self.members = tree(&roots, self.known.values(), &out);
         self.removed = removed;
+    }
+
+    /// The root was removed: those who did it take its place, if they still stand
+    /// without what removed devices vouched for, and all the others who did it (even
+    /// those removed since) vouched for them. A device the old root slips in and has
+    /// "remove" it can't get that.
+    fn new_roots(&self, removals: &[Removal], out: &HashSet<DeviceId>) -> Vec<DeviceId> {
+        let mut others = out.clone();
+        others.remove(&self.root.device);
+        let standing = tree(&[self.root.device], self.known.values(), &others);
+        let by: BTreeSet<DeviceId> = removals.iter().map(|r| r.by).collect();
+        let vouches = |a: &DeviceId, b: &DeviceId| {
+            self.known.values().any(|e| e.added_by == *a && e.device == *b && e.role == Role::Trusted)
+        };
+        let stands = |d: &DeviceId| !out.contains(d) && standing.get(d).is_some_and(|m| m.role == Role::Trusted);
+        by.iter().filter(|d| stands(d) && by.iter().all(|o| o == *d || vouches(o, d))).copied().collect()
     }
 
     pub fn get(&self, device: &DeviceId) -> Option<&MemberEntry> {
@@ -260,9 +277,16 @@ impl Membership {
         self.role(device) == Some(Role::Trusted)
     }
 
-    /// The removal that took `device` out, if it was removed.
+    /// A device's name: from its membership, or (once removed) what it was called.
+    pub fn name(&self, device: &DeviceId) -> Option<String> {
+        let known = || self.known.values().filter(|e| e.device == *device).min_by_key(|e| (e.at_ns, &e.signature));
+        self.get(device).or_else(known).map(|e| e.name.clone())
+    }
+
+    /// A removal of `device`, if it was removed: a current member's, if there's one.
     pub fn removed(&self, device: &DeviceId) -> Option<&Removal> {
-        self.removed.get(device)
+        let r = self.removed.get(device)?;
+        r.iter().find(|r| self.members.contains_key(&r.by)).or(r.first())
     }
 
     /// Removed devices.
@@ -276,10 +300,11 @@ impl Membership {
         if self.is_trusted(origin) {
             return true;
         }
-        match self.removed.get(origin) {
-            Some(r) => r.keep.iter().any(|(s, k)| *s == replica && seq <= *k),
-            None => false,
-        }
+        let Some(removals) = self.removed.get(origin) else { return false };
+        let keeps = |r: &Removal| r.keep.iter().any(|(s, k)| *s == replica && seq <= *k);
+        // Members decide; with none of them left, all removals have to agree.
+        let mut theirs = removals.iter().filter(|r| self.members.contains_key(&r.by)).peekable();
+        if theirs.peek().is_some() { theirs.any(keeps) } else { removals.iter().all(keeps) }
     }
 
     /// The members, one entry per device, in device order.
@@ -305,11 +330,11 @@ impl Membership {
     }
 }
 
-/// The members reachable from the root through entries whose signer is a trusted
+/// The members reachable from the roots through entries whose signer is a trusted
 /// member, leaving out `removed` devices and what they signed. One entry per
 /// device: the earliest, then the smallest signature (so names agree everywhere).
 fn tree<'a>(
-    root: DeviceId,
+    roots: &[DeviceId],
     entries: impl Iterator<Item = &'a MemberEntry> + Clone,
     removed: &HashSet<DeviceId>,
 ) -> BTreeMap<DeviceId, MemberEntry> {
@@ -320,7 +345,7 @@ fn tree<'a>(
             if removed.contains(&e.device) || removed.contains(&e.added_by) {
                 continue;
             }
-            let ok = if e.device == root && e.added_by == root {
+            let ok = if e.device == e.added_by && roots.contains(&e.device) {
                 e.role == Role::Trusted
             } else {
                 members.get(&e.added_by).is_some_and(|m| m.role == Role::Trusted)
@@ -443,15 +468,13 @@ mod tests {
         assert!(m.accepts_entry(&b.id(), ShortId(7), 10));
         assert!(!m.accepts_entry(&b.id(), ShortId(7), 11));
         assert!(!m.accepts_entry(&b.id(), ShortId(8), 1));
-        // b can't add anyone back, or remove a.
+        // b can't add anyone back.
         assert_eq!(
             m.add([sign_member(&b, F, &d.identity(), "d", Role::Trusted, 20)]).len(),
             1,
             "stored (b was a member)"
         );
         assert!(!m.is_trusted(&d.id()));
-        m.add_removals([sign_removal(&b, F, a.id(), vec![], 5)]);
-        assert!(m.is_trusted(&a.id()));
         // Another device, in another order, ends up the same.
         let mut m2 = Membership::new(F, a.root_id());
         m2.add_removals([rm.clone()]);
@@ -484,18 +507,74 @@ mod tests {
         assert!(!m.is_trusted(&a.id()));
     }
 
-    /// Two devices remove each other: the root's removal wins whatever the times.
+    /// A stolen device that was removed can't come back, whatever it signs and backdates.
     #[test]
-    fn root_removals_come_first() {
-        let (a, b) = (DeviceKey::generate(), DeviceKey::generate());
-        let mut m = Membership::new(F, a.root_id());
-        m.add([
-            sign_member(&a, F, &a.identity(), "a", Role::Trusted, 1),
-            sign_member(&a, F, &b.identity(), "b", Role::Trusted, 2),
-        ]);
-        m.add_removals([sign_removal(&b, F, a.id(), vec![], 1), sign_removal(&a, F, b.id(), vec![], 100)]);
-        assert!(m.is_trusted(&a.id()));
-        assert!(!m.is_trusted(&b.id()));
+    fn a_removed_device_stays_out() {
+        let (a, b, c, b2) =
+            (DeviceKey::generate(), DeviceKey::generate(), DeviceKey::generate(), DeviceKey::generate());
+        for root in [&a, &b] {
+            let other = if root.id() == a.id() { &b } else { &a };
+            let mut m = Membership::new(F, root.root_id());
+            m.add([
+                sign_member(root, F, &root.identity(), "root", Role::Trusted, 1),
+                sign_member(root, F, &other.identity(), "other", Role::Trusted, 2),
+                sign_member(root, F, &c.identity(), "c", Role::Trusted, 3),
+            ]);
+            m.add_removals([sign_removal(&a, F, b.id(), vec![], 100)]);
+            let resign = |d: &DeviceKey| sign_member(&a, F, &d.identity(), "d", Role::Trusted, 100);
+            m.add([resign(&a), resign(&c)]);
+            assert!(m.is_trusted(&a.id()) && m.is_trusted(&c.id()) && !m.is_trusted(&b.id()));
+            // It adds a device of its own, which removes others.
+            m.add([
+                sign_member(&b, F, &b2.identity(), "b2", Role::Trusted, 0),
+                sign_member(&b2, F, &b2.identity(), "b2", Role::Trusted, 0),
+            ]);
+            m.add_removals([sign_removal(&b2, F, b.id(), vec![(ShortId(1), 99)], 0)]);
+            assert!(!m.accepts_entry(&b.id(), ShortId(1), 1));
+            m.add_removals([sign_removal(&b, F, a.id(), vec![], 0)]);
+            m.add_removals([sign_removal(&b2, F, a.id(), vec![], 0)]);
+            for d in [&a, &b, &b2] {
+                assert!(!m.is_trusted(&d.id()), "both are out, and what b added");
+            }
+        }
+    }
+
+    /// The root is removed, and later the device that took its place.
+    #[test]
+    fn the_next_root_can_be_removed() {
+        let (r, a, b) = (DeviceKey::generate(), DeviceKey::generate(), DeviceKey::generate());
+        let mut m = Membership::new(F, r.root_id());
+        m.add([&r, &a, &b].map(|d| sign_member(&r, F, &d.identity(), "d", Role::Trusted, 1)));
+        m.add_removals([sign_removal(&a, F, r.id(), vec![], 5)]);
+        m.add([&a, &b].map(|d| sign_member(&a, F, &d.identity(), "d", Role::Trusted, 5)));
+        assert_eq!(m.len(), 2);
+        m.add_removals([sign_removal(&b, F, a.id(), vec![], 6), sign_removal(&b, F, r.id(), vec![], 6)]);
+        m.add([sign_member(&b, F, &b.identity(), "b", Role::Trusted, 6)]);
+        assert!(m.is_trusted(&b.id()) && m.len() == 1);
+    }
+
+    /// Two devices remove the root before hearing from each other: everyone else stays.
+    /// A device the old root adds and has "remove" it can't take over.
+    #[test]
+    fn several_remove_the_root() {
+        let (r, a, b, c, r2) = (
+            DeviceKey::generate(),
+            DeviceKey::generate(),
+            DeviceKey::generate(),
+            DeviceKey::generate(),
+            DeviceKey::generate(),
+        );
+        let mut m = Membership::new(F, r.root_id());
+        m.add([&r, &a, &b, &c].map(|d| sign_member(&r, F, &d.identity(), "d", Role::Trusted, 1)));
+        for by in [&a, &b] {
+            m.add_removals([sign_removal(by, F, r.id(), vec![], 5)]);
+            m.add([&a, &b, &c].map(|d| sign_member(by, F, &d.identity(), "d", Role::Trusted, 5)));
+        }
+        assert_eq!(m.len(), 3);
+        m.add([&r2, &a].map(|d| sign_member(&r, F, &d.identity(), "d", Role::Trusted, 0)));
+        m.add([&r2].map(|d| sign_member(&r2, F, &d.identity(), "d", Role::Trusted, 0)));
+        m.add_removals([sign_removal(&r2, F, r.id(), vec![], 0)]);
+        assert!(!m.is_trusted(&r2.id()));
     }
 
     /// Someone who broke the members' Ed25519 keys still can't add or remove anyone,

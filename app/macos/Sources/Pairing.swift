@@ -2,11 +2,11 @@ import SwiftUI
 
 private struct PageHeader: View {
     let title: String
-    @Binding var page: Panel.Page
+    let back: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
-            Button { page = .main } label: { Image(systemName: "chevron.left") }
+            Button(action: back) { Image(systemName: "chevron.left") }
                 .buttonStyle(.borderless).accessibilityLabel("Back")
             Text(title).font(.headline)
         }
@@ -15,21 +15,61 @@ private struct PageHeader: View {
     }
 }
 
-/// Runs `worm pair` and shows the code it's waiting with.
+/// A code for one new device: `worm pair`, running until it's used, expires or is
+/// cancelled. Not tied to the panel, which closes when you click elsewhere.
+@MainActor @Observable
+final class Pairing {
+    private(set) var command: String?
+    private(set) var result: (ok: Bool, text: String)?
+    @ObservationIgnored private let process = Process()
+
+    /// A line of `worm pair --json`.
+    private struct Event: Decodable {
+        var code: String?
+        var paired: String?
+        var error: String?
+    }
+
+    init() {
+        process.executableURL = Daemon.worm
+        process.arguments = ["pair", "--json"]
+        let out = Pipe()
+        process.standardOutput = out
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch {
+            result = (false, error.localizedDescription)
+            return
+        }
+        Task {
+            for await line in out.lines {
+                guard let e = try? JSONDecoder().decode(Event.self, from: Data(line.utf8)) else { continue }
+                if let c = e.code { command = "worm join \(c)" }
+                if let name = e.paired { result = (true, "Paired with \(name).") }
+                if let why = e.error { result = (false, why) }
+            }
+            if result == nil { result = (false, "Pairing stopped.") }
+        }
+    }
+
+    func cancel() {
+        if process.isRunning { process.terminate() }
+    }
+}
+
 struct PairPage: View {
-    @Binding var page: Panel.Page
-    @State private var command: String?
-    @State private var result: (ok: Bool, text: String)?
+    let pairing: Pairing
+    /// Leaving the page cancels the code.
+    let done: () -> Void
 
     var body: some View {
-        PageHeader(title: "Add a Device", page: $page)
+        PageHeader(title: "Add a Device", back: done)
         VStack(alignment: .leading, spacing: 10) {
-            if let result {
+            if let result = pairing.result {
                 Label(result.text, systemImage: result.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
                     .foregroundStyle(result.ok ? .green : .red)
                     .fixedSize(horizontal: false, vertical: true)
-                Button("Done") { page = .main }
-            } else if let command {
+                Button("Done", action: done)
+            } else if let command = pairing.command {
                 Text("On the other device, run this, or paste it into Wormdrive under Join Another Device:")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Text(command).font(.body.monospaced()).textSelection(.enabled)
@@ -52,35 +92,6 @@ struct PairPage: View {
             }
         }
         .padding(14)
-        // Leaving the page cancels the code.
-        .task { await pair() }
-    }
-
-    private func pair() async {
-        let p = Process()
-        p.executableURL = Daemon.worm
-        p.arguments = ["pair", "--attached"]
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = out
-        do { try p.run() } catch {
-            result = (false, error.localizedDescription)
-            return
-        }
-        await withTaskCancellationHandler {
-            var last = ""
-            for await line in out.lines {
-                let l = line.trimmingCharacters(in: .whitespaces)
-                if l.hasPrefix("worm join ") { command = l }
-                if l.hasPrefix("Paired with ") { result = (true, l) }
-                if l.hasPrefix("worm: ") { last = String(l.dropFirst(6)) }
-            }
-            if result == nil && !Task.isCancelled {
-                result = (false, last.isEmpty ? "Pairing stopped." : last)
-            }
-        } onCancel: {
-            p.terminate()
-        }
     }
 }
 
@@ -91,7 +102,7 @@ struct JoinPage: View {
     @State private var result: (ok: Bool, text: String)?
 
     var body: some View {
-        PageHeader(title: "Join Another Device", page: $page)
+        PageHeader(title: "Join Another Device") { page = .main }
         VStack(alignment: .leading, spacing: 10) {
             Text("On the other device, choose Add Device or run “worm pair”. Then paste what it shows:")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

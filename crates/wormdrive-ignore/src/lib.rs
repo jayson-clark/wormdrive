@@ -12,6 +12,7 @@
 //! walk for a single arbitrary path and explains the verdict.
 
 pub mod builtin;
+mod tracked;
 pub mod tree;
 
 use std::fmt;
@@ -21,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use wormdrive_core::RelPath;
+use wormdrive_core::config::{Config, ConfigError, FolderConfig};
 
 pub use builtin::marker_matches;
 pub use tree::{IgnoreTree, Lookup, RuleImpact, conditional_children, rule_impact};
@@ -36,6 +38,23 @@ pub enum GitMode {
     Sync,
     /// Don't sync `.git` at all.
     Ignore,
+}
+
+/// The rules that apply in a folder (at `root`, its resolved path), as the daemon and
+/// `worm` both use them. Other folders below it are synced separately.
+pub fn folder_config(cfg: &Config, f: &FolderConfig, root: &Path) -> Result<IgnoreConfig, ConfigError> {
+    let others = cfg.folders.iter().filter(|o| !o.blind).filter_map(|o| std::fs::canonicalize(&o.path).ok());
+    let nested_roots =
+        others.filter(|o| *o != root).filter_map(|o| RelPath::from_path(o.strip_prefix(root).ok()?).ok()).collect();
+    let d = IgnoreConfig::default();
+    Ok(IgnoreConfig {
+        git_mode: if f.git_sync()? { GitMode::Sync } else { GitMode::Ignore },
+        nested_roots,
+        rescue: f.ignore.as_ref().is_none_or(|i| i.rescue),
+        use_gitignore: f.ignore.as_ref().is_none_or(|i| i.use_gitignore),
+        folder_rules: f.ignore.as_ref().map(|i| i.rules.clone()).unwrap_or_default(),
+        ..d
+    })
 }
 
 /// Device-local ignore settings for one folder.
@@ -106,6 +125,8 @@ pub enum Source {
     GitExclude,
     GitGlobal,
     Defaults,
+    /// In the repository's index: git rules and defaults don't apply.
+    GitTracked,
     /// No rule matched.
     None,
 }
@@ -125,6 +146,7 @@ impl fmt::Display for Source {
             Source::GitExclude => ".git/info/exclude",
             Source::GitGlobal => "core.excludesFile",
             Source::Defaults => "defaults",
+            Source::GitTracked => "tracked by git",
             Source::None => "no rule",
         })
     }
@@ -231,7 +253,8 @@ struct DirRules {
     rel: RelPath,
     wormignore: Option<Gitignore>,
     gitignore: Option<Gitignore>,
-    /// Set if this directory is a git repo root (contains a `.git` directory).
+    /// Set if this directory is a git repo root (contains a `.git` directory, or the
+    /// `.git` file of a submodule or worktree).
     repo: Option<RepoRules>,
 }
 
@@ -246,6 +269,9 @@ pub struct DirCtx {
     parent: Option<Arc<DirCtx>>,
     /// If this directory is inside (or is) a synced `.git` directory: that `.git` dir.
     git_dir: Option<RelPath>,
+    /// A rule ignores this directory, but git tracks something in it: the rest of it is
+    /// ignored by that rule.
+    only_tracked: Option<Decision>,
 }
 
 impl DirCtx {
@@ -265,6 +291,40 @@ pub struct Warning {
     pub message: String,
 }
 
+/// Add a rule for exactly `rel` to the folder's [`WORMIGNORE`]. Returns the rule, and
+/// whether it's new.
+pub fn add_rule(root: &Path, rel: &RelPath) -> std::io::Result<(String, bool)> {
+    use std::io::{Error, ErrorKind, Write};
+    let mut rule = String::from("/");
+    for c in rel.as_str().chars() {
+        match c {
+            '\n' | '\r' => {
+                return Err(Error::new(ErrorKind::InvalidInput, "a rule can't name a path with a line break"));
+            }
+            '*' | '?' | '[' | ']' | '{' | '}' | '\\' => rule.extend(['\\', c]),
+            c => rule.push(c),
+        }
+    }
+    if rule.ends_with(' ') {
+        rule.insert(rule.len() - 1, '\\');
+    }
+    if rel.to_path(root).symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        rule.push('/');
+    }
+    let file = root.join(WORMIGNORE);
+    let old = match std::fs::read(&file) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+        r => r?,
+    };
+    if old.split(|b| *b == b'\n').any(|l| l.strip_suffix(b"\r").unwrap_or(l) == rule.as_bytes()) {
+        return Ok((rule, false));
+    }
+    let newline = if old.is_empty() || old.ends_with(b"\n") { "" } else { "\n" };
+    let mut f = std::fs::File::options().create(true).append(true).open(&file)?;
+    f.write_all(format!("{newline}{rule}\n").as_bytes())?;
+    Ok((rule, true))
+}
+
 pub struct IgnoreEngine {
     root: PathBuf,
     config: IgnoreConfig,
@@ -276,6 +336,7 @@ pub struct IgnoreEngine {
     git_global: Gitignore,
     defaults: Gitignore,
     conditional: Vec<(Gitignore, &'static builtin::Conditional)>,
+    tracked: tracked::Tracked,
     warnings: Mutex<Vec<Warning>>,
 }
 
@@ -314,6 +375,7 @@ impl IgnoreEngine {
             git_global,
             defaults,
             conditional,
+            tracked: tracked::Tracked::default(),
             warnings,
         }
     }
@@ -333,19 +395,40 @@ impl IgnoreEngine {
 
     /// Context for the folder root.
     pub fn root_ctx(&self, listing: &dyn DirListing) -> Arc<DirCtx> {
-        Arc::new(DirCtx { rules: self.load_dir(RelPath::root(), listing, false), parent: None, git_dir: None })
+        Arc::new(DirCtx {
+            rules: self.load_dir(RelPath::root(), listing, false),
+            parent: None,
+            git_dir: None,
+            only_tracked: None,
+        })
     }
 
     /// Context for directory `rel`, a child of `parent`, whose entries are `listing`.
-    /// Call only for directories that [`decide`](Self::decide) did not ignore.
-    pub fn enter(&self, parent: &Arc<DirCtx>, rel: RelPath, listing: &dyn DirListing) -> Arc<DirCtx> {
+    /// `decision` is what [`decide`](Self::decide) said about it: not ignored (or it's
+    /// only entered to explain the verdict for something in it).
+    pub fn enter(
+        &self,
+        parent: &Arc<DirCtx>,
+        rel: RelPath,
+        listing: &dyn DirListing,
+        decision: &Decision,
+    ) -> Arc<DirCtx> {
         let git_dir = match &parent.git_dir {
             Some(g) => Some(g.clone()),
             None if rel.file_name() == ".git" => Some(rel.clone()),
             None => None,
         };
         let rules = self.load_dir(rel, listing, git_dir.is_some());
-        Arc::new(DirCtx { rules, parent: Some(parent.clone()), git_dir })
+        let only_tracked = match (&rules.repo, decision.source) {
+            (Some(_), _) => None,
+            (None, Source::GitTracked) => {
+                let from_git = decision.rule.as_ref().is_some_and(|r| r.file.is_some());
+                let source = if from_git { Source::GitIgnore } else { Source::Defaults };
+                Some(Decision::ignored(source, decision.rule.clone()))
+            }
+            _ => parent.only_tracked.clone(),
+        };
+        Arc::new(DirCtx { rules, parent: Some(parent.clone()), git_dir, only_tracked })
     }
 
     fn load_dir(&self, rel: RelPath, listing: &dyn DirListing, in_git_dir: bool) -> DirRules {
@@ -362,7 +445,7 @@ impl IgnoreEngine {
         let wormignore = load(WORMIGNORE);
         let use_git = self.config.use_gitignore;
         let gitignore = if use_git { load(GITIGNORE) } else { None };
-        let repo = (listing.entry(".git") == Some(true)).then(|| RepoRules {
+        let repo = listing.entry(".git").is_some().then(|| RepoRules {
             exclude: use_git
                 .then(|| {
                     let f = abs.join(".git").join("info").join("exclude");
@@ -370,6 +453,9 @@ impl IgnoreEngine {
                 })
                 .flatten(),
         });
+        if repo.is_some() {
+            self.tracked.entering(&self.root, &rel);
+        }
         DirRules { rel, wormignore, gitignore, repo }
     }
 
@@ -415,7 +501,13 @@ impl IgnoreEngine {
             return d;
         }
         // 5. Rescue list.
-        if let Some(mut d) = Decision::from_match(self.rescue.matched(path, is_dir), Source::Rescue) {
+        let rescue = match self.rescue.matched(path, is_dir) {
+            // `.env` is a file; a directory of that name is a virtualenv.
+            Match::Whitelist(g) if is_dir && !g.original().ends_with('/') => Match::None,
+            _ if parent.only_tracked.is_some() => Match::None,
+            m => m,
+        };
+        if let Some(mut d) = Decision::from_match(rescue, Source::Rescue) {
             d.rescued = !d.ignored && self.decide_low(parent, rel, path, is_dir, siblings).ignored;
             return d;
         }
@@ -423,8 +515,30 @@ impl IgnoreEngine {
         self.decide_low(parent, rel, path, is_dir, siblings)
     }
 
-    /// Git rules and built-in defaults (sources 6 and 7).
+    /// Git rules and built-in defaults (sources 6 and 7), which don't apply to what git
+    /// tracks.
     fn decide_low(
+        &self,
+        parent: &DirCtx,
+        rel: &RelPath,
+        path: &Path,
+        is_dir: bool,
+        siblings: &dyn DirListing,
+    ) -> Decision {
+        let d = match &parent.only_tracked {
+            Some(d) => d.clone(),
+            None => self.decide_by_rules(parent, rel, path, is_dir, siblings),
+        };
+        if d.ignored
+            && let Some(repo) = parent.chain().find(|c| c.rules.repo.is_some())
+            && self.tracked.contains(&self.root, repo.rel(), rel)
+        {
+            return Decision::synced(Source::GitTracked, d.rule);
+        }
+        d
+    }
+
+    fn decide_by_rules(
         &self,
         parent: &DirCtx,
         rel: &RelPath,
@@ -505,10 +619,10 @@ impl IgnoreEngine {
                 };
             }
             if d.ignored && blocked_by.is_none() {
-                blocked_by = Some((next.clone(), d));
+                blocked_by = Some((next.clone(), d.clone()));
             }
             // Keep descending even past an ignored parent, to explain the path's own rules.
-            ctx = self.enter(&ctx, next.clone(), &FsListing::new(next.to_path(&self.root)));
+            ctx = self.enter(&ctx, next.clone(), &FsListing::new(next.to_path(&self.root)), &d);
             cur = next;
         }
         // The root itself is never ignored.
