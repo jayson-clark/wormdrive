@@ -1,4 +1,4 @@
-//! Version vectors (docs/04-sync-model.md, "Version vectors").
+//! Version vectors (docs/internals/sync-model.md, "Version vectors").
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;

@@ -1,27 +1,53 @@
 import AppKit
 
-/// The worm: a wavy line with a head.
+/// The wormhole: two mouths joined by a throat.
 enum Glyph {
     enum Badge { case none, attention, stopped }
 
-    /// In a 18 × 18 box.
-    private static func worm(in r: NSRect) -> (body: NSBezierPath, head: NSPoint) {
+    /// The outline, for small sizes. In an 18 × 18 box.
+    private static func outline(in r: NSRect) -> NSBezierPath {
         let s = r.width / 18
         func p(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: r.minX + x * s, y: r.minY + y * s) }
         let b = NSBezierPath()
-        b.move(to: p(2.5, 6))
-        b.curve(to: p(8, 9), controlPoint1: p(4.5, 14), controlPoint2: p(6.5, 14))
-        b.curve(to: p(14.5, 11.5), controlPoint1: p(9.5, 3), controlPoint2: p(13, 3))
-        b.lineWidth = 3.2 * s
-        b.lineCapStyle = .round
-        return (b, p(14.5, 11.8))
+        for y in [4.2, 13.8] {
+            b.appendOval(in: NSRect(origin: p(2, y - 2.5), size: NSSize(width: 14 * s, height: 5 * s)))
+        }
+        for side in [-1.0, 1.0] {
+            b.move(to: p(9 + side * 7, 13.8))
+            b.curve(to: p(9 + side * 1.8, 9), controlPoint1: p(9 + side * 6.4, 11.2), controlPoint2: p(9 + side * 1.8, 11))
+            b.curve(to: p(9 + side * 7, 4.2), controlPoint1: p(9 + side * 1.8, 7), controlPoint2: p(9 + side * 6.4, 6.8))
+        }
+        b.lineWidth = 1.5 * s
+        return b
+    }
+
+    /// The surface as a grid of rings and the lines through them, for large sizes.
+    private static func grid(in r: NSRect) -> NSBezierPath {
+        let mouth = r.width * 0.46, throat = 0.26
+        let end = acosh(1 / throat) * throat
+        func radius(_ z: Double) -> CGFloat { throat * cosh(z / throat) * mouth }
+        func point(_ z: Double, _ angle: Double) -> NSPoint {
+            NSPoint(x: r.midX + radius(z) * cos(angle), y: r.midY + z * mouth * 1.1 + radius(z) * 0.33 * sin(angle))
+        }
+        let b = NSBezierPath()
+        for z in [-1, -0.68, 0, 0.68, 1].map({ $0 * end }) {
+            let w = radius(z), h = w * 0.33
+            b.appendOval(in: NSRect(x: r.midX - w, y: point(z, 0).y - h, width: 2 * w, height: 2 * h))
+        }
+        for line in 0..<12 {
+            let angle = (Double(line) + 0.5) * .pi / 6
+            b.move(to: point(-end, angle))
+            for step in 1...60 { b.line(to: point(end * (Double(step) / 30 - 1), angle)) }
+        }
+        b.lineWidth = r.width * 0.02
+        b.lineJoinStyle = .round
+        return b
     }
 
     static func menuBar(badge: Badge) -> NSImage {
         let img = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { r in
-            let (body, _) = worm(in: r)
             NSColor.black.withAlphaComponent(badge == .stopped ? 0.35 : 1).setStroke()
-            body.stroke()
+            outline(in: r).stroke()
             if badge == .attention {
                 let dot = NSRect(x: 11.5, y: 0.5, width: 6, height: 6)
                 NSGraphicsContext.current?.compositingOperation = .clear
@@ -36,7 +62,7 @@ enum Glyph {
         return img
     }
 
-    /// The app icon, for `scripts/install.sh`.
+    /// The app icon, for `scripts/build.sh`.
     static func appIcon(_ px: Int) -> Data? {
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px, bitsPerSample: 8, samplesPerPixel: 4,
@@ -48,14 +74,19 @@ enum Glyph {
         let size = CGFloat(px)
         let tile = NSRect(x: 0, y: 0, width: size, height: size).insetBy(dx: size * 0.098, dy: size * 0.098)
         let shape = NSBezierPath(roundedRect: tile, xRadius: tile.width * 0.225, yRadius: tile.width * 0.225)
-        NSGradient(starting: NSColor(red: 0.16, green: 0.42, blue: 0.35, alpha: 1),
-                   ending: NSColor(red: 0.07, green: 0.22, blue: 0.20, alpha: 1))?.draw(in: shape, angle: -90)
-        let (body, head) = worm(in: tile.insetBy(dx: tile.width * 0.14, dy: tile.width * 0.14))
-        NSColor(red: 0.98, green: 0.71, blue: 0.62, alpha: 1).setStroke()
-        body.stroke()
-        let eye = tile.width * 0.045
-        NSColor(red: 0.07, green: 0.22, blue: 0.20, alpha: 1).setFill()
-        NSBezierPath(ovalIn: NSRect(x: head.x - eye / 2, y: head.y - eye / 2, width: eye, height: eye)).fill()
+        NSGradient(starting: NSColor(red: 0.10, green: 0.16, blue: 0.28, alpha: 1),
+                   ending: NSColor(red: 0.02, green: 0.03, blue: 0.08, alpha: 1))?.draw(in: shape, angle: -90)
+        let box = tile.insetBy(dx: tile.width * 0.1, dy: tile.width * 0.1)
+        let lines = px < 128 ? outline(in: box) : grid(in: box)
+        // Clip to the lines, so one gradient runs from mouth to mouth.
+        let cg = NSGraphicsContext.current!.cgContext
+        cg.addPath(lines.cgPath)
+        cg.setLineWidth(lines.lineWidth)
+        cg.setLineJoin(.round)
+        cg.replacePathWithStrokedPath()
+        cg.clip()
+        NSGradient(starting: NSColor(red: 0.45, green: 0.92, blue: 0.88, alpha: 1),
+                   ending: NSColor(red: 1.00, green: 0.62, blue: 0.45, alpha: 1))?.draw(in: box, angle: -90)
         return rep.representation(using: .png, properties: [:])
     }
 }

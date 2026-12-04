@@ -1,21 +1,21 @@
-//! The network layer (docs/05-networking.md): an iroh endpoint, one QUIC connection
+//! The network layer (docs/internals/networking.md): an iroh endpoint, one QUIC connection
 //! per peer, the control stream, chunk request streams, and RTT / clock-offset probes.
 //!
 //! The rest of wormdrive sees peers as [`DeviceId`]s and [`NetEvent`]s. iroh's API is
 //! wrapped here, so its changes stay in one crate.
 //!
 //! Who may connect, and for which folders, comes from [`Access`]: each folder's
-//! membership list as the folder threads know it (docs/05, "Authorization"). TLS
+//! membership list as the folder threads know it (docs/internals/networking.md, "Authorization"). TLS
 //! already proved the remote's device id; a device that isn't a member of any of our
 //! folders is disconnected, and folder messages and chunk requests count only for
 //! folders where the peer is a member.
 //!
-//! How the endpoint reaches the world depends on the [`NetMode`] (docs/05,
+//! How the endpoint reaches the world depends on the [`NetMode`] (docs/internals/networking.md,
 //! "Tailnet-only mode"): iroh's discovery and relays (or self-hosted ones), LAN
 //! only, or the tailnet only. Each side's `Hello` also carries addresses it can be
 //! dialed at (tailnet, LAN), which the daemon keeps as dial hints.
 //!
-//! Blind peers (docs/05, "Blind peers") get no plaintext: chunk requests from them
+//! Blind peers (docs/internals/networking.md, "Blind peers") get no plaintext: chunk requests from them
 //! are answered from the sealed store only, and they accept sealed chunks pushed by
 //! trusted members ([`Net::put_chunks`]).
 
@@ -47,7 +47,7 @@ pub use access::Access;
 use dial::{dial_loop, watch_network};
 use session::{describe_path, route, run_session};
 
-/// Default UDP listen port (docs/05, "Fixed listen port").
+/// Default UDP listen port (docs/internals/networking.md, "Fixed listen port").
 pub const DEFAULT_PORT: u16 = 7464;
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -85,7 +85,7 @@ pub enum NetError {
 pub struct PeerConfig {
     pub id: DeviceId,
     pub name: String,
-    /// Extra `host:port` addresses to try (docs/05, "Static peer addresses").
+    /// Extra `host:port` addresses to try (docs/internals/networking.md, "Static peer addresses").
     pub addrs: Vec<String>,
 }
 
@@ -149,7 +149,7 @@ pub enum NetEvent {
     },
 }
 
-/// Serves chunks: plaintext from the local working tree (docs/03, "The local
+/// Serves chunks: plaintext from the local working tree (docs/internals/change-detection.md, "The local
 /// index") on trusted devices, sealed ones from the pack store on blind peers.
 pub trait ChunkSource: Send + Sync + 'static {
     /// The chunk's plaintext, verified against its id, or None.

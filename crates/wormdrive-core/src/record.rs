@@ -1,4 +1,4 @@
-//! Records and envelopes (docs/04-sync-model.md, "Records").
+//! Records and envelopes (docs/internals/sync-model.md, "Records").
 
 use std::cmp::Ordering;
 
@@ -31,12 +31,12 @@ pub struct Record {
     pub author: ShortId,
     /// When the author committed the change (wall clock, ns), for latency stats.
     pub committed_ns: i64,
-    /// Records that belong to one burst share a batch id (docs/04, "Batches").
+    /// Records that belong to one burst share a batch id (docs/internals/sync-model.md, "Batches").
     pub batch: Option<u64>,
     /// Set on the last record of a batch (so a receiver knows it has all of it), to
     /// the author's frontier when it wrote the batch: everything the batch may
     /// depend on. A `.git` batch is applied only once the receiver holds all of that
-    /// too (docs/07, "Applying changes").
+    /// too (docs/internals/git.md, "Applying changes").
     pub batch_end: Option<crate::wire::Frontier>,
 }
 
@@ -56,7 +56,7 @@ impl Record {
     }
 
     /// Deterministic order for picking the winner of a conflict
-    /// (docs/04-sync-model.md, "Conflicts"): anything beats a deletion (the edit
+    /// (docs/internals/sync-model.md, "Conflicts"): anything beats a deletion (the edit
     /// wins), a directory beats a file (its children depend on it), then the later
     /// mtime, then the larger author, then the content itself. Every input is part
     /// of the record, so every device picks the same winner.
@@ -87,7 +87,7 @@ impl Record {
     }
 }
 
-/// A record as it travels and is stored (docs/04, "Records"; docs/06, "Record
+/// A record as it travels and is stored (docs/internals/sync-model.md, "Records"; docs/internals/security.md, "Record
 /// envelope"): the record encrypted with the folder's record key for `epoch`, signed
 /// by `origin`. `wormdrive-crypto` seals and opens them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,13 +101,13 @@ pub struct Envelope {
     pub replica: crate::ShortId,
     /// Per-replica, strictly increasing from 1.
     pub seq: u64,
-    /// Which folder key encrypted it (docs/06, "Revocation and key rotation").
+    /// Which folder key encrypted it (docs/internals/security.md, "Revocation and key rotation").
     pub epoch: u32,
     /// `nonce || XChaCha20-Poly1305(record key, padded record)`.
     pub payload: Vec<u8>,
     /// Ed25519 by `origin` over all of the above (the payload by its hash).
     pub signature: Vec<u8>,
-    /// Superseded, so the payload was dropped (docs/04, "Log compaction").
+    /// Superseded, so the payload was dropped (docs/internals/sync-model.md, "Log compaction").
     pub dropped: Option<Dropped>,
 }
 
@@ -136,7 +136,7 @@ impl Envelope {
     }
 }
 
-/// One entry of a folder's membership list (docs/06, "Membership"): `device` is a
+/// One entry of a folder's membership list (docs/internals/security.md, "Membership"): `device` is a
 /// member with `role`, added by `added_by`, who signs the entry. The folder's first
 /// entry is its creator adding itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,7 +270,7 @@ mod tests {
     }
 }
 
-/// `by` removes `device` from the folder (docs/06, "Revocation and key rotation").
+/// `by` removes `device` from the folder (docs/internals/security.md, "Revocation and key rotation").
 /// Entries `device` signed stop counting; of its log, only what `keep` covers (per
 /// replica, up to that seq) is still accepted, since it may keep the old keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,7 +293,7 @@ impl Removal {
     }
 }
 
-/// The folder key of `epoch`, wrapped to `to` by `by` (docs/06, "Revocation and key
+/// The folder key of `epoch`, wrapped to `to` by `by` (docs/internals/security.md, "Revocation and key
 /// rotation"): X25519 between `ephemeral` and `to`'s device key combined with
 /// ML-KEM-1024 to its KEM key, then XChaCha20-Poly1305. Signed by `by`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

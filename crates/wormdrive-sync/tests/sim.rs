@@ -63,7 +63,7 @@ fn losing_refs_by_one_device_are_kept_apart() {
 }
 
 /// Directories named `.git`: published a batch at a time, applied a repository
-/// at a time, with conflict refs instead of conflict copies (docs/07).
+/// at a time, with conflict refs instead of conflict copies (docs/internals/git.md).
 #[test]
 fn repositories_converge() {
     let (mut dropped, mut forgotten) = (0, 0);

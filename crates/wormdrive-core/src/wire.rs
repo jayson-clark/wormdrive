@@ -1,4 +1,4 @@
-//! Wire protocol messages (docs/05-networking.md, "Wire protocol").
+//! Wire protocol messages (docs/internals/networking.md, "Wire protocol").
 //!
 //! Every message is `postcard`-encoded behind a 4-byte little-endian length prefix.
 //! The transport (`wormdrive-net`) frames them; the sync engine produces and consumes
@@ -20,7 +20,7 @@ pub const ALPN: &[u8] = b"wormdrive/1";
 pub const PROTOCOL: u16 = 8;
 
 /// Files up to this size travel inline with the change that announces them
-/// (docs/05, "Small-change fast path").
+/// (docs/internals/networking.md, "Small-change fast path").
 pub const INLINE_MAX: u64 = 8 * 1024;
 
 /// Largest frame either side accepts.
@@ -72,7 +72,7 @@ pub enum Control {
         remote_ns: i64,
     },
     /// Each side's first message: its post-quantum keys, and its signature over this
-    /// TLS session (docs/06, "Connections"). `Hello` follows once it checks out.
+    /// TLS session (docs/internals/security.md, "Connections"). `Hello` follows once it checks out.
     Auth {
         keys: DeviceKeys,
         signature: Vec<u8>,
@@ -102,16 +102,16 @@ pub enum FolderMsg {
     /// Content of small files, sent just before the `Entries` that reference it, so
     /// the receiver needn't ask for it (trusted peers only).
     Inline(Vec<(ChunkId, Vec<u8>)>),
-    /// The folder's membership list, or entries new to it (docs/06, "Membership").
+    /// The folder's membership list, or entries new to it (docs/internals/security.md, "Membership").
     /// Sent at connect, before `Frontier`, and whenever a member is added.
     Members(Vec<MemberEntry>),
     /// Devices removed from the folder (sent with `Members`, and when one is added).
     Removals(Vec<Removal>),
-    /// Folder keys of new epochs, each wrapped to one trusted member (docs/06,
+    /// Folder keys of new epochs, each wrapped to one trusted member (docs/internals/security.md,
     /// "Revocation and key rotation"). Everyone stores and forwards them, blind
     /// peers included, so a device that was offline still gets its key.
     Keys(Vec<KeyGrant>),
-    /// Trusted → blind: one part of the chunks the folder still needs (docs/05,
+    /// Trusted → blind: one part of the chunks the folder still needs (docs/internals/networking.md,
     /// "Garbage collection on blind peers").
     LiveSet(LiveSet),
     /// Blind → trusted: the live set's chunks it doesn't hold. The trusted device

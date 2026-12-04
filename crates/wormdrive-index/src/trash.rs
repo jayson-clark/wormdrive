@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// A version of a file kept in the folder's trash (docs/04, "Trash and version
+/// A version of a file kept in the folder's trash (docs/internals/sync-model.md, "Trash and version
 /// history").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrashEntry {
@@ -30,7 +30,7 @@ pub(super) fn read_trash(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrashEntry> 
 
 pub(super) const TRASH_COLUMNS: &str = "trash_path, path, at_ns, kind, size, content_hash";
 
-/// A directory the big-directory guard holds back (docs/02, "Big-directory guard").
+/// A directory the big-directory guard holds back (docs/guide/ignoring-files.md, "Big-directory guard").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Held {
     pub path: String,
@@ -84,7 +84,7 @@ impl Index {
     }
 
     /// Paths whose remote records wait because a name differing only in case is in
-    /// the way on this filesystem (docs/04, "Case collisions").
+    /// the way on this filesystem (docs/internals/sync-model.md, "Case collisions").
     pub fn collisions(&self) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare_cached("SELECT path FROM collisions ORDER BY path")?;
         Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)

@@ -1,4 +1,4 @@
-//! Device keys, folder keys, and what's derived from them (docs/06, "Keys" and
+//! Device keys, folder keys, and what's derived from them (docs/internals/security.md, "Keys" and
 //! "Constructions").
 
 use std::collections::BTreeMap;
@@ -17,7 +17,7 @@ use crate::{CryptoError, random};
 const ENVELOPE_SIG: &[u8] = b"wormdrive/v2/envelope";
 const NONCE: usize = 24;
 const TAG: usize = 16;
-/// Record plaintext is padded to a multiple of this (docs/06, "Padding").
+/// Record plaintext is padded to a multiple of this (docs/internals/security.md, "Padding").
 pub const PAD: usize = 256;
 
 /// A device's identity key: Ed25519, whose public half is the [`DeviceId`] and the
@@ -61,7 +61,7 @@ impl DeviceKey {
     }
 
     /// Ed25519 only: log entries. Those are also encrypted under the folder key,
-    /// which keeps anyone without it from forging one (docs/06).
+    /// which keeps anyone without it from forging one (docs/internals/security.md).
     pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
         self.ed.sign(msg).to_bytes()
     }
@@ -144,7 +144,7 @@ impl FolderKey {
         &self.0
     }
 
-    /// HKDF-SHA256(FK, info) (docs/06, "Keys").
+    /// HKDF-SHA256(FK, info) (docs/internals/security.md, "Keys").
     fn derive(&self, info: &str) -> Zeroizing<[u8; 32]> {
         let hk = hkdf::Hkdf::<sha2::Sha256>::new(None, &self.0);
         let mut out = Zeroizing::new([0u8; 32]);
@@ -266,7 +266,7 @@ impl FolderKeys {
         (e, &self.epochs[&e][0])
     }
 
-    /// Encrypt and sign a record of ours (docs/06, "Record envelope").
+    /// Encrypt and sign a record of ours (docs/internals/security.md, "Record envelope").
     pub fn seal_record(&self, signer: &DeviceKey, replica: ShortId, seq: u64, record: &Record) -> Envelope {
         let (epoch, keys) = self.writing();
         let origin = signer.id();
@@ -323,7 +323,7 @@ impl FolderKeys {
         Record::from_bytes(body).map_err(|_| CryptoError::Malformed)
     }
 
-    /// Seal a chunk for a blind peer (docs/06, "Sealed chunk").
+    /// Seal a chunk for a blind peer (docs/internals/security.md, "Sealed chunk").
     pub fn seal_chunk(&self, id: &ChunkId, plain: &[u8]) -> Vec<u8> {
         let (epoch, keys) = self.writing();
         let mut out = epoch.to_le_bytes().to_vec();

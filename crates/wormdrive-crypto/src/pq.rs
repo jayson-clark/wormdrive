@@ -1,4 +1,4 @@
-//! Post-quantum keys (docs/06, "Post-quantum cryptography"): ML-DSA-87 signatures and
+//! Post-quantum keys (docs/internals/security.md, "Post-quantum cryptography"): ML-DSA-87 signatures and
 //! ML-KEM-1024 key encapsulation, both from AWS-LC, always used together with their
 //! elliptic-curve counterparts: breaking one of the two isn't enough.
 //!

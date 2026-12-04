@@ -1,4 +1,4 @@
-//! Repositories inside a synced folder (docs/07-git.md).
+//! Repositories inside a synced folder (docs/internals/git.md).
 //!
 //! **Publishing.** Changes under a `.git` directory are scanned as they happen but
 //! not published with everything else. Each event under a repository's `.git`
@@ -641,7 +641,7 @@ impl FolderActor {
         (0..60_000_000_000).contains(&lat).then(|| lat as f64 / 1e6)
     }
 
-    /// The notice for a ref whose losing value was kept (docs/07, "Conflicts").
+    /// The notice for a ref whose losing value was kept (docs/internals/git.md, "Conflicts").
     fn log_kept(&self, gd: &str, lost: &str, at: &str) {
         let short = |p: &str| p.split_once("/refs/").map(|(_, r)| r.to_string()).unwrap_or_else(|| p.to_string());
         let (lost, at) = (short(lost), short(at));

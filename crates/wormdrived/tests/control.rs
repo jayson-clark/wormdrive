@@ -1,4 +1,4 @@
-//! The control socket (docs/09-app-and-service.md), through the real `worm` and
+//! The control socket (docs/internals/service.md), through the real `worm` and
 //! `wormdrived` binaries: what the menu bar app relies on.
 
 mod common;
@@ -48,6 +48,12 @@ fn reload_alerts_and_stop() {
     wait_for("the conflict", T, &[&d], || status(&d).alerts.iter().any(|a| a.kind == "conflict"));
     assert!(status(&d).folders[0].recent.iter().any(|r| r.path.starts_with("b.txt") && r.from.is_none()));
 
+    // The watcher sees it too, across the reload. (Before stopping: it takes a moment to
+    // connect again.)
+    let lines = BufReader::new(watch.stdout.take().unwrap()).lines().map_while(Result::ok);
+    let mut seen = lines.map(|l| serde_json::from_str::<Status>(&l).unwrap());
+    assert!(seen.any(|s| !s.alerts.is_empty()));
+
     // `worm stop` ends it for good: exit status 0 tells launchd and systemd so. (The
     // request itself: `worm stop` would also look for a service.)
     let socket = d.home.join("data/control.sock");
@@ -55,20 +61,10 @@ fn reload_alerts_and_stop() {
     std::io::Write::write_all(&mut s, b"{\"cmd\":\"stop\"}\n").unwrap();
     assert!(wait_exit(&mut d.daemon.take().unwrap(), T).success());
 
-    // The watcher saw it all, across the reload, and then the end.
-    let lines = BufReader::new(watch.stdout.take().unwrap()).lines();
-    let mut seen = (false, false);
-    for l in lines.map_while(Result::ok) {
-        let st: Status = serde_json::from_str(&l).unwrap();
-        seen.0 |= !st.alerts.is_empty();
-        if seen.0 && !st.running {
-            seen.1 = true;
-            break;
-        }
-    }
+    // And the watcher sees the end.
+    assert!(seen.any(|s| !s.running));
     let _ = watch.kill();
     let _ = watch.wait();
-    assert_eq!(seen, (true, true));
 }
 
 #[test]

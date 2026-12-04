@@ -1,6 +1,6 @@
 //! Scanning: compare what's on disk against the index by stat, hash + chunk what
 //! changed, and commit everything in one transaction
-//! (docs/03-change-detection.md, "Scanning a dirty path").
+//! (docs/internals/change-detection.md, "Scanning a dirty path").
 //!
 //! - [`Scanner`] scans a whole folder (startup, CLI).
 //! - [`LiveScanner`] scans the dirty paths and subtrees of one settled batch from

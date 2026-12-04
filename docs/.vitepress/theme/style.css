@@ -1,0 +1,16 @@
+/* The app icon's colors: teal to orange. */
+:root {
+  --vp-c-brand-1: #0f766e;
+  --vp-c-brand-2: #0d655e;
+  --vp-c-brand-3: #0f766e;
+  --vp-c-brand-soft: rgba(45, 180, 165, 0.14);
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(120deg, #14a294 20%, #e8834f);
+}
+
+.dark {
+  --vp-c-brand-1: #7fe3d6;
+  --vp-c-brand-2: #5fcfc0;
+  --vp-c-brand-3: #0f766e;
+  --vp-home-hero-name-background: linear-gradient(120deg, #7fe3d6 20%, #f5a27a);
+}

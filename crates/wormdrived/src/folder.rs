@@ -12,12 +12,12 @@
 //!    clone, fetcher) ◀───────────────────────────────┘
 //! ```
 //!
-//! Content for a file being applied comes from, in order (docs/04, "Chunks"):
+//! Content for a file being applied comes from, in order (docs/internals/sync-model.md, "Chunks"):
 //! a whole local copy with the same content hash (cloned), chunks sent inline with
 //! the change, chunks found in local files or in trash, and finally the
 //! [`Fetcher`], which spreads the rest over the connected peers.
 //!
-//! Blind peers (docs/05, "Blind peers") get no plaintext. After publishing, the
+//! Blind peers (docs/internals/networking.md, "Blind peers") get no plaintext. After publishing, the
 //! folder pushes the new content to every connected blind peer, sealed; at connect
 //! and now and then it sends each one a signed live set, and pushes whatever the
 //! blind peer says it's missing.
@@ -197,7 +197,7 @@ pub struct FolderActor {
     /// Fetched bytes counted before this run (the fetcher counts this run's).
     fetched_base: u64,
     book: Arc<PeerBook>,
-    /// Repositories (docs/07-git.md).
+    /// Repositories (docs/internals/git.md).
     git: git::GitState,
     hub: Arc<Hub>,
     status: FolderStatus,

@@ -1,4 +1,4 @@
-//! Settling (docs/03-change-detection.md, "Settling"): turn a stream of event hints
+//! Settling (docs/internals/change-detection.md, "Settling"): turn a stream of event hints
 //! into batches of paths that are done changing.
 //!
 //! - **Normal:** a path is ready after a short per-path quiet window (15 ms), or at

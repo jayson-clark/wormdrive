@@ -1,4 +1,4 @@
-//! Simulation harness (docs/08-roadmap.md, M2): N devices, each with a model
+//! Simulation harness (docs/development/milestones.md, M2): N devices, each with a model
 //! filesystem and a real (in-memory SQLite) index and [`Folder`], connected by an
 //! in-memory network. Random edits, scans, partitions, message deliveries and job
 //! completions interleave; at the end every link heals and the devices must converge
@@ -123,7 +123,7 @@ pub struct SimConfig {
     /// with the same device id, as after a reinstall or a corrupt index.
     pub resets: bool,
     /// Directories may be named `.git` (and `refs`): what's below one is published
-    /// a batch at a time and applied a repository at a time (docs/07).
+    /// a batch at a time and applied a repository at a time (docs/internals/git.md).
     pub git: bool,
     /// Writing to the index sometimes fails (a full disk).
     pub failures: bool,

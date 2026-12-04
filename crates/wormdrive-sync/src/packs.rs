@@ -1,11 +1,11 @@
-//! A blind peer's sealed chunks (docs/05-networking.md, "Storage format").
+//! A blind peer's sealed chunks (docs/internals/networking.md, "Storage format").
 //!
 //! Chunks are appended to pack files of up to [`PACK_MAX`] bytes, so a big folder
 //! doesn't become millions of small files. Each entry is `id || len (u32 LE) ||
 //! sealed bytes`, so a pack can be read back without the index; the index (the
 //! folder's SQLite database) maps chunk ids to pack, offset and length.
 //!
-//! Garbage collection (docs/05, "Garbage collection on blind peers") drops chunks
+//! Garbage collection (docs/internals/networking.md, "Garbage collection on blind peers") drops chunks
 //! that aren't in the latest live set and were stored more than a grace period ago,
 //! and rewrites a pack once more than half of it is garbage.
 //!

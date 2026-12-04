@@ -80,7 +80,7 @@ pub fn lost_refs(git_dir: &Path, refs: BTreeMap<String, String>) -> Vec<(String,
     lost
 }
 
-/// Both sides' reflog entries, in time order, each once (docs/07, "Conflicts":
+/// Both sides' reflog entries, in time order, each once (docs/internals/git.md, "Conflicts":
 /// reflogs merge by union). Deterministic: any device merging the same two logs
 /// writes the same bytes.
 pub fn merge_reflogs(a: &[u8], b: &[u8]) -> Vec<u8> {

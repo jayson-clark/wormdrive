@@ -1,4 +1,4 @@
-//! Hash + chunk a file in one read (docs/03-change-detection.md, "Hash + chunk in one pass").
+//! Hash + chunk a file in one read (docs/internals/change-detection.md, "Hash + chunk in one pass").
 //!
 //! - FastCDC boundaries: min 16 KiB, avg 64 KiB, max 256 KiB; larger in very large
 //!   files ([`sizes`]).
@@ -85,7 +85,7 @@ impl ChunkKey {
         ChunkKey(blake3::derive_key("wormdrive 2026-12-01 chunk-id v1", folder_key))
     }
 
-    /// An already-derived chunk-id key (docs/06, "Keys": `chunk_id_key`).
+    /// An already-derived chunk-id key (docs/internals/security.md, "Keys": `chunk_id_key`).
     pub fn from_bytes(key: [u8; 32]) -> Self {
         ChunkKey(key)
     }

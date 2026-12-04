@@ -17,7 +17,7 @@ impl Index {
         self.meta_i64("liveset_at")
     }
 
-    /// Every chunk the folder's state still references (docs/05, "Garbage
+    /// Every chunk the folder's state still references (docs/internals/networking.md, "Garbage
     /// collection on blind peers"): tracked files, trash, and records waiting to be
     /// applied. Sorted.
     pub fn live_chunks(&self) -> Result<Vec<ChunkId>> {

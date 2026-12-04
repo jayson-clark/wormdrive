@@ -1,4 +1,4 @@
-//! Git-aware sync (docs/07-git.md) with real daemons on localhost: a repository
+//! Git-aware sync (docs/internals/git.md) with real daemons on localhost: a repository
 //! syncs as a unit, commits go both ways, `git gc` is fine, and history that
 //! diverged while a device was off comes back with the losing branch kept under
 //! `refs/wormdrive/conflicts/`. `git fsck` is clean on both sides throughout.
@@ -308,7 +308,7 @@ fn sigterm_is_a_clean_stop() {
     assert!(d.log().contains("shutting down"));
 }
 
-/// The M6 exit criterion (docs/08-roadmap.md): two devices running random
+/// The M6 exit criterion (docs/development/milestones.md): two devices running random
 /// commit / checkout / rebase / merge / amend / reset / gc loops, with random
 /// partitions (a daemon stopped, so both sides change the repository at once).
 /// `git fsck` stays clean on both throughout, and they converge at the end.

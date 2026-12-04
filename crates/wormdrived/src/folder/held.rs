@@ -3,7 +3,7 @@
 use super::*;
 
 impl FolderActor {
-    /// Hold directories that just gained too many new files (docs/02, "Big-directory
+    /// Hold directories that just gained too many new files (docs/guide/ignoring-files.md, "Big-directory
     /// guard").
     pub(super) fn run_guard(&mut self, r: &ScanReport) {
         let added: Vec<(String, bool, u64)> = {

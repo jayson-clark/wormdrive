@@ -1,4 +1,4 @@
-//! Applying one repository's `.git` changes as a unit (docs/07-git.md, "Applying
+//! Applying one repository's `.git` changes as a unit (docs/internals/git.md, "Applying
 //! changes"), on top of the [`Applier`].
 //!
 //! 1. Every job is checked first; if any path changed locally since it was
@@ -10,7 +10,7 @@
 //!    refs that point at them, `index` last, deletions after everything. If one
 //!    can't be installed, the rest wait: what's written is always a prefix, and a
 //!    prefix in this order is a valid repository.
-//! 4. Conflicts whose losers need their content (docs/07, "Conflicts"): refs only a
+//! 4. Conflicts whose losers need their content (docs/internals/git.md, "Conflicts"): refs only a
 //!    losing `packed-refs` had, or that a losing deletion had moved into
 //!    `packed-refs`, are kept as `refs/wormdrive/conflicts/<device>/…` unless the
 //!    winner already contains them; losing reflogs are merged into the winner's.
@@ -299,7 +299,7 @@ fn write_atomic(abs: &Path, data: &[u8], tmp_dir: &Path) -> io::Result<()> {
     res
 }
 
-/// Repositories with refs kept from the other side of a conflict (docs/07,
+/// Repositories with refs kept from the other side of a conflict (docs/internals/git.md,
 /// "Conflicts"): the repository (`""` for the folder root) and the refs.
 pub fn kept_refs(idx: &wormdrive_index::Index, root: &std::path::Path) -> Vec<(String, Vec<String>)> {
     let conflict = format!("refs/{}", wormdrive_git::CONFLICT_REFS);

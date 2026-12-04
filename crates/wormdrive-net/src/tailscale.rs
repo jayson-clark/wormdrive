@@ -1,4 +1,4 @@
-//! Tailscale detection (docs/05, "Automatic Tailscale integration").
+//! Tailscale detection (docs/internals/networking.md, "Automatic Tailscale integration").
 //!
 //! Asks the local `tailscaled` for this machine's tailnet addresses and its peers,
 //! through `tailscale status --json` (the CLI talks to the LocalAPI for us, the same

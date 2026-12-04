@@ -1,4 +1,4 @@
-//! The sync engine (docs/04-sync-model.md): records, logs and version vectors
+//! The sync engine (docs/internals/sync-model.md): records, logs and version vectors
 //! ([`replica`]), log exchange with peers ([`session`]), and a simulation harness
 //! that runs it all against an in-memory network and filesystem ([`sim`]). A blind
 //! peer runs the same log exchange over a [`blind::BlindLog`], with its sealed

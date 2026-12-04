@@ -1,4 +1,4 @@
-//! Device configuration and where state lives (docs/01-architecture.md, "Where
+//! Device configuration and where state lives (docs/internals/architecture.md, "Where
 //! state lives").
 //!
 //! ```toml
@@ -7,11 +7,11 @@
 //! port = 7464                 # UDP listen port
 //! trash_days = 30             # keep what sync replaced or deleted this long
 //!
-//! [network]                   # docs/05, "Tailnet-only mode"
+//! [network]                   # docs/internals/networking.md, "Tailnet-only mode"
 //! mode = "default"            # "default" | "tailnet-only" | "lan-only"
 //! relays = ["https://relay.example.com"]   # self-hosted iroh relays (default: iroh's public ones)
 //!
-//! [guard]                     # big-directory guard (docs/02)
+//! [guard]                     # big-directory guard (docs/guide/ignoring-files.md)
 //! files = 5000                # hold a directory that gains more than this many files
 //! mb = 500                    # … or this many MB
 //! window_secs = 60            # … within this long
@@ -22,7 +22,7 @@
 //! path = "/Users/me/code"
 //! git = "sync"                # "sync" | "ignore": whether .git directories sync
 //!
-//! [[folder]]                  # on a blind peer (docs/05, "Blind peers"): no path, no keys
+//! [[folder]]                  # on a blind peer (docs/internals/networking.md, "Blind peers"): no path, no keys
 //! id = "…"
 //! root = "…"
 //! blind = true
@@ -55,7 +55,7 @@ pub struct Config {
     pub network: NetworkSettings,
 }
 
-/// How the device reaches its peers (docs/05, "Tailnet-only mode").
+/// How the device reaches its peers (docs/internals/networking.md, "Tailnet-only mode").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetMode {
     /// LAN discovery, global discovery (DNS/pkarr) and relays.
@@ -153,12 +153,12 @@ impl Default for DeviceConfig {
 pub struct FolderConfig {
     pub id: String,
     /// The device that created the folder, with its post-quantum keys' fingerprint:
-    /// its membership list starts there (docs/06, "Membership").
+    /// its membership list starts there (docs/internals/security.md, "Membership").
     pub root: String,
     /// Required, except for blind folders.
     #[serde(default, skip_serializing_if = "is_empty")]
     pub path: PathBuf,
-    /// Whether `.git` directories sync (docs/07): "sync" (default) or "ignore".
+    /// Whether `.git` directories sync (docs/internals/git.md): "sync" (default) or "ignore".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<String>,
     /// This device is a blind peer for the folder: it stores and forwards sealed
@@ -169,7 +169,7 @@ pub struct FolderConfig {
     pub ignore: Option<IgnoreSettings>,
 }
 
-/// `[folder.ignore]`: what this device doesn't sync (docs/02).
+/// `[folder.ignore]`: what this device doesn't sync (docs/guide/ignoring-files.md).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IgnoreSettings {

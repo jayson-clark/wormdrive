@@ -1,4 +1,4 @@
-//! The folder's trash (docs/04-sync-model.md, "Trash and version history"):
+//! The folder's trash (docs/internals/sync-model.md, "Trash and version history"):
 //! everything sync replaced or deleted, under `trash/<YYYYMMDDTHHMM>/<path>`.
 //!
 //! The applier moves things there and the index records each entry (with its chunk

@@ -1,5 +1,5 @@
 //! The applier: carries out [`Job`]s on the real working tree
-//! (docs/04-sync-model.md, "Applying remote changes").
+//! (docs/internals/sync-model.md, "Applying remote changes").
 //!
 //! 1. [`Applier::check`]: the index still says what it said when the job was
 //!    planned, and the disk still matches the index. If not, there's an unscanned
@@ -36,7 +36,7 @@ pub enum Check {
     /// The target is ignored on this device.
     Ignored,
     /// Another name differing only in case (or Unicode normalization) is already
-    /// there, on a filesystem that treats them as the same (docs/04, "Case collisions").
+    /// there, on a filesystem that treats them as the same (docs/internals/sync-model.md, "Case collisions").
     Collision(String),
 }
 

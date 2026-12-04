@@ -1,12 +1,12 @@
 //! `wormdrived`: the wormdrive daemon. Syncs every folder in the config with every
 //! configured peer, in the foreground, logging what it does.
 //!
-//! Peers are the members of our folders (docs/06, "Membership"), added by `worm
+//! Peers are the members of our folders (docs/internals/security.md, "Membership"), added by `worm
 //! pair` / `worm join`; the `[[peer]]` entries in the config are only an address
 //! book. Records are sealed and signed (M4). `worm pair` and `worm device remove`
 //! write into the folder's index, and each folder thread picks the change up within
 //! a couple of seconds. Changes to the config take a reload over the control socket
-//! ([`hub`], docs/09): the process finishes what it's doing and starts itself again.
+//! ([`hub`], docs/internals/service.md): the process finishes what it's doing and starts itself again.
 //!
 //! Folders this device is a blind peer for (M5, `worm join --blind`) run a
 //! [`blind::BlindActor`] instead: sealed log and sealed chunks only, no keys.
@@ -277,7 +277,7 @@ impl PeerBook {
 
 /// Every member of our folders, with the addresses to try: the config's address
 /// book first, then what the device advertised. Tailnet addresses of machines
-/// Tailscale says are offline are left out (docs/05, "Automatic Tailscale
+/// Tailscale says are offline are left out (docs/internals/networking.md, "Automatic Tailscale
 /// integration"); in tailnet-only mode, only tailnet addresses are kept. A member
 /// with no address at all gets guesses: the online tailnet machines.
 fn peer_list(

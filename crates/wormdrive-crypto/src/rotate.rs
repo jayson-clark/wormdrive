@@ -1,4 +1,4 @@
-//! Handing a new folder key to each remaining member (docs/06, "Revocation and key
+//! Handing a new folder key to each remaining member (docs/internals/security.md, "Revocation and key
 //! rotation").
 //!
 //! ```text
@@ -132,7 +132,7 @@ fn liveset_bytes(l: &LiveSet) -> Vec<u8> {
     m
 }
 
-/// Sign one part of a live set (docs/05, "Garbage collection on blind peers").
+/// Sign one part of a live set (docs/internals/networking.md, "Garbage collection on blind peers").
 pub fn sign_liveset(by: &DeviceKey, mut l: LiveSet) -> LiveSet {
     l.device = by.id();
     l.signature = by.sign_hybrid(&liveset_bytes(&l));

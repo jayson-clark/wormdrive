@@ -1,4 +1,4 @@
-# 04 — Sync model
+# Sync model
 
 ## Overview
 
@@ -42,7 +42,7 @@ struct Envelope {
 }
 ```
 
-Blind peers can verify signatures (they know the devices' public keys) but can't read records. A trusted device accepts an entry only from a trusted member of the folder ([06](06-security.md#membership)), with a valid signature, that decrypts. It stores the envelope (to forward as-is) and the decrypted record beside it, so local reads need no key. Details in [06](06-security.md).
+Blind peers can verify signatures (they know the devices' public keys) but can't read records. A trusted device accepts an entry only from a trusted member of the folder ([security](./security.md#membership)), with a valid signature, that decrypts. It stores the envelope (to forward as-is) and the decrypted record beside it, so local reads need no key. Details in [security](./security.md).
 
 ## Version vectors
 
@@ -105,7 +105,7 @@ For each record to apply (or each batch, atomically as far as possible):
 
 ### Batches
 
-Records of one burst share a `BatchId`. Those of a `.git` update ([07](07-git.md)) are applied together: every temp file is staged first, then all the renames happen in a tight loop, in an order that git can be read in throughout. It isn't a filesystem transaction, but the inconsistency window shrinks from "seconds of network" to microseconds. Other bursts (a `git checkout`) are applied file by file as their content arrives.
+Records of one burst share a `BatchId`. Those of a `.git` update ([git](./git.md)) are applied together: every temp file is staged first, then all the renames happen in a tight loop, in an order that git can be read in throughout. It isn't a filesystem transaction, but the inconsistency window shrinks from "seconds of network" to microseconds. Other bursts (a `git checkout`) are applied file by file as their content arrives.
 
 ### Trash and version history
 

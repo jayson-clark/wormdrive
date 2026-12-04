@@ -1,4 +1,4 @@
-//! The daemon's control socket (docs/09-app-and-service.md): what `worm` and the menu
+//! The daemon's control socket (docs/internals/service.md): what `worm` and the menu
 //! bar app use to see and steer a running `wormdrived`.
 //!
 //! One JSON request per connection, one line; the answer is JSON lines. `status`

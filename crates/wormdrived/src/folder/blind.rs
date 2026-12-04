@@ -1,4 +1,4 @@
-//! Keeping blind peers supplied (docs/05, "Blind peers").
+//! Keeping blind peers supplied (docs/internals/networking.md, "Blind peers").
 
 use super::*;
 

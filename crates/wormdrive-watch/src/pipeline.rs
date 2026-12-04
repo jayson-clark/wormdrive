@@ -1,4 +1,4 @@
-//! The watch pipeline (docs/03, "Pipeline"):
+//! The watch pipeline (docs/internals/change-detection.md, "Pipeline"):
 //!
 //! ```text
 //! OS events ─▶ normalize ─▶ ignore filter ─▶ dirty set ─▶ settle ─▶ Sink (scan + commit)
@@ -216,7 +216,7 @@ impl<S: Sink> Pipeline<S> {
             return;
         }
 
-        // Rule changes re-evaluate the subtree they govern (docs/02, "Evaluation").
+        // Rule changes re-evaluate the subtree they govern (docs/internals/ignore-engine.md).
         // Not in an ignored directory: a package manager writes thousands of them there.
         let ignored = |d: &RelPath| self.tree.dir(d).is_ignored();
         match rule_impact(&rel) {

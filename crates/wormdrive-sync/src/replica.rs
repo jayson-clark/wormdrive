@@ -1,5 +1,5 @@
 //! One device's view of one folder: its log, the frontier, and how remote records
-//! fold into the local state (docs/04-sync-model.md).
+//! fold into the local state (docs/internals/sync-model.md).
 //!
 //! The replica never touches the filesystem. It turns local changes (rows the scanner
 //! marked [`LocalState::LocalNewer`]) into records, stores and folds received
@@ -68,7 +68,7 @@ pub struct Job {
     pub from: Option<LogKey>,
     /// Inside `.git`: losing versions whose content is merged rather than copied
     /// (a `packed-refs` or reflog), or a deletion of a ref that lost to an edit
-    /// (its value may live on in `packed-refs`). See docs/07, "Conflicts".
+    /// (its value may live on in `packed-refs`). See docs/internals/git.md, "Conflicts".
     pub losers: Vec<Record>,
     /// Inside `.git`: an object brought back for a batch that may need it. Best
     /// effort: if its content can't be had, the rest applies without it.
@@ -96,7 +96,7 @@ pub enum Outcome {
     Ignored { job: Job },
     /// A name differing only in case (or normalization) is in the way on this
     /// filesystem. The records stay pending, and the path is skipped until the
-    /// driver sees the other name gone (docs/04, "Case collisions").
+    /// driver sees the other name gone (docs/internals/sync-model.md, "Case collisions").
     Collision { job: Job },
 }
 
@@ -106,7 +106,7 @@ pub struct Crypto {
     pub keys: Arc<FolderKeys>,
     /// This device's identity key: signs our log entries.
     pub signer: DeviceKey,
-    /// The folder's membership root (docs/06, "Membership").
+    /// The folder's membership root (docs/internals/security.md, "Membership").
     pub root: RootId,
 }
 
@@ -146,7 +146,7 @@ impl DerefMut for Replica {
 
 impl Log for Replica {
     /// Each entry must come from a trusted member, carry its signature, and decrypt
-    /// under the folder key (docs/06); then its record joins the pending set.
+    /// under the folder key (docs/internals/security.md); then its record joins the pending set.
     fn receive(&mut self, idx: &mut Index, envs: Vec<Envelope>) -> Result<(Vec<Envelope>, Received), Error> {
         let total = envs.len();
         let envs: Vec<Envelope> = envs.into_iter().filter(|e| e.replica != self.my_short).collect();
@@ -267,7 +267,7 @@ impl Replica {
     }
 
     /// Publish every locally changed path as a record of ours. `burst` groups them
-    /// under one batch id (docs/04, "Batches").
+    /// under one batch id (docs/internals/sync-model.md, "Batches").
     pub fn author_local(&mut self, idx: &mut Index, burst: bool) -> Result<Vec<Envelope>, Error> {
         Ok(self.author_local_except(idx, burst, &|_| false)?.envs)
     }
@@ -290,7 +290,7 @@ impl Replica {
 
     /// Publish the local changes inside one repository's `.git` directory (a folder
     /// path, e.g. `src/app/.git`) as one batch, in the order a receiver applies them
-    /// (docs/07, "Publishing changes"): objects before the refs that point at them,
+    /// (docs/internals/git.md, "Publishing changes"): objects before the refs that point at them,
     /// `index` last, deletions after everything. The last record carries our
     /// frontier: the receiver applies the batch only once it holds all of that too.
     pub fn author_git(&mut self, idx: &mut Index, git_dir: &str) -> Result<Published, Error> {
@@ -551,7 +551,7 @@ impl Replica {
                         copies.push(c);
                     }
                 }
-                // Inside .git (docs/07, "Conflicts"): a losing ref is kept as a
+                // Inside .git (docs/internals/git.md, "Conflicts"): a losing ref is kept as a
                 // conflict ref; packed-refs and reflogs are merged once their
                 // content is here; anything else just loses (the device that
                 // wrote it keeps it in its trash).
