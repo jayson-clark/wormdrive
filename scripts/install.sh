@@ -121,5 +121,5 @@ else
 fi
 "$app/Contents/MacOS/worm" restart
 open "$app"
-say "Installed $app; look for the worm in the menu bar."
+say "Installed $app; look for the wormhole in the menu bar."
 case ":$PATH:" in *":$bin:"*) ;; *) say "To use \`worm\` in a terminal, add $bin to your PATH." ;; esac
