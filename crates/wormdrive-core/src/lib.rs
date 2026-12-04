@@ -17,6 +17,11 @@ pub use record::{
 };
 pub use vv::{Causal, VersionVector};
 
+/// musl's own allocator makes scans several times slower: its threads wait for each other.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// What a path is on disk (or was, for tombstones).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]

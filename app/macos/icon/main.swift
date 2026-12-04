@@ -1,5 +1,5 @@
 // Writes AppIcon.iconset into the directory given. Compiled with Glyph.swift by
-// scripts/install.sh.
+// scripts/build.sh.
 import Foundation
 
 let dir = URL(filePath: CommandLine.arguments[1]).appending(path: "AppIcon.iconset")

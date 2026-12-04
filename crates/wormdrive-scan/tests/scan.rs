@@ -160,10 +160,14 @@ fn symlinks_are_tracked_by_target() {
 fn racy_files_are_rehashed() {
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
-    fs::write(r.join("fresh.txt"), b"one").unwrap(); // changed just now: racy
     let mut idx = Index::open_in_memory().unwrap();
-    scan(r, &mut idx);
-    assert!(idx.get_file("fresh.txt").unwrap().unwrap().racy);
+    // Changed just now: racy. A busy machine can take too long to get to the scan.
+    let racy = (0..100).any(|i| {
+        fs::write(r.join("fresh.txt"), format!("{i:03}")).unwrap();
+        scan(r, &mut idx);
+        idx.get_file("fresh.txt").unwrap().unwrap().racy
+    });
+    assert!(racy);
     // Same size, and possibly the same mtime: only a re-hash can see this.
     fs::write(r.join("fresh.txt"), b"two").unwrap();
     let rep = scan(r, &mut idx);

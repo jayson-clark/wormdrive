@@ -62,7 +62,7 @@ enum Glyph {
         return img
     }
 
-    /// The app icon, for `scripts/install.sh`.
+    /// The app icon, for `scripts/build.sh`.
     static func appIcon(_ px: Int) -> Data? {
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px, bitsPerSample: 8, samplesPerPixel: 4,
