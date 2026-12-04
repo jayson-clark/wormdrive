@@ -78,6 +78,13 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*.tar.gz scripts/install.sh
+      - name: This release's install.sh installs this release
+        run: |
+          sed "/^ *from=/s#releases/latest/download#releases/download/$GITHUB_REF_NAME#" scripts/install.sh > dist/install.sh
+          grep -q "^ *from=.*releases/download/$GITHUB_REF_NAME" dist/install.sh
+      - name: Publish (v0.2.0-rc.1 and the like as a prerelease)
+        run: |
+          case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; *) pre=--latest ;; esac
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "$pre" dist/*
         env:
           GH_TOKEN: ${{ github.token }}

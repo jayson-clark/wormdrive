@@ -47,3 +47,7 @@ unicode-normalization = "0.1"
 
 [profile.release]
 debug = "line-tables-only"
+
+# The tests do a lot of real cryptography, which is many times slower unoptimized.
+[profile.dev.package."*"]
+opt-level = 2

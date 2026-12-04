@@ -35,7 +35,8 @@ trap 'rm -rf "$tmp"' EXIT
 app="$dest/Wormdrive.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+# macOS takes only numbers: 0.2.0 for 0.2.0-rc.1.
+version=$(sed -n 's/^version = "\([0-9.]*\).*"/\1/p' Cargo.toml | head -1)
 sed "s/@VERSION@/$version/" app/macos/Info.plist > "$app/Contents/Info.plist"
 swiftc -O -swift-version 5 -parse-as-library -target "$arch-apple-macos14.0" \
     app/macos/Sources/*.swift -o "$app/Contents/MacOS/Wormdrive"
