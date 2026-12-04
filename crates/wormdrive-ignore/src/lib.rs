@@ -1,4 +1,4 @@
-//! The layered ignore engine (docs/02-ignore-rules.md).
+//! The layered ignore engine (docs/internals/ignore-engine.md).
 //!
 //! For each path, sources are consulted from highest to lowest precedence, and the
 //! first source with *any* matching rule (ignore or `!negate`) decides. Within a
@@ -30,7 +30,7 @@ pub use tree::{IgnoreTree, Lookup, RuleImpact, conditional_children, rule_impact
 pub const WORMIGNORE: &str = ".wormignore";
 pub const GITIGNORE: &str = ".gitignore";
 
-/// What to do with `.git` directories (docs/07-git.md).
+/// What to do with `.git` directories (docs/internals/git.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GitMode {
     /// Sync `.git` (minus machine-local files).

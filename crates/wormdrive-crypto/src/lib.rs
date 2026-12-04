@@ -1,4 +1,4 @@
-//! wormdrive's cryptography (docs/06-security.md): device and folder keys, sealed
+//! wormdrive's cryptography (docs/internals/security.md): device and folder keys, sealed
 //! and signed record envelopes, sealed chunks, the membership list (with removals),
 //! key rotation, pairing with a one-time code, and the recovery kit.
 //!

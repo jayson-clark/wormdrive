@@ -1,4 +1,4 @@
-//! The recovery kit (docs/06, "Recovery"): every folder key (all epochs) and the
+//! The recovery kit (docs/internals/security.md, "Recovery"): every folder key (all epochs) and the
 //! membership lists, encrypted under a key derived with Argon2id from a generated
 //! 24-word recovery phrase (BIP-39, 256 bits). The user keeps the phrase on paper and
 //! the kit file anywhere; neither is any use without the other.

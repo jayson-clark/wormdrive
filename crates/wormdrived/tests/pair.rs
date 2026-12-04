@@ -1,4 +1,4 @@
-//! The M4 exit criterion (docs/08-roadmap.md): pair a fresh device with a code and
+//! The M4 exit criterion (docs/development/milestones.md): pair a fresh device with a code and
 //! it syncs. Runs the real `worm` and `wormdrived` binaries on localhost: `worm
 //! folder create` and `worm pair` on one device (its daemon already running), `worm
 //! join` on a fresh one, then files go both ways. Also: a wrong code fails on both

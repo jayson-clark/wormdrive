@@ -1,4 +1,4 @@
-//! What every member keeps of a folder's log, trusted or blind (docs/04-sync-model.md,
+//! What every member keeps of a folder's log, trusted or blind (docs/internals/sync-model.md,
 //! "Log exchange"): the entries themselves (in the index), who the members are, the
 //! key grants to pass on, and the frontier.
 //!

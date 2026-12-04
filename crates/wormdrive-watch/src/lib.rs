@@ -1,4 +1,4 @@
-//! Filesystem watching and the settle pipeline (docs/03-change-detection.md).
+//! Filesystem watching and the settle pipeline (docs/internals/change-detection.md).
 
 mod backend;
 pub mod event;

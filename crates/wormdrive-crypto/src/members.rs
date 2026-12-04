@@ -1,4 +1,4 @@
-//! A folder's membership list (docs/06, "Membership").
+//! A folder's membership list (docs/internals/security.md, "Membership").
 //!
 //! Each entry says "`device` is a member, with this role and name", signed by the
 //! trusted member that added it. The list starts at the folder's root: the device
@@ -6,7 +6,7 @@
 //! trusted member, so the valid entries form a tree from the root, whatever order
 //! they arrive in.
 //!
-//! A [`Removal`] takes a device out (docs/06, "Revocation and key rotation"). The
+//! A [`Removal`] takes a device out (docs/internals/security.md, "Revocation and key rotation"). The
 //! list is recomputed from everything known, the same way on every device:
 //!
 //! Entries carry their device's post-quantum keys, and are signed with the signer's.

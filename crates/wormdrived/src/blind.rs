@@ -1,4 +1,4 @@
-//! A folder this device is a blind peer for (docs/05-networking.md, "Blind peers"):
+//! A folder this device is a blind peer for (docs/internals/networking.md, "Blind peers"):
 //! no keys, no working tree. It stores every member's sealed log and the sealed
 //! chunks trusted members push, serves both, and collects garbage by the live sets
 //! trusted members send.
@@ -28,7 +28,7 @@ use crate::log::{Log, bytes};
 
 /// Frontier consistency check.
 const RESYNC_EVERY: Duration = Duration::from_secs(300);
-/// Garbage collection (docs/05: chunks outside the live set go after 7 days).
+/// Garbage collection (docs/internals/networking.md: chunks outside the live set go after 7 days).
 const GC_EVERY: Duration = Duration::from_secs(3600);
 pub const GC_GRACE_NS: i64 = 7 * 86_400 * 1_000_000_000;
 /// Live-set parts kept per live set (at 64k ids each: 64M chunks).

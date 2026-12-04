@@ -1,9 +1,9 @@
-//! Dropping what newer versions superseded (docs/04, "Log compaction").
+//! Dropping what newer versions superseded (docs/internals/sync-model.md, "Log compaction").
 
 use super::*;
 
 impl Replica {
-    /// Drop the payloads of superseded entries (docs/04, "Log compaction"), looking at
+    /// Drop the payloads of superseded entries (docs/internals/sync-model.md, "Log compaction"), looking at
     /// the next `limit` after `at`. A version that's newer than `recent_ns` replaces
     /// others only once every trusted member has it. Returns where to go on, or None at
     /// the end of the log.

@@ -1,11 +1,11 @@
-//! Creating folders, pairing devices, and the recovery kit (docs/06).
+//! Creating folders, pairing devices, and the recovery kit (docs/internals/security.md).
 //!
 //! `worm pair` listens on TCP (the device's port, 7464 by default) for one new
 //! device; `worm join` connects to it. The connection itself is untrusted: the
 //! handshake in `wormdrive-crypto` authenticates both ends by the code. The daemon isn't involved: `worm pair` writes the new member into each folder's index,
 //! and the running daemon picks it up within a couple of seconds.
 //!
-//! `worm join --blind` sets this device up as a blind peer (docs/05): it gets the
+//! `worm join --blind` sets this device up as a blind peer (docs/internals/networking.md): it gets the
 //! folder ids and membership lists, never keys.
 
 use std::io::{BufRead, Write};

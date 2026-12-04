@@ -1,4 +1,4 @@
-# 05 — Networking
+# Networking
 
 ## Transport: iroh
 
@@ -110,7 +110,7 @@ enum Control {
     Ping { id: u64, sent_ns: i64 },
     Pong { id: u64, sent_ns: i64, remote_ns: i64 },
     Bye { reason: String },
-    Auth { keys: DeviceKeys, signature: Vec<u8> },   // each side's first message (06, "Post-quantum cryptography")
+    Auth { keys: DeviceKeys, signature: Vec<u8> },   // each side's first message (security, "Post-quantum cryptography")
 }
 
 enum FolderMsg {
@@ -123,7 +123,7 @@ enum FolderMsg {
 struct FolderHello {
     folder: FolderId,
     role: Role,                  // Trusted | Blind
-    key_epoch: u32,              // see 06-security.md (rotation)
+    key_epoch: u32,              // see security, rotation
 }
 
 // Chunk stream
@@ -165,7 +165,7 @@ As built (M5): `worm join <code> --blind` sets a device up as a blind member of 
 
 ### Garbage collection on blind peers
 
-A blind peer can't tell which chunks are still referenced. A trusted device periodically sends a signed **live set**: the list of `ChunkId`s referenced by the current folder state plus the trash window (and records still being applied). The blind peer takes only live sets signed by a trusted member, sent by that member, and newer than the one it has. The blind peer deletes chunks that aren't in the latest live set and are older than a grace period (7 days). This reveals the number of live chunks, which is roughly the size of the folder. That leak is accepted; see [06](06-security.md#threat-model).
+A blind peer can't tell which chunks are still referenced. A trusted device periodically sends a signed **live set**: the list of `ChunkId`s referenced by the current folder state plus the trash window (and records still being applied). The blind peer takes only live sets signed by a trusted member, sent by that member, and newer than the one it has. The blind peer deletes chunks that aren't in the latest live set and are older than a grace period (7 days). This reveals the number of live chunks, which is roughly the size of the folder. That leak is accepted; see [security](./security.md#threat-model).
 
 ### Storage format
 

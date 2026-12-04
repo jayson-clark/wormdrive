@@ -1,4 +1,4 @@
-# 07 — Git handling
+# Git handling
 
 ## Why this is hard
 
@@ -111,7 +111,7 @@ Git data mostly merges itself, and we take advantage of that:
 | Part | Merge strategy |
 | --- | --- |
 | `objects/` | **Union.** Objects are content-addressed and immutable: the same path always has the same content. A deletion (a `gc` or `repack` dropping what *its* device's refs no longer reach) loses whenever the repo has changes the deleting device didn't hold, since those can still need the object: the file stays and is published again. The same goes the other way: when a device applies changes whose author held an object and not its deletion here, it fetches the object back first, in the same unit, unless git can still read it (usually its own `gc` moved it into a pack). If one can't be had and the incoming refs, reflogs or index need it (git's own connectivity check, as for a push), the repo waits up to 30 s: often a `gc` on the other side is about to send it in a new pack. Derived files that differ (`commit-graph`) take the winner's. |
-| `refs/**` | Deterministic winner (same rule as [04](04-sync-model.md#conflicts)). The **loser's ref is preserved** as `refs/wormdrive/conflicts/<device>/<original-ref>`, so no commits are lost. |
+| `refs/**` | Deterministic winner (same rule as [the sync model](./sync-model.md#conflicts)). The **loser's ref is preserved** as `refs/wormdrive/conflicts/<device>/<original-ref>`, so no commits are lost. |
 | `packed-refs` | Winner's file. Each ref only the losing file had, or had with a value the winner's ref doesn't contain (`git merge-base --is-ancestor`), is kept as a conflict ref. The same goes for a loose ref whose deletion lost to an edit: if the deletion was `git pack-refs` moving it into `packed-refs`, its packed value is checked the same way. |
 | The checked-out branch | A deletion from another device (`git branch -D` there) of the branch `HEAD` names here loses, as git refuses to delete a branch a worktree has checked out; otherwise the next commit here would start a new root commit. |
 | `HEAD`, `index`, `*_HEAD`, `config` | Winner's version. The device whose version lost keeps it in its trash. |

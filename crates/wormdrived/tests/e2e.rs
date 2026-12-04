@@ -1,5 +1,5 @@
 //! Two real daemons on localhost, syncing one folder: the M3 exit criteria
-//! (docs/08-roadmap.md) measured by bytes fetched from the peer.
+//! (docs/development/milestones.md) measured by bytes fetched from the peer.
 //!
 //! Sizes scale with `WD_E2E_MB` (default 64). The roadmap numbers come from
 //! `WD_E2E_MB=1024 cargo test --release -p wormdrived --test e2e -- --nocapture`.

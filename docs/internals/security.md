@@ -1,4 +1,4 @@
-# 06 — Security & cryptography
+# Security & cryptography
 
 ## Threat model
 
@@ -78,7 +78,7 @@ ciphertext = nonce || XChaCha20-Poly1305(record_enc_key[key_epoch], nonce, pad(l
                                          aad = header)
 signature  = Ed25519_sign(origin_key, "wormdrive/v1/envelope" || header || ciphertext)
 ```
-The replica id is in the header because logs are keyed by it ([04](04-sync-model.md#version-vectors)). Signatures are checked with `verify_strict` (no small-order keys, no malleable signatures). A receiver checks, in order: the origin is a trusted member, the signature, decryption. Entries refused because their origin isn't known to be a member yet are asked for again once the membership list grows.
+The replica id is in the header because logs are keyed by it ([the sync model](./sync-model.md#version-vectors)). Signatures are checked with `verify_strict` (no small-order keys, no malleable signatures). A receiver checks, in order: the origin is a trusted member, the signature, decryption. Entries refused because their origin isn't known to be a member yet are asked for again once the membership list grows.
 Signatures matter even though all trusted devices share FK. Without them, any member (or a stolen FK) could forge records under another device's log, and blind peers couldn't reject garbage. They also prepare the design for multi-user sharing.
 
 **Padding:** record plaintext (a length prefix, then the record) is padded with zeros to a multiple of 256 bytes, so path lengths don't leak through ciphertext sizes. Chunk sizes already vary by content, and padding them is a possible future hardening.

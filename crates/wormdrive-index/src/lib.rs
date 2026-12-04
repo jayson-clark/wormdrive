@@ -1,14 +1,14 @@
-//! The per-folder local index (docs/03-change-detection.md, "The local index").
+//! The per-folder local index (docs/internals/change-detection.md, "The local index").
 //!
 //! One SQLite database per folder, WAL mode, `synchronous=NORMAL`. Scans load the
 //! whole `files` table into memory, compare against disk, and write all changes back
 //! in one transaction.
 //!
 //! Besides the scanner's view of disk (`files`, `chunks`), the index holds the sync
-//! state (docs/04-sync-model.md): each path's version vector and author, every
+//! state (docs/internals/sync-model.md): each path's version vector and author, every
 //! device's log, the frontier, remote records waiting to be applied, and device names.
 //!
-//! On a blind peer (docs/05, "Blind peers") the same database holds the sealed log
+//! On a blind peer (docs/internals/networking.md, "Blind peers") the same database holds the sealed log
 //! (no records: it can't decrypt them), the membership list, and the index of its
 //! sealed-chunk packs and the latest live set.
 
@@ -90,7 +90,7 @@ pub struct FileRow {
     pub racy: bool,
 }
 
-/// A path's sync state: the version of what's on disk (docs/04, "Version vectors").
+/// A path's sync state: the version of what's on disk (docs/internals/sync-model.md, "Version vectors").
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncState {
     pub version: VersionVector,
@@ -188,7 +188,7 @@ CREATE TABLE IF NOT EXISTS pending (
   ignored    INTEGER NOT NULL DEFAULT 0,  -- by this device's rules: kept, not applied
   PRIMARY KEY (path, origin_dev, seq)
 ) WITHOUT ROWID;
--- Content of a version we hold that isn't on disk as such (docs/07, "Files that differ
+-- Content of a version we hold that isn't on disk as such (docs/internals/git.md, "Files that differ
 -- per device").
 CREATE TABLE IF NOT EXISTS kept (
   path      TEXT NOT NULL,
@@ -385,7 +385,7 @@ impl Index {
     /// The key chunk ids are derived from, for indexes of folders that aren't
     /// synced (`worm scan` / `worm watch` on any directory, tests): a random key
     /// created on first use and kept in this index, so chunk ids are stable across
-    /// scans. Synced folders use the folder's chunk-id key (docs/06, "Keys").
+    /// scans. Synced folders use the folder's chunk-id key (docs/internals/security.md, "Keys").
     pub fn dev_folder_key(&self) -> Result<[u8; 32]> {
         if let Some(k) = self.meta("dev_folder_key")?.and_then(|v| <[u8; 32]>::try_from(v).ok()) {
             return Ok(k);
@@ -541,7 +541,7 @@ impl Index {
     }
 
     /// `.git` directories with something below them changed locally and not yet
-    /// published (docs/07, "Publishing changes").
+    /// published (docs/internals/git.md, "Publishing changes").
     pub fn git_dirs_local_newer(&self) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT DISTINCT substr(path, 1, instr('/' || path, '/.git/') + 3) FROM files \

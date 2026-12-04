@@ -1,4 +1,4 @@
-//! Pairing a new device (docs/06, "Pairing a new device").
+//! Pairing a new device (docs/internals/security.md, "Pairing a new device").
 //!
 //! The inviting device (A) shows a one-time code: a random 128-bit secret and its
 //! addresses. The new device (B) connects to A over any byte stream. The channel's
@@ -16,7 +16,7 @@
 //! B → A   Done                                                            (sealed b→a)
 //! ```
 //!
-//! A joiner that says it's `blind` (a blind peer, docs/05) is added as one and gets
+//! A joiner that says it's `blind` (a blind peer, docs/internals/networking.md) is added as one and gets
 //! no keys: only the folder ids and membership lists.
 
 use std::io::{Read, Write};
@@ -33,7 +33,7 @@ use crate::pq::{self, EphemeralKem};
 use crate::{DeviceKey, FolderKey, random, verify_hybrid};
 
 pub const PAIR_VERSION: u16 = 4;
-/// A code is good for this long (docs/06).
+/// A code is good for this long (docs/internals/security.md).
 pub const CODE_TTL_SECS: u64 = 600;
 const MAX_MSG: usize = 4 * 1024 * 1024;
 

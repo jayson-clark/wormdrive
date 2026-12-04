@@ -1,4 +1,4 @@
-# 03 — Change detection
+# Change detection
 
 How a file save becomes a committed change in the local index, fast.
 
@@ -11,7 +11,7 @@ How a file save becomes a committed change in the local index, fast.
   RDCW)                                                                 chunk)
 ```
 
-Latency budget for a typical source-file save on a LAN, end to end (details in [08](08-roadmap.md#performance-targets)):
+Latency budget for a typical source-file save on a LAN, end to end (details in [milestones](../development/roadmap.md#performance-targets)):
 
 | Stage | Budget |
 | --- | --- |
@@ -42,7 +42,7 @@ All backends emit one internal event type: `{ path, kind: Created | Modified | R
 
 - Paths are stored and sent as **relative, `/`-separated, NFC-normalized UTF-8**.
 - On macOS (APFS preserves normalization but compares insensitively; HFS+ stores NFD), the on-disk name is kept in the index so we can map NFC ⇄ on-disk exactly.
-- **Case-insensitive filesystems** (default macOS and Windows) are detected per folder at startup by probing. If two remote paths differ only in case, the second one becomes a conflict on that device and isn't written (see [04](04-sync-model.md#case-collisions)).
+- **Case-insensitive filesystems** (default macOS and Windows) are detected per folder at startup by probing. If two remote paths differ only in case, the second one becomes a conflict on that device and isn't written (see [the sync model](./sync-model.md#case-collisions)).
 - Non-UTF-8 filenames (possible on Linux) aren't synced in v1. They're reported in `worm status`.
 
 ## Settling (debounce)
@@ -74,7 +74,7 @@ lstat(path)
 The file is read once: whole into memory up to 32 MiB, streamed in batches above that. (No mmap: a file truncated by another process while mapped raises SIGBUS, which would take down the daemon.) In that single pass:
 
 - **FastCDC** finds chunk boundaries (min 16 KiB, avg 64 KiB, max 256 KiB).
-- Each chunk gets a **keyed BLAKE3 hash** → `ChunkId` (key derived from the folder key, see [06](06-security.md)).
+- Each chunk gets a **keyed BLAKE3 hash** → `ChunkId` (key derived from the folder key, see [security](./security.md)).
 - The whole file is hashed with plain BLAKE3 → `ContentHash` (stored only inside encrypted records).
 
 Files smaller than the minimum chunk size are a single chunk. Hashing runs on a dedicated `rayon` pool so big files don't block the async runtime. Large files hash chunk ids in parallel and use `blake3`'s multithreaded hashing for the content hash.
@@ -117,7 +117,7 @@ CREATE TABLE chunks (
 );
 CREATE INDEX chunks_by_path ON chunks(path);
 
--- Append-only logs (ours and every peer's), see 04-sync-model.md
+-- Append-only logs (ours and every peer's), see the sync model
 CREATE TABLE log (
   origin_dev INTEGER,
   seq        INTEGER,

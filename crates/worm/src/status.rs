@@ -132,7 +132,7 @@ pub(super) fn cmd_status(verbose: bool) -> Result<()> {
                 println!("              {c}");
             }
         }
-        // Repositories (docs/07): what's waiting, and refs kept from diverged history.
+        // Repositories (docs/internals/git.md): what's waiting, and refs kept from diverged history.
         let mut repos = idx.git_dirs()?;
         repos.sort();
         if !repos.is_empty() {

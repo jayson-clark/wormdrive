@@ -1,4 +1,4 @@
-//! The chunk fetcher (docs/05-networking.md, "Prioritization").
+//! The chunk fetcher (docs/internals/networking.md, "Prioritization").
 //!
 //! One per folder. Staging tasks ask it for the chunks they couldn't find locally;
 //! it batches them into requests and spreads those over the connected peers:

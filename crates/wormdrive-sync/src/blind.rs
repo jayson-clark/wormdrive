@@ -1,4 +1,4 @@
-//! A blind peer's side of a folder (docs/05-networking.md, "Blind peers"): it holds
+//! A blind peer's side of a folder (docs/internals/networking.md, "Blind peers"): it holds
 //! every member's log, sealed, and passes it on, without the folder key.
 //!
 //! It checks what it can without the key: the entry's origin is a trusted member

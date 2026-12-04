@@ -1,4 +1,4 @@
-//! The device's secrets on disk (docs/06, "Keys"): `device.key` and `keys/<FolderId>` in
+//! The device's secrets on disk (docs/internals/security.md, "Keys"): `device.key` and `keys/<FolderId>` in
 //! the data dir, mode 0600. The OS keychain is their planned home.
 
 use std::fs::{File, OpenOptions};

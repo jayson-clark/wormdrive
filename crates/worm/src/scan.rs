@@ -185,7 +185,7 @@ pub(super) fn cmd_scan(dir: &Path, index_path: Option<PathBuf>, verbose: bool, r
         }
     }
 
-    // One-time notice about rescued files (docs/02-ignore-rules.md, "Rescue list").
+    // One-time notice about rescued files (docs/guide/ignoring-files.md, "Rescue list").
     if !r.walk.rescued.is_empty() && index.meta("rescue_notice_shown")?.is_none() {
         let mut names: Vec<_> = r.walk.rescued.iter().map(|p| p.as_str()).collect();
         names.sort_unstable();

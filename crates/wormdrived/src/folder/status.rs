@@ -48,7 +48,7 @@ pub(super) fn apply_label(job: &Job) -> &'static str {
 }
 
 impl FolderActor {
-    /// Say once that files git ignores are synced (docs/02, "Rescue list").
+    /// Say once that files git ignores are synced (docs/guide/ignoring-files.md, "Rescue list").
     pub(super) fn note_rescued(&mut self, found: &[RelPath]) {
         let idx = self.scanner.index_mut();
         if found.is_empty() || !matches!(idx.meta(RESCUED_META), Ok(None)) {

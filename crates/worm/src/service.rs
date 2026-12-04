@@ -1,4 +1,4 @@
-//! Running `wormdrived` in the background (docs/09-app-and-service.md): a launchd agent
+//! Running `wormdrived` in the background (docs/internals/service.md): a launchd agent
 //! on macOS, a systemd user service on Linux. It starts at login and comes back when it
 //! crashes or is killed; after `worm stop` it stays stopped until `worm start` or the
 //! next login.

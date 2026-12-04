@@ -1,4 +1,4 @@
-//! Log exchange with connected peers (docs/04-sync-model.md, "Log exchange").
+//! Log exchange with connected peers (docs/internals/sync-model.md, "Log exchange").
 //!
 //! At connect, each side sends its frontier; the other replies with the entries it's
 //! missing. After that, new entries (ours, or received and new to us) are pushed to

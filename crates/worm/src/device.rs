@@ -1,4 +1,4 @@
-//! `worm device list` and `worm device remove` (docs/06, "Revocation and key
+//! `worm device list` and `worm device remove` (docs/internals/security.md, "Revocation and key
 //! rotation").
 //!
 //! Removing a device signs a [`Removal`](wormdrive_core::Removal) into each folder's

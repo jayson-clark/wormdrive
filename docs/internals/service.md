@@ -1,10 +1,10 @@
-# 09 — App and background service
+# App and background service
 
 ## Installing
 
-`scripts/install.sh` builds from the checkout and installs; run it again to update, and with `--uninstall` to remove everything but folders, keys and settings.
+`scripts/install.sh` installs the latest release when run through `curl`, and what it builds (`scripts/build.sh`) when run from a checkout. Run it again to update, and with `--uninstall` to remove everything but folders, keys and settings.
 
-- **macOS:** `Wormdrive.app` holds the menu bar app, `wormdrived` and `worm`, and goes in `/Applications`; `worm` is linked onto the PATH. The app is signed with the first code signing identity there is, so macOS remembers the permissions given to it across updates. A download for other people needs a Developer ID and notarization (not done).
+- **macOS:** `Wormdrive.app` holds the menu bar app, `wormdrived` and `worm`, and goes in `/Applications`; `worm` is linked onto the PATH. Built from a checkout, it's signed with the first code signing identity there is, so macOS remembers the permissions given to it across updates. Downloads aren't signed with an identity, so it asks again after each update ([releases](../development/releases.md)).
 - **Linux:** `worm` and `wormdrived` go in `~/.local/bin`.
 
 ## The service

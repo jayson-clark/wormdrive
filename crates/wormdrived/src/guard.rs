@@ -1,4 +1,4 @@
-//! The big-directory guard (docs/02-ignore-rules.md, "Big-directory guard").
+//! The big-directory guard (docs/guide/ignoring-files.md, "Big-directory guard").
 //!
 //! The most common way to sync something you didn't mean to is a new tool that
 //! writes a huge build or cache directory no rule covers. The guard watches how fast

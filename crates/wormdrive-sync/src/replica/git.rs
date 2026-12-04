@@ -1,4 +1,4 @@
-//! Applying `.git` a repository at a time (docs/07).
+//! Applying `.git` a repository at a time (docs/internals/git.md).
 
 use super::*;
 
@@ -13,7 +13,7 @@ pub enum GitPlan {
 }
 
 impl Replica {
-    /// Plan one repository's pending `.git` changes, all together (docs/07,
+    /// Plan one repository's pending `.git` changes, all together (docs/internals/git.md,
     /// "Applying changes"). `git_dir` is the folder path of its `.git` directory.
     ///
     /// Nothing is planned until every pending record there can be applied: its

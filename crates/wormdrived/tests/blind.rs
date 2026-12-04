@@ -1,4 +1,4 @@
-//! The M5 exit criterion (docs/08-roadmap.md): the laptop edits while the desktop
+//! The M5 exit criterion (docs/development/milestones.md): the laptop edits while the desktop
 //! is off; the desktop boots later and gets everything from the blind peer; and the
 //! blind peer's disk holds no plaintext (a grep over its whole home: data dir,
 //! config, packs, index, WAL files).

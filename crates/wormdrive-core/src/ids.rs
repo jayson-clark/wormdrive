@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub struct DeviceId(pub [u8; 32]);
 
 /// A replica id: a random per-index id that keys a log, its frontier entry and its
-/// counter in version vectors (docs/04, "Version vectors"). Signed envelopes tie
+/// counter in version vectors (docs/internals/sync-model.md, "Version vectors"). Signed envelopes tie
 /// each one to the device that writes it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ShortId(pub u32);
@@ -30,7 +30,7 @@ impl DeviceId {
     }
 }
 
-/// A device's post-quantum public keys (docs/06, "Keys"). They go with its
+/// A device's post-quantum public keys (docs/internals/security.md, "Keys"). They go with its
 /// [`DeviceId`], whose Ed25519 key a quantum computer could break.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceKeys {

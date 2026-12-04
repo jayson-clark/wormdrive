@@ -1,4 +1,4 @@
-//! The one internal event type every backend emits (docs/03, "Platform watchers").
+//! The one internal event type every backend emits (docs/internals/change-detection.md, "Platform watchers").
 //! Events are hints: the scanner always reads the true state from disk.
 
 use std::path::PathBuf;
