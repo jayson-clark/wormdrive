@@ -4493,7 +4493,7 @@ dependencies = [
 
 [[package]]
 name = "worm"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4517,7 +4517,7 @@ dependencies = [
 
 [[package]]
 name = "wormdrive-chunk"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "blake3",
  "fastcdc",
@@ -4528,7 +4528,7 @@ dependencies = [
 
 [[package]]
 name = "wormdrive-core"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "blake3",
  "getrandom 0.4.3",
@@ -4547,7 +4547,7 @@ dependencies = [
 
 [[package]]
 name = "wormdrive-crypto"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -4570,7 +4570,7 @@ dependencies = [
 
 [[package]]
 name = "wormdrive-git"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "blake3",
  "tempfile",
@@ -4579,7 +4579,7 @@ dependencies = [
 
 [[package]]
 name = "wormdrive-ignore"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "ignore",
  "tempfile",
@@ -4589,7 +4589,7 @@ dependencies = [
 
 [[package]]
 name = "wormdrive-index"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "getrandom 0.4.3",
  "postcard",
@@ -4602,7 +4602,7 @@ dependencies = [
 
 [[package]]
 name = "wormdrive-net"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "getrandom 0.4.3",
  "iroh",
@@ -4624,7 +4624,7 @@ dependencies = [
 
 [[package]]
 name = "wormdrive-scan"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "rayon",
  "tempfile",
@@ -4638,7 +4638,7 @@ dependencies = [
 
 [[package]]
 name = "wormdrive-sync"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "blake3",
  "libc",
@@ -4655,7 +4655,7 @@ dependencies = [
 
 [[package]]
 name = "wormdrive-watch"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "inotify",
  "libc",
@@ -4667,7 +4667,7 @@ dependencies = [
 
 [[package]]
 name = "wormdrived"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "anyhow",
  "libc",

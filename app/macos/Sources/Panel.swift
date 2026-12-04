@@ -192,7 +192,7 @@ private struct AlertRow: View {
                     if alert.kind == "held" {
                         Button("Sync It") { Task { await daemon.act("allow", alert.path) } }
                         Button("Ignore It") { Task { await daemon.act("ignore", alert.path) } }
-                    } else {
+                    } else if !alert.path.isEmpty {
                         Button("Show in Finder") { reveal(alert.path) }
                     }
                 }

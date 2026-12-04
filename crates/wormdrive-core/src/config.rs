@@ -131,6 +131,9 @@ pub struct DeviceConfig {
     pub mdns: bool,
     #[serde(default = "default_trash_days")]
     pub trash_days: u64,
+    /// Look for a new release once a day (only in network mode "default").
+    #[serde(default = "default_true")]
+    pub update_check: bool,
     /// Only be a blind peer: refuse to run while this device holds any folder's keys.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blind_only: bool,
@@ -143,6 +146,7 @@ impl Default for DeviceConfig {
             port: default_port(),
             mdns: true,
             trash_days: default_trash_days(),
+            update_check: true,
             blind_only: false,
         }
     }

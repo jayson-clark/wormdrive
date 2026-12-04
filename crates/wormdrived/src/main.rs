@@ -429,6 +429,9 @@ fn run(args: &Args) -> Result<End> {
 
     hub.set_loaded(routes.values().cloned().collect());
     hub::notify(hub.clone());
+    if cfg.device.update_check && mode == NetMode::Default {
+        hub.clone().check_for_updates();
+    }
     let idle = folders.is_empty() && blind_folders.is_empty();
     if idle {
         log.line("no folders to sync yet; add one with `worm folder create <dir>` or `worm join`");

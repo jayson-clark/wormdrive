@@ -7,6 +7,7 @@ pub mod disk;
 pub mod ids;
 pub mod path;
 pub mod record;
+pub mod update;
 pub mod vv;
 pub mod wire;
 

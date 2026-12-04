@@ -37,3 +37,7 @@ The status lists what needs attention, each with an id that stays the same while
 
 - **macOS:** the app notifies, with Sync It / Ignore It for held directories. Alerts wait until notifications are allowed. macOS refuses notifications from apps in `/tmp`.
 - **Linux:** the daemon runs `notify-send`, if there's a desktop session.
+
+## Updates
+
+Once a day the daemon asks GitHub for the newest release, and raises an alert if it's newer. It sends nothing about the device. `update_check = false` turns it off, and it's off in `tailnet-only` and `lan-only` mode. Nothing is installed until you run `worm update`, which runs that release's `install.sh`: the downloads aren't signed, and these programs hold your folder keys.
