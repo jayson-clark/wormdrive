@@ -7,6 +7,7 @@ Settings are in `~/.config/wormdrive/config.toml`, on both macOS and Linux. All 
 name = "laptop"         # default: the host name
 port = 7464             # UDP port to listen on
 trash_days = 30         # how long replaced and deleted files are kept
+update_check = true     # look for a new release once a day (only in network mode "default")
 mdns = true             # find other devices on the local network
 blind_only = false      # on a blind peer: refuse to run if it ever holds a folder key
 

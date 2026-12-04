@@ -31,6 +31,7 @@
 | `worm start` | Run in the background, now and at every login |
 | `worm stop` | Stop until `worm start` or the next login. `--uninstall` also removes the service |
 | `worm restart` | Restart, after a config change |
+| `worm update` | Install the newest release |
 
 ## Files
 

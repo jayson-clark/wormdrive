@@ -18,7 +18,7 @@ struct WormdriveApp: App {
     private var badge: Glyph.Badge {
         let d = delegate.daemon
         if d.known && !d.status.running { return .stopped }
-        if !d.status.alerts.isEmpty { return .attention }
+        if d.status.alerts.contains(where: { $0.kind != "update" }) { return .attention }
         return .none
     }
 }

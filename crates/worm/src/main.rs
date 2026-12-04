@@ -28,6 +28,7 @@ mod restore;
 mod scan;
 mod service;
 mod status;
+mod update;
 
 use folder::{cmd_folder, cmd_peer};
 use ignore::{cmd_allow, cmd_check_ignore, cmd_ignore, cmd_ls_ignored, cmd_ls_rescued, describe_source, display_rel};
@@ -170,6 +171,8 @@ enum Cmd {
     },
     /// Restart the background daemon (after an update or a config change).
     Restart,
+    /// Install the newest release, if this isn't it.
+    Update,
     /// Other devices: connected or not, over what path, and how fast.
     Peers,
     /// Bring back versions that sync replaced or deleted (kept in trash for
@@ -334,6 +337,7 @@ fn main() {
         Cmd::Start => service::start(),
         Cmd::Stop { uninstall } => service::stop(uninstall),
         Cmd::Restart => service::restart(),
+        Cmd::Update => update::cmd_update(),
         Cmd::Peers => service::peers(),
         Cmd::Restore { path, at, list, to } => cmd_restore(&path, at.as_deref(), list, to.as_deref()),
         Cmd::Ignore { path } => cmd_ignore(&path),

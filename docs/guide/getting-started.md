@@ -10,7 +10,7 @@ curl -fsSL https://github.com/jayson-clark/wormdrive/releases/latest/download/in
 
 On a Mac this installs Wormdrive.app, which lives in the menu bar, and the `worm` command. On Linux it installs `worm` and a background service.
 
-Run the same line again to update. To uninstall (your folders, keys and settings stay):
+Wormdrive tells you when there's a new version; `worm update` installs it. To uninstall (your folders, keys and settings stay):
 
 ```sh
 curl -fsSL https://github.com/jayson-clark/wormdrive/releases/latest/download/install.sh | sh -s -- --uninstall

@@ -13,6 +13,9 @@ pub(super) fn cmd_status(verbose: bool) -> Result<()> {
                 s.peers.iter().filter(|p| p.connected).count(),
                 s.peers.len()
             );
+            for a in s.alerts.iter().filter(|a| a.kind == "update") {
+                println!("  {}: run `worm update`", a.title);
+            }
             for f in s.folders.iter().filter(|f| f.error.is_some()) {
                 println!("  {} isn't syncing: {}", f.path, f.error.as_deref().unwrap_or_default());
             }

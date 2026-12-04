@@ -14,10 +14,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::sync::mpsc::UnboundedSender;
-use wormdrive_core::control::{self, FolderState, FolderStatus, PeerStatus, Request, Status};
+use wormdrive_core::control::{self, Alert, FolderState, FolderStatus, PeerStatus, Request, Status};
 use wormdrive_core::ids::parse_hex;
 use wormdrive_core::wire::Role;
-use wormdrive_core::{DeviceId, FolderId};
+use wormdrive_core::{DeviceId, FolderId, update};
 use wormdrive_net::{Access, Net};
 
 use crate::folder::Ev;
@@ -36,6 +36,8 @@ struct State {
     folders: BTreeMap<String, FolderStatus>,
     net: Option<(Net, Arc<Access>, DeviceId)>,
     threads: Vec<Sender<Ev>>,
+    /// A newer release than this one.
+    update: Option<String>,
     /// Counts changes, for watchers.
     version: u64,
 }
@@ -63,6 +65,18 @@ impl Hub {
         self.update(|s| {
             s.device = name.to_string();
             s.device_id = id.to_hex();
+        });
+    }
+
+    /// Look for a newer release, now and every day.
+    pub fn check_for_updates(self: Arc<Self>) {
+        let _ = std::thread::Builder::new().name("update".into()).spawn(move || {
+            loop {
+                if let Some(v) = update::latest().filter(|v| update::newer(v, update::VERSION)) {
+                    self.update(|s| s.update = Some(v));
+                }
+                std::thread::sleep(Duration::from_secs(24 * 3600));
+            }
         });
     }
 
@@ -108,7 +122,11 @@ impl Hub {
                 pid: std::process::id(),
                 device: s.device.clone(),
                 device_id: s.device_id.clone(),
-                alerts: folders.iter().flat_map(FolderStatus::alerts).collect(),
+                alerts: folders
+                    .iter()
+                    .flat_map(FolderStatus::alerts)
+                    .chain(s.update.as_deref().map(update_alert))
+                    .collect(),
                 folders,
                 ..Status::default()
             };
@@ -125,6 +143,16 @@ impl Hub {
         let s = self.state.lock().expect("hub");
         let (s, _) = self.changed.wait_timeout_while(s, REFRESH, |s| s.version == version).expect("hub");
         s.version
+    }
+}
+
+fn update_alert(version: &str) -> Alert {
+    Alert {
+        id: format!("update:{version}"),
+        kind: "update".into(),
+        title: format!("Wormdrive {version} is available"),
+        body: "Run `worm update` in a terminal to install it.".into(),
+        path: String::new(),
     }
 }
 

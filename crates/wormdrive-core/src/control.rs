@@ -129,11 +129,11 @@ pub struct PeerStatus {
 pub struct Alert {
     /// Stable for as long as the problem lasts, so it's notified once.
     pub id: String,
-    /// "held", "conflict", "diverged", "collision", "rescued" or "folder".
+    /// "held", "conflict", "diverged", "collision", "rescued", "folder" or "update".
     pub kind: String,
     pub title: String,
     pub body: String,
-    /// The path it's about (absolute).
+    /// The path it's about (absolute). Empty for an update.
     pub path: String,
 }
 

@@ -25,7 +25,7 @@ On macOS 14+ or Linux:
 curl -fsSL https://github.com/jayson-clark/wormdrive/releases/latest/download/install.sh | sh
 ```
 
-On a Mac you get a menu bar app and the `worm` command. On Linux, `worm` and a background service. Run the line again to update.
+On a Mac you get a menu bar app and the `worm` command. On Linux, `worm` and a background service. `worm update` installs new versions.
 
 ## Use it
 
