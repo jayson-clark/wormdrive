@@ -35,13 +35,14 @@ All backends emit one internal event type: `{ path, kind: Created | Modified | R
 ### Overflow and lost events
 
 - inotify `IN_Q_OVERFLOW`, FSEvents `MustScanSubDirs`/`UserDropped`/`KernelDropped`, or an RDCW buffer overflow → schedule a **rescan of the affected subtree** (or the whole folder if unknown).
+- Linux: directories that couldn't be watched (unreadable, or over the limit on watches) are tried again every minute, and scanned once they can be. The status says when the limit is reached. A disk mounted or unmounted in the folder has its directories watched again and scanned (`/proc/self/mountinfo` tells).
 - **Periodic safety-net scan** every 60 min (configurable). Thanks to the stat-based index this is cheap: a `lstat` per tracked file and no hashing unless something changed.
 - **Startup scan:** a full stat walk against the index. A folder with 100k tracked files should finish in ~1 s on an SSD.
 
 ## Normalization
 
 - Paths are stored and sent as **relative, `/`-separated, NFC-normalized UTF-8**.
-- On macOS (APFS preserves normalization but compares insensitively; HFS+ stores NFD), the on-disk name is kept in the index so we can map NFC ⇄ on-disk exactly.
+- macOS finds a name in any form. Linux only finds the exact one: if there's nothing under the NFC name, wormdrive looks for the decomposed one, then for any name in that directory whose NFC form it is (`10 Ω` with the ohm sign).
 - **Case-insensitive filesystems** (default macOS and Windows) are detected per folder at startup by probing. If two remote paths differ only in case, the second one becomes a conflict on that device and isn't written (see [the sync model](./sync-model.md#case-collisions)).
 - Non-UTF-8 filenames (possible on Linux) aren't synced in v1. They're reported in `worm status`.
 
@@ -96,7 +97,13 @@ An unmounted disk leaves its mount point behind, usually an empty directory. Sca
 - Before a scan's changes are committed, and every 2 s, the root has to be that directory. If not, nothing is committed or written, and the daemon starts over.
 - When a folder is opened and its root is another directory, most of the files in the index (up to 200 are looked for) have to be there, as in a restored backup. Even in the same directory, at least one has to be: a disk that was formatted again can have a root with the same inode, and not every filesystem says when that was made. If they aren't there, the folder isn't synced. It's looked at again every 15 s, and `worm allow <folder>` takes it as it is.
 
-A disk mounted *inside* the folder isn't covered: if it's missing, its files count as deleted.
+Some network mounts give the root another inode number again and again. After three such changes within an hour, with the files there each time, the number doesn't count any more: at least one known file has to be there, and nothing is written unless the root is on the same device.
+
+### A disk mounted inside the folder
+
+Scans remember the directories where another disk is mounted. If one of those is only an empty mount point later, what was in it isn't deleted: it's reported as a path that can't be read, and nothing is written there. Everything goes on once the disk is back. Deleting the empty directory says that the files are meant to go. A directory with something else in it is an ordinary one again.
+
+This goes by the device number, so a second mount of the same disk isn't noticed.
 
 ## The local index
 

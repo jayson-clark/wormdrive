@@ -1,6 +1,7 @@
 //! Log lines: with the time since start in a terminal, with the date and time as a
 //! service.
 
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -20,11 +21,13 @@ impl Log {
     }
 
     pub fn line(&self, s: &str) {
-        if self.service {
-            println!("{} {s}", local_time());
+        let s = wormdrive_core::printable(s);
+        // (`println!` would panic if the disk with the log is full.)
+        let _ = if self.service {
+            writeln!(std::io::stdout(), "{} {s}", local_time())
         } else {
-            println!("[{:>9.3}s] {s}", self.start.elapsed().as_secs_f64());
-        }
+            writeln!(std::io::stdout(), "[{:>9.3}s] {s}", self.start.elapsed().as_secs_f64())
+        };
     }
 }
 
@@ -36,7 +39,7 @@ pub fn to_file(path: &Path, first: bool) -> std::io::Result<()> {
         return Ok(());
     }
     if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
+        wormdrive_core::config::private_dir(d)?;
     }
     if big {
         std::fs::rename(path, path.with_extension("old.log"))?;

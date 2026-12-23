@@ -37,7 +37,7 @@ A tailnet address is just one more **candidate address** for a peer. Every conne
 
 ### Fixed listen port
 
-By default the daemon binds a **fixed UDP port** (configurable, default TBD, e.g. `7464`) on all interfaces, instead of a random one. Overlay addresses then stay stable and can be written into config by hand or allowed through ACLs.
+By default the daemon binds a **fixed UDP port** (`7464` unless configured) on all interfaces, instead of a random one. Without IPv6 on the machine it still has the port for IPv4. If another program has the port, the daemon uses a random one, and `worm status` says so. Overlay addresses then stay stable and can be written into config by hand or allowed through ACLs.
 
 ### Static peer addresses (works with any overlay)
 
@@ -89,7 +89,7 @@ In `tailnet-only` mode, nothing about the device (not even its `NodeId`) is publ
 
 ## Wire protocol
 
-ALPN: `wormdrive/1`, protocol version 9. All messages are `postcard`-encoded, with a length prefix.
+ALPN: `wormdrive/1`, protocol version 12. All messages are `postcard`-encoded, with a length prefix.
 
 ### Streams
 
@@ -105,25 +105,33 @@ Each chunk request batch gets its own QUIC stream, so a large file transfer can 
 ```rust
 // Control stream
 enum Control {
-    Hello { protocol: u16, device: DeviceId, name: String, instance: u64, folders: Vec<FolderHello> },
+    Hello { protocol: u16, device: DeviceId, name: String, instance: u64, folders: Vec<FolderHello>, addrs: Vec<String> },
     Folder { folder: FolderId, msg: FolderMsg },
     Ping { id: u64, sent_ns: i64 },
     Pong { id: u64, sent_ns: i64, remote_ns: i64 },
-    Bye { reason: String },
     Auth { keys: DeviceKeys, signature: Vec<u8> },   // each side's first message (security, "Post-quantum cryptography")
 }
 
 enum FolderMsg {
-    Members(Vec<MemberEntry>),               // at connect (first), and when a member is added
-    Frontier(BTreeMap<ShortId, u64>),        // at connect, and as a periodic check
-    Entries(Vec<Envelope>),                  // push, or reply to Frontier
-    Inline(Vec<(ChunkId, Vec<u8>)>),         // small files' content, before their Entries
+    Known([u8; 32]),                 // at connect: a hash of the members, removals and grants held
+    Members(Vec<MemberEntry>),       // if `Known` differs, and when a member is added
+    Removals(Vec<Removal>),          // the same, for removed devices
+    Keys(Vec<KeyGrant>),             // the same, for folder keys of new epochs
+    Frontier {                       // at connect, and as a periodic check
+        held: BTreeMap<ShortId, u64>,
+        seen: u64,                   // how many `Entries` arrived on this connection
+        yours: Vec<(ShortId, u64, [u8; 16])>, // entries held of the receiver's own logs (sync-model, "A restored index")
+    },
+    Entries { envs: Vec<Envelope>, more: bool }, // push, or reply to `Frontier`
+    More,                            // reply to `Entries` with `more`: go on
+    Inline(Vec<(ChunkId, Vec<u8>)>), // small files' content, before their `Entries`
+    LiveSet(LiveSet),                // to a blind peer: the chunks still needed
+    Missing(Vec<ChunkId>),           // its reply: those it doesn't have
 }
 
 struct FolderHello {
     folder: FolderId,
     role: Role,                  // Trusted | Blind
-    key_epoch: u32,              // see security, rotation
 }
 
 // Chunk stream
@@ -137,7 +145,9 @@ enum ChunkResp {
 
 - **Authorization.** A connecting device whose `DeviceId` (already authenticated by TLS) isn't a member of any of our folders is disconnected before `Hello`. Each side's `Hello` lists only the folders the other is a member of. After `Hello`, the folders shared on the connection are those both list where the remote is a member with the claimed role. Folder messages and chunk requests for other folders are dropped. Membership lists can grow while connections are up: a new member is dialed, and a member already connected for other folders is reconnected so its `Hello` is checked again.
 - **Who to dial.** Every member of our folders. The config's `[[peer]]` entries only supply names and addresses (an address book); pairing fills them in.
-- **Versioning.** `protocol` is the minimum shared version. Messages are additive. Unknown enum variants are a protocol error before v1.0 and get ignored after.
+- **Versioning.** Both sides must have the same `protocol`. If they don't, the connection ends, and the log says to update.
+- **What a peer can cost.** Handshakes that others start are limited to 64 at a time, and when half of that is in use, an address must prove itself first (a QUIC retry). A folder counts once, however often a `Hello` names it. Names and addresses in it are cut to a length and can't put control characters into the log. Unhandled messages are limited per connection.
+- **Requests that go wrong.** A chunk request ends with an error if a reply isn't one that was asked for, and whatever wasn't answered goes to another peer.
 
 ### Prioritization
 
@@ -151,7 +161,7 @@ Concurrency per peer is capped (e.g. 16 in-flight streams). When several peers h
 
 ### Small-change fast path
 
-Most saves are small source files. When the content of a record is ≤ 8 KiB, the sender includes the chunk inline with the `Entries` push to trusted peers (as a `FolderMsg::Inline` message just before it, protocol version 2). That saves one round trip, which barely matters on a LAN but helps noticeably over a relay.
+Most saves are small source files. When the content of a record is ≤ 8 KiB, the sender includes the chunk inline with the `Entries` push to trusted peers (as a `FolderMsg::Inline` message just before it). That saves one round trip, which barely matters on a LAN but helps noticeably over a relay.
 
 ## Blind peers
 
@@ -161,13 +171,13 @@ A blind peer runs the same daemon in `--blind` mode:
 - **Serves:** the frontier, entries and sealed chunks, like any peer.
 - **Trusted devices push sealed chunks to it proactively** after committing changes. Otherwise a trusted device that goes offline right after a change leaves the blind peer with metadata but no content.
 
-As built (M5): `worm join <code> --blind` sets a device up as a blind member of the inviter's folders. It gets the folder ids, members and removals, never keys; `worm join` refuses a grant that carries keys. `wormdrived --blind` runs only blind folders and refuses to start if the device holds any folder's keys. Per folder, the blind peer keeps the sealed log (it checks membership and signatures, and that a replica belongs to one device) and passes entries, members, removals and key grants on like any peer. Chunk requests: a trusted device asking a blind peer gets `Sealed` bytes back and opens them itself; a blind peer is never sent plaintext (no inline content, and `ChunkReq::Put` carries sealed chunks only, from trusted members only). After each publish, a trusted device seals the new chunks and pushes them in ~1 MiB batches to every connected blind peer. At connect and every 15 minutes it sends a signed live set (`FolderMsg::LiveSet`, 65,536 ids per part); once all parts are in, the blind peer answers with `FolderMsg::Missing` and the trusted device pushes those.
+As built (M5): `worm join <code> --blind` sets a device up as a blind member of the inviter's folders. It gets the folder ids, members and removals, never keys; `worm join` refuses a grant that carries keys. `wormdrived --blind` runs only blind folders and refuses to start if the device holds any folder's keys. Per folder, the blind peer keeps the sealed log (it checks membership and signatures, and that a replica belongs to one device) and passes entries, members, removals and key grants on like any peer. Chunk requests: a trusted device asking a blind peer gets `Sealed` bytes back and opens them itself; a blind peer is never sent plaintext (no inline content, and `ChunkReq::Put` carries sealed chunks only, from trusted members only). A trusted device keeps one upload queue per connected blind peer, with each chunk in it once: what it just published goes to the front, what the blind peer is missing to the back. Up to 4 requests of ~1 MiB are under way at a time; chunks are read and sealed right before. If requests keep failing, the queue is dropped until the next live set. At connect and every 15 minutes it sends a signed live set (`FolderMsg::LiveSet`, 65,536 ids per part); once all parts are in, the blind peer answers with `FolderMsg::Missing` and the trusted device queues those (never more than the live set had).
 
 ### Garbage collection on blind peers
 
 A blind peer can't tell which chunks are still referenced. A trusted device periodically sends a signed **live set**: the list of `ChunkId`s referenced by the current folder state plus the trash window (and records still being applied). It includes the synced version of files that are ignored on that device, or changed there and not published yet: the others still need it. The blind peer takes only live sets signed by a trusted member and sent by that member. It answers each with the chunks it lacks, and then deletes chunks that aren't in it and were last sent more than 7 days ago.
 
-It deletes only by a live set whose sender knew every log entry the blind peer holds: the live set says which entries that was. A device that just joined, or comes back after a week, doesn't know yet what the others need, and would have their latest changes deleted before it could get them. (Entries of a removed device that its removal didn't keep don't count; nobody takes those.) It deletes only when a live set comes in, never later by an old one. Clocks don't matter, except the blind peer's own for the 7 days.
+It deletes only by a live set whose sender knew every log entry the blind peer holds: the live set says which entries that was. A device that just joined, or comes back after a week, doesn't know yet what the others need, and would have their latest changes deleted before it could get them. (Entries of a removed device that its removal didn't keep don't count; nobody takes those.) It deletes only when a live set comes in, never later by an old one. Clocks don't matter, except the blind peer's own for the 7 days. An entry that trusted devices refuse (a broken or hostile member signed it; a blind peer can't check what's inside) counts as unknown to all of them, so nothing more is deleted until that member is removed. `wormdrived --blind -v` says so.
 
  This reveals the number of live chunks, which is roughly the size of the folder. That leak is accepted; see [security](./security.md#threat-model).
 

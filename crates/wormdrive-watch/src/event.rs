@@ -31,7 +31,9 @@ pub enum Msg {
         reason: String,
         at: Instant,
     },
-    /// A backend problem worth telling the user about (e.g. watch limit reached).
+    /// A backend problem worth telling the user about.
     Error(String),
+    /// Why some directories aren't watched, or that all are again.
+    Unwatched(Option<String>),
     Stop,
 }

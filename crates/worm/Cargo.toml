@@ -24,6 +24,7 @@ wormdrive-net.workspace = true
 wormdrive-scan.workspace = true
 wormdrive-sync.workspace = true
 wormdrive-watch.workspace = true
+zeroize = "1.8"
 
 [dev-dependencies]
 tempfile.workspace = true

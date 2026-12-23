@@ -4513,6 +4513,7 @@ dependencies = [
  "wormdrive-scan",
  "wormdrive-sync",
  "wormdrive-watch",
+ "zeroize",
 ]
 
 [[package]]
@@ -4562,6 +4563,7 @@ dependencies = [
  "serde",
  "sha2 0.10.9",
  "subtle",
+ "tempfile",
  "thiserror 2.0.21",
  "wormdrive-chunk",
  "wormdrive-core",

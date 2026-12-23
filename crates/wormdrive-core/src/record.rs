@@ -175,13 +175,27 @@ impl MemberEntry {
 /// author and mtime (UTC) plus a short fingerprint of its content, so every device
 /// that resolves the same conflict writes the same copy, and two different losing
 /// contents never share a copy path (which would lose one of them). The extension
-/// is broken on purpose, so build tools and globs like `*.rs` skip it.
+/// is broken on purpose, so build tools and globs like `*.rs` skip it. A name that would
+/// get too long is cut.
 pub fn conflict_copy_path(path: &str, device_name: &str, loser: &Record) -> String {
     let name: String =
         device_name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
-    let name = if name.is_empty() { "device".to_string() } else { name };
-    format!("{path}.conflict-{name}-{}-{}", utc_minute(loser.mtime_ns), fingerprint(loser))
+    let name = if name.is_empty() { "device" } else { &name[..name.len().min(MAX_DEVICE)] };
+    let end = format!(".conflict-{name}-{}-{}", utc_minute(loser.mtime_ns), fingerprint(loser));
+    let file = path.rsplit('/').next().unwrap_or(path);
+    if file.len() + end.len() <= MAX_NAME {
+        return format!("{path}{end}");
+    }
+    // Two long names that start the same mustn't share a copy.
+    let which = format!("~{}", crate::ids::hex(&blake3::hash(path.as_bytes()).as_bytes()[..3]));
+    let keep = file.floor_char_boundary(MAX_NAME - end.len() - which.len());
+    format!("{}{}{which}{end}", &path[..path.len() - file.len()], &file[..keep])
 }
+
+/// Longest file name in bytes (ext4, btrfs, XFS; APFS takes at least that).
+const MAX_NAME: usize = 255;
+/// Longest part of a device's name in a conflict copy's.
+const MAX_DEVICE: usize = 40;
 
 /// Short, for the content of a record that lost a conflict.
 pub fn fingerprint(r: &Record) -> String {
@@ -244,6 +258,14 @@ mod tests {
         other.content_hash = r.content_hash;
         other.exec = !r.exec;
         assert_ne!(conflict_copy_path("src/main.rs", "laptop", &other), p);
+        // Names the filesystem would refuse are cut, each to one of its own.
+        let long = |end: &str| format!("d/{}{end}", "é".repeat(120));
+        let (a, b) =
+            (conflict_copy_path(&long("a.txt"), "laptop", &r), conflict_copy_path(&long("b.txt"), "laptop", &r));
+        for p in [&a, &b, &conflict_copy_path("x", &"n".repeat(300), &r)] {
+            assert!(p.rsplit('/').next().unwrap().len() <= 255 && is_conflict_copy(p), "{p}");
+        }
+        assert!(a != b && a.starts_with("d/éé"));
         r.mtime_ns = 0;
         assert!(conflict_copy_path("a", "my mac", &r).starts_with("a.conflict-my-mac-19700101-0000-"));
     }

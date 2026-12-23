@@ -146,13 +146,15 @@ impl From<[u8; 32]> for FolderKey {
 
 impl FolderKey {
     pub fn generate() -> FolderKey {
-        let mut k = [0u8; 32];
-        random(&mut k);
-        k.into()
+        let mut k = FolderKey::from([0u8; 32]);
+        random(&mut k.key);
+        k
     }
 
-    pub fn from_bytes(b: [u8; 32]) -> FolderKey {
-        b.into()
+    pub fn from_bytes(mut b: [u8; 32]) -> FolderKey {
+        let k = b.into();
+        b.zeroize();
+        k
     }
 
     pub fn bytes(&self) -> &[u8; 32] {

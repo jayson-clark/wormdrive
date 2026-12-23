@@ -7,17 +7,18 @@
 //! the simulation's model filesystem) carries the jobs out and reports back with
 //! [`Replica::commit`], which records the new state and publishes resolutions.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use wormdrive_chunk::ChunkRef;
 use wormdrive_core::wire::Frontier;
 use wormdrive_core::{
-    Causal, DeviceId, Envelope, FileKind, KeyGrant, Record, RootId, ShortId, VersionVector, conflict_copy_path, now_ns,
+    Causal, DeviceId, Envelope, FileKind, KeyGrant, Record, RelPath, RootId, ShortId, VersionVector,
+    conflict_copy_path, now_ns,
 };
 use wormdrive_crypto::{CryptoError, DeviceKey, FolderKeys, Made};
-use wormdrive_index::{FileRow, Index, LocalState, SyncState, Tx};
+use wormdrive_index::{FileRow, Index, LocalState, REPLICA_META, SyncState, Tx};
 
 use crate::Error;
 use crate::log::{LogKey, Received, Refused, SyncLog};
@@ -135,9 +136,20 @@ pub struct Replica {
     /// How often this device settled what's checked out in a repository, by path, and when
     /// it last did ([`Replica::goes_in_circles`]).
     settled: HashMap<String, (u32, i64)>,
+    /// Logs of ours of which a peer has other entries than we do. Up to here they're the same.
+    doubt: Frontier,
+    /// Logs of ours that split there: some devices have one version of what follows, some the
+    /// other ([`Replica::start_over`]).
+    split: Frontier,
+    /// A log of ours is to be compared again.
+    later: bool,
+    /// Directories that belong to someone else: other folders in this one.
+    others: Vec<RelPath>,
+    /// Whether a file can be run isn't kept by the folder's filesystem (exFAT).
+    no_exec: bool,
+    /// Where the next replica id comes from, in simulations.
+    seed: Option<ShortId>,
 }
-
-const REPLICA_META: &str = "replica_id";
 
 impl Deref for Replica {
     type Target = SyncLog;
@@ -157,15 +169,15 @@ impl Log for Replica {
     /// under the folder key (docs/internals/security.md); then its record joins the pending set.
     fn receive(&mut self, idx: &mut Index, envs: Vec<Envelope>) -> Result<(Vec<Envelope>, Received), Error> {
         let total = envs.len();
+        let before = self.my_short;
+        let again = self.check_own(idx, &envs)?;
         let envs: Vec<Envelope> = envs.into_iter().filter(|e| e.replica != self.my_short).collect();
         let ours = total - envs.len();
         let keys = &self.keys;
         let open = |env: &Envelope| match keys.open_record(env) {
             // Superseded: what replaced it is in the log too.
             _ if env.dropped.is_some() => FolderKeys::verify_envelope(env).map(|_| None).map_err(|_| Refused::Invalid),
-            Ok(r) if wormdrive_core::RelPath::new(&r.path).is_ok_and(|p| p.as_str() == r.path && !p.is_root()) => {
-                Ok(Some(r))
-            }
+            Ok(r) if RelPath::new(&r.path).is_ok_and(|p| p.as_str() == r.path && !p.is_root()) => Ok(Some(r)),
             // Sealed with a key we haven't been granted yet.
             Err(CryptoError::UnknownEpoch(_)) => Err(Refused::Unknown),
             // Its epoch may have another one. (The signature was fine.)
@@ -181,6 +193,8 @@ impl Log for Replica {
             Ok(new)
         })?;
         stats.duplicate += ours;
+        (stats.again, stats.new_log) = (again, self.my_short != before);
+        stats.later = std::mem::take(&mut self.later);
         Ok((new, stats))
     }
 
@@ -196,28 +210,47 @@ impl Log for Replica {
         self.choose_key();
         self.take_over_due = true;
     }
+
+    fn own_log(&self) -> Option<ShortId> {
+        Some(self.my_short)
+    }
+
+    fn doubt(&mut self, log: ShortId, agreed: u64) {
+        self.doubt.insert(log, agreed);
+    }
+}
+
+/// `id`, or another one if that's taken.
+fn free_id(idx: &Index, mut id: ShortId) -> Result<ShortId, Error> {
+    let rows = idx.devices()?;
+    while id.0 == 0 || rows.iter().any(|(s, _, _)| *s == id) {
+        id = ShortId(id.0.wrapping_mul(0x9E37_79B9).wrapping_add(1));
+    }
+    Ok(id)
+}
+
+fn random_id() -> ShortId {
+    let mut b = [0u8; 4];
+    wormdrive_core::ids::getrandom_fill(&mut b);
+    ShortId(u32::from_be_bytes(b))
 }
 
 impl Replica {
     /// Open the folder's replica. A new index gets a new random replica id.
     pub fn open(idx: &mut Index, crypto: Crypto, name: &str) -> Result<Replica, Error> {
-        let mut b = [0u8; 4];
-        wormdrive_core::ids::getrandom_fill(&mut b);
-        Replica::open_seeded(idx, crypto, name, ShortId(u32::from_be_bytes(b)))
+        let mut r = Replica::open_seeded(idx, crypto, name, random_id())?;
+        r.seed = None;
+        Ok(r)
     }
 
     /// [`Replica::open`], with the id to use if the index has none yet
     /// (deterministic simulations).
     pub fn open_seeded(idx: &mut Index, crypto: Crypto, name: &str, fresh: ShortId) -> Result<Replica, Error> {
         let me = crypto.signer.id();
-        let rows = idx.devices()?;
         let my_short = match idx.meta(REPLICA_META)?.and_then(|v| <[u8; 4]>::try_from(v).ok()) {
             Some(b) => ShortId(u32::from_be_bytes(b)),
             None => {
-                let mut id = fresh;
-                while id.0 == 0 || rows.iter().any(|(s, _, _)| *s == id) {
-                    id = ShortId(id.0.wrapping_mul(0x9E37_79B9).wrapping_add(1));
-                }
+                let id = free_id(idx, fresh)?;
                 idx.set_meta(REPLICA_META, &id.0.to_be_bytes())?;
                 id
             }
@@ -236,10 +269,181 @@ impl Replica {
             shut_out: false,
             take_over_due: true,
             settled: HashMap::new(),
+            doubt: Frontier::new(),
+            split: idx.split_logs()?,
+            later: false,
+            others: Vec::new(),
+            no_exec: false,
+            seed: Some(fresh),
         };
         // A key granted to us may not have reached the keystore (a crash, a full disk).
         r.open_grants();
         Ok(r)
+    }
+
+    /// Entries of our own logs came from a peer that has others than we do ([`Log::doubt`]).
+    /// One that we don't have, or have differently, proves that this index was rolled back.
+    /// Returns whether one did.
+    fn check_own(&mut self, idx: &mut Index, envs: &[Envelope]) -> Result<bool, Error> {
+        let mut proven = false;
+        let me = self.log.me();
+        // Only within this message: what another peer has says nothing about this one.
+        let mut agreed = self.doubt.clone();
+        let m = self.log.members();
+        let known = |d: &DeviceId| m.is_trusted(d) || m.removed(d).is_some();
+        let theirs = envs.iter().filter(|e| e.origin != me && self.log.device_of(e.replica) == Some(me));
+        let claimed: BTreeSet<ShortId> =
+            theirs.filter(|e| known(&e.origin) && FolderKeys::verify_envelope(e).is_ok()).map(|e| e.replica).collect();
+        for log in claimed {
+            proven |= self.leave_log(idx, log)?;
+        }
+        for e in envs.iter().filter(|e| e.origin == me) {
+            let Some(same) = agreed.get_mut(&e.replica).filter(|s| e.seq > **s) else { continue };
+            if idx.log_get(e.replica, e.seq)?.is_some_and(|o| o.signature == e.signature) {
+                if e.seq == *same + 1 {
+                    *same = e.seq;
+                }
+            } else if FolderKeys::verify_envelope(e).is_ok() {
+                let same = *same;
+                agreed.remove(&e.replica);
+                // What we got of it from another peer comes first: cutting the log drops that.
+                if e.replica != self.my_short && idx.pending_after(e.replica, same)? {
+                    self.later = true;
+                    continue;
+                }
+                self.start_over(idx, e.replica, same)?;
+                proven = true;
+            }
+        }
+        Ok(proven)
+    }
+
+    /// Another device has entries in a log of ours (one that was removed, to keep ours from
+    /// arriving, or by chance), and where those came first, ours are refused. What we wrote
+    /// there is published again in another log. Returns whether there was anything.
+    fn leave_log(&mut self, idx: &mut Index, log: ShortId) -> Result<bool, Error> {
+        self.doubt.remove(&log);
+        let mut again = Vec::new();
+        for path in idx.from_log_after(log, 0)? {
+            if let Some((_, mut s)) = idx.get_synced(&path)? {
+                s.origin = None;
+                again.push((path, s));
+            }
+        }
+        let new = if log == self.my_short { Some(self.new_id(idx)?) } else { None };
+        if again.is_empty() && new.is_none() {
+            return Ok(false);
+        }
+        let (me, name) = (self.log.me(), self.log.name_of(log));
+        let tx = idx.durable_tx()?;
+        for (path, s) in &again {
+            tx.w().set_sync_state(path, s)?;
+            tx.w().set_local_state(path, LocalState::LocalNewer)?;
+        }
+        if let Some(new) = new {
+            tx.w().upsert_device(new, &me, Some(&name))?;
+            tx.w().set_replica(new)?;
+        }
+        tx.commit()?;
+        self.use_log(new);
+        Ok(true)
+    }
+
+    /// An id for a new log.
+    fn new_id(&self, idx: &Index) -> Result<ShortId, Error> {
+        free_id(idx, self.seed.map_or_else(random_id, |s| ShortId(s.0.wrapping_mul(0x9E37_79B9).wrapping_add(1))))
+    }
+
+    /// Write to this one from now on.
+    fn use_log(&mut self, new: Option<ShortId>) {
+        if let Some(new) = new {
+            self.log.add_device(new, self.log.me());
+            self.my_short = new;
+            self.seed = self.seed.map(|_| new);
+        }
+    }
+
+    /// These directories aren't ours, and stay: what they're in isn't deleted.
+    pub fn keep_others(&mut self, dirs: Vec<RelPath>) {
+        self.others = dirs;
+    }
+
+    /// The folder's filesystem says the same of every file: whether it can be run is as it
+    /// was in the version before.
+    pub fn no_exec(&mut self) {
+        self.no_exec = true;
+    }
+
+    /// The record describing an index row's current content.
+    fn record_of(&self, idx: &Index, row: &FileRow, sync: &SyncState, chunks: Vec<ChunkRef>) -> Result<Record, Error> {
+        let mut r = record_of(row, sync, chunks, self.my_short);
+        let synced = row.local_state == LocalState::InSync;
+        if r.kind != FileKind::Tombstone && (synced || self.no_exec) {
+            let before = match sync.origin {
+                Some((o, seq)) => idx.log_record(o, seq)?.filter(|b| b.path == r.path),
+                None => None,
+            };
+            if self.no_exec && r.kind == FileKind::File {
+                r.exec = before.as_ref().is_some_and(|b| b.exec);
+            }
+            // As it was published: every device has to compare the same. (A `touch` isn't.)
+            if let Some(b) = before.filter(|_| synced) {
+                r.mtime_ns = b.mtime_ns;
+            }
+        }
+        Ok(r)
+    }
+
+    /// Is there anything in directory `path` that a deletion of it mustn't take?
+    fn has_children(&self, idx: &Index, path: &str) -> Result<bool, Error> {
+        let holds = |o: &RelPath| o.as_str().strip_prefix(path).is_some_and(|r| r.starts_with('/'));
+        Ok(self.others.iter().any(holds) || idx.has_live_children(path)?)
+    }
+
+    /// Is this an entry that some devices can't get any more?
+    fn is_orphan(&self, k: LogKey) -> bool {
+        !self.log.accepts(k) || self.split.get(&k.0).is_some_and(|after| k.1 > *after)
+    }
+
+    /// A log of ours has entries after `agreed` that this index doesn't know of, and we may
+    /// have used their numbers again. It ends there; if it's the one we're writing, we go on
+    /// with a new one. What we wrote past that is published again, because the peer has other
+    /// entries in its place. And so is what we get of those, because others have ours
+    /// ([`Replica::take_over`]).
+    fn start_over(&mut self, idx: &mut Index, log: ShortId, agreed: u64) -> Result<(), Error> {
+        let new = if log == self.my_short { Some(self.new_id(idx)?) } else { None };
+        let mut again = Vec::new();
+        for path in idx.from_log_after(log, agreed)? {
+            if let Some((_, mut s)) = idx.get_synced(&path)? {
+                // It isn't known to include the entries we lost.
+                s.version.limit(log, agreed);
+                s.origin = None;
+                again.push((path, s));
+            }
+        }
+        let mut frontier = self.frontier().clone();
+        frontier.insert(log, agreed);
+        let mut split = self.split.clone();
+        split.entry(log).and_modify(|s| *s = agreed.min(*s)).or_insert(agreed);
+        let (me, name) = (self.log.me(), self.log.name_of(log));
+        let tx = idx.durable_tx()?;
+        for (path, s) in &again {
+            tx.w().set_sync_state(path, s)?;
+            tx.w().set_local_state(path, LocalState::LocalNewer)?;
+        }
+        tx.w().log_cut(log, agreed)?;
+        tx.w().set_frontier(log, agreed)?;
+        tx.w().set_split_logs(&split)?;
+        if let Some(new) = new {
+            tx.w().upsert_device(new, &me, Some(&name))?;
+            tx.w().set_replica(new)?;
+        }
+        tx.commit()?;
+        self.log.set_frontier(frontier);
+        self.doubt.remove(&log);
+        self.split = split;
+        self.use_log(new);
+        Ok(())
     }
 
     /// Use every key granted to us that we don't have yet. Returns their epochs.
@@ -339,22 +543,17 @@ impl Replica {
     /// Publish every locally changed path as a record of ours. `burst` groups them
     /// under one batch id (docs/internals/sync-model.md, "Batches").
     pub fn author_local(&mut self, idx: &mut Index, burst: bool) -> Result<Vec<Envelope>, Error> {
-        Ok(self.author_local_except(idx, burst, &|_| false)?.envs)
+        Ok(self.author_local_except(idx, burst, &[])?.envs)
     }
 
     /// [`Replica::author_local`], leaving paths for which `hold` is true unpublished
     /// (the big-directory guard). They stay marked as local changes.
-    pub fn author_local_except(
-        &mut self,
-        idx: &mut Index,
-        burst: bool,
-        hold: &dyn Fn(&str) -> bool,
-    ) -> Result<Published, Error> {
+    pub fn author_local_except(&mut self, idx: &mut Index, burst: bool, held: &[String]) -> Result<Published, Error> {
         self.take_over(idx)?;
-        let mut rows = idx.local_newer()?;
+        let mut rows = idx.local_newer(held)?;
         // `.git` changes are published by [`Replica::author_git`], once the
         // repository is quiet.
-        rows.retain(|(r, _)| !hold(&r.path) && !wormdrive_git::is_git_path(&r.path));
+        rows.retain(|(r, _)| !wormdrive_git::is_git_path(&r.path));
         let batch = burst.then(|| self.now_batch());
         self.author_rows(idx, rows, batch, None)
     }
@@ -362,15 +561,17 @@ impl Replica {
     /// Of a removed device's log, only what its remover held is accepted from now on. If we
     /// had more, no one else can get it any more: those changes become ours, to publish
     /// again. Otherwise the devices would stay different.
+    /// The same goes for what we lost of our own logs ([`Replica::start_over`]).
     fn take_over(&mut self, idx: &mut Index) -> Result<(), Error> {
         if !self.take_over_due {
             return Ok(());
         }
         let mut paths = Vec::new();
         for (replica, device, _) in idx.devices()? {
-            if replica != self.my_short && !self.log.members().is_trusted(&device) {
+            let removed = replica != self.my_short && !self.log.members().is_trusted(&device);
+            if removed || self.split.contains_key(&replica) {
                 let from = idx.synced_from(replica)?;
-                paths.extend(from.into_iter().filter(|(_, seq)| !self.log.accepts((replica, *seq))).map(|(p, _)| p));
+                paths.extend(from.into_iter().filter(|(_, seq)| self.is_orphan((replica, *seq))).map(|(p, _)| p));
             }
         }
         if !paths.is_empty() {
@@ -435,7 +636,7 @@ impl Replica {
         let mut records = Vec::with_capacity(rows.len());
         for (row, sync) in rows {
             let chunks = if row.kind == FileKind::File { idx.chunks_of(&row.path)? } else { Vec::new() };
-            let mut r = record_of(&row, &sync, chunks, self.my_short);
+            let mut r = self.record_of(idx, &row, &sync, chunks)?;
             r.version = sync.version.clone();
             r.author = self.my_short;
             r.committed_ns = now;
@@ -453,7 +654,7 @@ impl Replica {
             last.batch_end = Some(deps);
         }
         let mut frontier = self.frontier().clone();
-        let tx = idx.tx()?;
+        let tx = idx.durable_tx()?;
         let mut envs = Vec::with_capacity(records.len());
         for r in &mut records {
             let env = self.append(&tx, &mut frontier, r)?;
@@ -473,8 +674,10 @@ impl Replica {
 
     /// Append one of our own records to our log, stamping its version with our
     /// dot: our counter becomes (at least) the entry's seq. `frontier` becomes ours
-    /// once the transaction commits.
+    /// once the transaction commits. That has to be durable: peers get the entry right
+    /// after, and its number mustn't be used again after a power cut.
     fn append(&self, tx: &Tx<'_>, frontier: &mut Frontier, r: &mut Record) -> Result<Envelope, Error> {
+        debug_assert!(tx.is_durable());
         let seq = frontier.get(&self.my_short).copied().unwrap_or(0) + 1;
         r.version.advance(self.my_short, seq);
         let env = self.keys.seal_record(&self.signer, self.my_short, seq, r);
@@ -572,7 +775,7 @@ impl Replica {
         let cur = match &row {
             Some(r) => {
                 let chunks = if r.kind == FileKind::File { idx.chunks_of(path)? } else { Vec::new() };
-                record_of(r, &sync, chunks, self.my_short)
+                self.record_of(idx, r, &sync, chunks)?
             }
             None => absent(path, &sync),
         };
@@ -585,7 +788,7 @@ impl Replica {
         if maximal.len() == 1 && !cur_in_set {
             // The common case: the remote record supersedes what we have.
             let (key, target) = maximal.pop().expect("one element");
-            if replaces_dir && target_not_dir(&target) && idx.has_live_children(path)? {
+            if replaces_dir && target_not_dir(&target) && self.has_children(idx, path)? {
                 if idx.has_pending_children(path)? {
                     return Ok(Plan::Wait); // children first
                 }
@@ -619,7 +822,7 @@ impl Replica {
 
         // Whether or not the versions agree (e.g. two concurrent deletions), a
         // directory that still has children here can't simply be replaced.
-        if replaces_dir && target_not_dir(&winner) && idx.has_live_children(path)? {
+        if replaces_dir && target_not_dir(&winner) && self.has_children(idx, path)? {
             if idx.has_pending_children(path)? {
                 return Ok(Plan::Wait);
             }
@@ -769,7 +972,7 @@ impl Replica {
         };
         if let Some(r) = &row {
             let chunks = if r.kind == FileKind::File { idx.chunks_of(&copy_path)? } else { Vec::new() };
-            let existing = record_of(r, &sync, chunks, self.my_short);
+            let existing = self.record_of(idx, r, &sync, chunks)?;
             if r.local_state != LocalState::Ignored
                 && existing.same_content(loser)
                 && existing.kind != FileKind::Tombstone
@@ -821,11 +1024,12 @@ impl Replica {
         let mut frontier = self.frontier().clone();
         let mut batch = self.resolution_batch(idx, &outcomes)?;
         let mut settled = Vec::new();
-        let tx = idx.tx()?;
+        let publishes = |o: &Outcome| matches!(o, Outcome::Done { job, .. } if job.publish || !job.copies.is_empty());
+        let tx = if outcomes.iter().any(publishes) { idx.durable_tx()? } else { idx.tx()? };
         for o in outcomes {
             match o {
                 Outcome::Done { job, written } => {
-                    self.take_over_due |= job.from.is_some_and(|k| !self.log.accepts(k));
+                    self.take_over_due |= job.from.is_some_and(|k| self.is_orphan(k));
                     let by_path: BTreeMap<&str, &Written> = written.iter().map(|w| (w.row.path.as_str(), w)).collect();
                     // The path itself.
                     if let Some(w) = by_path.get(job.path.as_str()) {
@@ -1077,7 +1281,7 @@ pub(crate) fn exec_bit(mode: u32) -> bool {
     mode & 0o111 != 0
 }
 
-/// The record describing an index row's current content.
+/// The record describing an index row's current content, going by its mode.
 pub fn record_of(row: &FileRow, sync: &SyncState, chunks: Vec<ChunkRef>, me: ShortId) -> Record {
     let ignored = row.local_state == LocalState::Ignored;
     let kind = if ignored { FileKind::Tombstone } else { row.kind };

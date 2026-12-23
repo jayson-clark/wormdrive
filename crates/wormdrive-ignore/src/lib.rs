@@ -46,10 +46,16 @@ pub fn folder_config(cfg: &Config, f: &FolderConfig, root: &Path) -> Result<Igno
     let others = cfg.folders.iter().filter(|o| !o.blind).filter_map(|o| std::fs::canonicalize(&o.path).ok());
     let nested_roots =
         others.filter(|o| *o != root).filter_map(|o| RelPath::from_path(o.strip_prefix(root).ok()?).ok()).collect();
+    let own = wormdrive_core::config::own_dirs();
+    if let Some(d) = own.iter().find(|d| root.starts_with(d)) {
+        return Err(ConfigError::Invalid(format!("folder {}: {} is wormdrive's own", root.display(), d.display())));
+    }
+    let own_dirs = own.iter().filter_map(|d| RelPath::from_path(d.strip_prefix(root).ok()?).ok()).collect();
     let d = IgnoreConfig::default();
     Ok(IgnoreConfig {
         git_mode: if f.git_sync()? { GitMode::Sync } else { GitMode::Ignore },
         nested_roots,
+        own_dirs,
         rescue: f.ignore.as_ref().is_none_or(|i| i.rescue),
         use_gitignore: f.ignore.as_ref().is_none_or(|i| i.use_gitignore),
         folder_rules: f.ignore.as_ref().map(|i| i.rules.clone()).unwrap_or_default(),
@@ -73,6 +79,16 @@ pub struct IgnoreConfig {
     pub git_excludes_file: Option<PathBuf>,
     /// Subdirectories that are roots of other wormdrive folders.
     pub nested_roots: Vec<RelPath>,
+    /// Where wormdrive's own data and config are, if that's in the folder.
+    pub own_dirs: Vec<RelPath>,
+}
+
+impl IgnoreConfig {
+    /// Is another folder, or wormdrive's own data, somewhere in directory `rel`? Then it has
+    /// to stay, even if it's deleted elsewhere.
+    pub fn holds_others(&self, rel: &RelPath) -> bool {
+        self.nested_roots.iter().chain(&self.own_dirs).any(|n| n.starts_with(rel))
+    }
 }
 
 impl Default for IgnoreConfig {
@@ -85,6 +101,7 @@ impl Default for IgnoreConfig {
             global_rules_file: default_global_rules_file(),
             git_excludes_file: ignore::gitignore::gitconfig_excludes_path(),
             nested_roots: Vec::new(),
+            own_dirs: Vec::new(),
         }
     }
 }
@@ -113,6 +130,8 @@ pub enum Source {
     Hard,
     /// The directory is the root of another wormdrive folder.
     NestedFolder,
+    /// wormdrive's own data and config.
+    Own,
     /// A `.git` directory, governed by the folder's git mode.
     GitMode,
     /// Inside a synced `.git` directory: the git-internal exclusion list.
@@ -136,6 +155,7 @@ impl fmt::Display for Source {
         f.write_str(match self {
             Source::Hard => "built-in",
             Source::NestedFolder => "nested folder",
+            Source::Own => "wormdrive's own files",
             Source::GitMode => "git mode",
             Source::GitInternal => "git internals",
             Source::WormIgnore => ".wormignore",
@@ -256,6 +276,8 @@ struct DirRules {
     /// Set if this directory is a git repo root (contains a `.git` directory, or the
     /// `.git` file of a submodule or worktree).
     repo: Option<RepoRules>,
+    /// Why one of its rule files couldn't be read.
+    unreadable: Option<String>,
 }
 
 struct RepoRules {
@@ -281,6 +303,12 @@ impl DirCtx {
 
     fn chain(&self) -> impl Iterator<Item = &DirCtx> {
         std::iter::successors(Some(self), |c| c.parent.as_deref())
+    }
+
+    /// Why a rule file that applies here couldn't be read, if so. What it excludes isn't
+    /// known then, so nothing here may be published.
+    pub fn unreadable(&self) -> Option<&str> {
+        self.chain().find_map(|c| c.rules.unreadable.as_deref())
     }
 }
 
@@ -338,6 +366,8 @@ pub struct IgnoreEngine {
     conditional: Vec<(Gitignore, &'static builtin::Conditional)>,
     tracked: tracked::Tracked,
     warnings: Mutex<Vec<Warning>>,
+    /// Why rules for the whole folder couldn't be read.
+    unreadable: Option<String>,
 }
 
 impl IgnoreEngine {
@@ -353,17 +383,17 @@ impl IgnoreEngine {
             .map(|c| (build_lines([format!("{}/", c.dir).as_str()].into_iter(), None, &warnings), c))
             .collect();
         let folder_rules = build_lines(config.folder_rules.iter().map(String::as_str), None, &warnings);
-        let global_user = config
-            .global_rules_file
-            .as_deref()
-            .and_then(|f| load_file(f, Path::new("."), &warnings))
-            .unwrap_or_else(Gitignore::empty);
-        let git_global = config
-            .git_excludes_file
-            .as_deref()
-            .filter(|_| config.use_gitignore)
-            .and_then(|f| load_file(f, Path::new("."), &warnings))
-            .unwrap_or_else(Gitignore::empty);
+        let mut unreadable = None;
+        let mut read = |file: Option<&Path>| {
+            let rules = file.map_or(Ok(None), |f| load_file(f, Path::new("."), &warnings));
+            let rules = rules.unwrap_or_else(|why| {
+                unreadable = Some(format!("{why} (then restart the daemon)"));
+                None
+            });
+            rules.unwrap_or_else(Gitignore::empty)
+        };
+        let global_user = read(config.global_rules_file.as_deref());
+        let git_global = read(config.git_excludes_file.as_deref().filter(|_| config.use_gitignore));
         IgnoreEngine {
             root: root.into(),
             config,
@@ -377,6 +407,7 @@ impl IgnoreEngine {
             conditional,
             tracked: tracked::Tracked::default(),
             warnings,
+            unreadable,
         }
     }
 
@@ -433,30 +464,28 @@ impl IgnoreEngine {
 
     fn load_dir(&self, rel: RelPath, listing: &dyn DirListing, in_git_dir: bool) -> DirRules {
         if in_git_dir {
-            return DirRules { rel, wormignore: None, gitignore: None, repo: None };
+            return DirRules { rel, wormignore: None, gitignore: None, repo: None, unreadable: None };
         }
         let abs = rel.to_path(&self.root);
         let matcher_root = rel_matcher_root(&rel);
-        let load = |name: &str| {
-            (listing.entry(name) == Some(false))
-                .then(|| load_file(&abs.join(name), &matcher_root, &self.warnings))
-                .flatten()
+        let mut unreadable = if rel.is_root() { self.unreadable.clone() } else { None };
+        let mut read = |file: &Path| {
+            load_file(file, &matcher_root, &self.warnings).unwrap_or_else(|why| {
+                unreadable.get_or_insert(why);
+                None
+            })
         };
+        let mut load = |name: &str| if listing.entry(name) == Some(false) { read(&abs.join(name)) } else { None };
         let wormignore = load(WORMIGNORE);
         let use_git = self.config.use_gitignore;
         let gitignore = if use_git { load(GITIGNORE) } else { None };
         let repo = listing.entry(".git").is_some().then(|| RepoRules {
-            exclude: use_git
-                .then(|| {
-                    let f = abs.join(".git").join("info").join("exclude");
-                    f.is_file().then(|| load_file(&f, &matcher_root, &self.warnings)).flatten()
-                })
-                .flatten(),
+            exclude: if use_git { read(&abs.join(".git").join("info").join("exclude")) } else { None },
         });
         if repo.is_some() {
             self.tracked.entering(&self.root, &rel);
         }
-        DirRules { rel, wormignore, gitignore, repo }
+        DirRules { rel, wormignore, gitignore, repo, unreadable }
     }
 
     /// Decide whether `rel`, an entry of the directory `parent`, is ignored.
@@ -473,6 +502,9 @@ impl IgnoreEngine {
         }
         if is_dir && self.config.nested_roots.iter().any(|n| n == rel) {
             return Decision::ignored(Source::NestedFolder, None);
+        }
+        if is_dir && self.config.own_dirs.iter().any(|n| n == rel) {
+            return Decision::ignored(Source::Own, None);
         }
 
         // `.git` follows its own rules, not the user's.
@@ -692,17 +724,19 @@ fn build_lines_at<'a>(
     })
 }
 
-/// Load a rule file. `None` if it doesn't exist or has no rules.
-fn load_file(file: &Path, matcher_root: &Path, warnings: &Mutex<Vec<Warning>>) -> Option<Gitignore> {
+/// Load a rule file. `None` if it doesn't exist or has no rules, an error if it can't be read:
+/// then there's no telling what it excludes.
+fn load_file(file: &Path, matcher_root: &Path, warnings: &Mutex<Vec<Warning>>) -> Result<Option<Gitignore>, String> {
+    use std::io::ErrorKind::{IsADirectory, NotADirectory, NotFound};
     let bytes = match std::fs::read(file) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory | IsADirectory) => return Ok(None),
         Err(e) => {
             warnings.lock().unwrap().push(Warning { file: file.to_path_buf(), message: e.to_string() });
-            return None;
+            return Err(format!("can't read the rules in {}: {e}", file.display()));
         }
     };
     let text = String::from_utf8_lossy(&bytes);
     let gi = build_lines_at(matcher_root, text.lines(), Some(file), warnings);
-    (!gi.is_empty()).then_some(gi)
+    Ok((!gi.is_empty()).then_some(gi))
 }

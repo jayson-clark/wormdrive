@@ -69,7 +69,14 @@ pub fn new_phrase() -> Zeroizing<String> {
 
 /// Check a typed phrase (word count, words, checksum) and normalize it.
 pub fn parse_phrase(s: &str) -> Result<Zeroizing<String>, CryptoError> {
-    let joined = s.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>().join(" ");
+    // (With room for all of it: growing would leave copies behind.)
+    let mut joined = Zeroizing::new(String::with_capacity(s.len() * 3 + 1));
+    for w in s.split_whitespace() {
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.extend(w.chars().flat_map(char::to_lowercase));
+    }
     let m = bip39::Mnemonic::parse_normalized(&joined).map_err(|_| CryptoError::Malformed)?;
     if m.word_count() != 24 {
         return Err(CryptoError::Malformed);

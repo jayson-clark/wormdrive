@@ -10,7 +10,7 @@ pub(super) fn open_index(root: &Path, explicit: Option<PathBuf>) -> Result<(Inde
         None => folder_state_dir(root)?.join("index.db"),
     };
     if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
+        config::private_dir(d).with_context(|| format!("creating {}", d.display()))?;
     }
     let index = Index::open(&path).with_context(|| format!("opening index {}", path.display()))?;
     let key = ChunkKey::derive(&index.dev_folder_key()?);

@@ -19,6 +19,7 @@ pub struct Stat {
     pub ctime_ns: i64,
     pub inode: u64,
     pub mode: u32,
+    pub dev: u64,
 }
 
 impl Stat {
@@ -29,6 +30,7 @@ impl Stat {
             ctime_ns: md.ctime().saturating_mul(1_000_000_000).saturating_add(md.ctime_nsec()),
             inode: md.ino(),
             mode: md.mode(),
+            dev: md.dev(),
         }
     }
 
@@ -165,6 +167,11 @@ fn visit<'s>(
         Start::Child(p, d) => engine.enter(&p, rel.clone(), &listing, &d),
         Start::Entered(ctx) => ctx,
     };
+    if let Some(why) = ctx.unreadable() {
+        out.failed.push((rel, why.to_string()));
+        let _ = tx.send(out);
+        return;
+    }
 
     for (entry, name, ft) in entries {
         let child_abs = abs.join(&name);

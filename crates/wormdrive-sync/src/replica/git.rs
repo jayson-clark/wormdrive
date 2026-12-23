@@ -263,7 +263,7 @@ impl Replica {
     /// resolution where our version wins, published with our dot.
     pub fn keep_local(&self, idx: &Index, j: &mut Job) -> Result<(), Error> {
         let mut keep = match (j.base.row.as_ref(), idx.get_synced(&j.path)?) {
-            (Some(row), Some((_, sync))) => record_of(row, &sync, idx.chunks_of(&j.path)?, self.my_short),
+            (Some(row), Some((_, sync))) => self.record_of(idx, row, &sync, idx.chunks_of(&j.path)?)?,
             // What's kept is that there's nothing.
             _ => Record { author: self.my_short, ..absent(&j.path, &SyncState::default()) },
         };
@@ -376,7 +376,7 @@ impl Replica {
                 && records.iter().any(|(_, r)| sync.version.compare(&r.version) == Causal::Concurrent)
             {
                 let Some(by) = sync.author.and_then(|a| made_by(&sync.version, a)) else { continue };
-                let rec = record_of(row, &sync, idx.chunks_of(&j.path)?, self.my_short);
+                let rec = self.record_of(idx, row, &sync, idx.chunks_of(&j.path)?)?;
                 set.push(Change { file: String::new(), rec, log: None, by, seen: self.seen_by(idx, by, &mut walked)? });
             }
             if set.len() < 2 {
@@ -436,7 +436,7 @@ impl Replica {
     fn take(&self, idx: &Index, j: &mut Job, best: &Change, set: &[Record]) -> Result<(), Error> {
         let sync = idx.get_synced(&j.path)?.map(|(_, s)| s).unwrap_or_default();
         let cur = match &j.base.row {
-            Some(row) => record_of(row, &sync, idx.chunks_of(&j.path)?, self.my_short),
+            Some(row) => self.record_of(idx, row, &sync, idx.chunks_of(&j.path)?)?,
             None => absent(&j.path, &sync),
         };
         let mut version = VersionVector::new();
@@ -513,7 +513,10 @@ impl Replica {
                     Some((o, s)) => idx.log_record(o, s)?.filter(|r| r.path == row.path),
                     None => None,
                 };
-                let rec = published.unwrap_or_else(|| record_of(row, sync, Vec::new(), self.my_short));
+                let rec = match published {
+                    Some(r) => r,
+                    None => self.record_of(idx, row, sync, Vec::new())?,
+                };
                 let seen = self.seen_by(idx, by, &mut walked)?;
                 ours.push(Change { file: file.to_string(), rec, log: None, by, seen });
             }
@@ -577,7 +580,7 @@ impl Replica {
                 let Some(first) = at.first() else { continue };
                 let sync = idx.get_synced(&j.path)?.map(|(_, s)| s).unwrap_or_default();
                 let cur = match &j.base.row {
-                    Some(row) => record_of(row, &sync, idx.chunks_of(&j.path)?, self.my_short),
+                    Some(row) => self.record_of(idx, row, &sync, idx.chunks_of(&j.path)?)?,
                     None => absent(&j.path, &sync),
                 };
                 let concurrent = |c: &&Change| cur.version.compare(&c.rec.version) == Causal::Concurrent;

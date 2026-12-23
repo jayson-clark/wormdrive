@@ -174,7 +174,7 @@ struct Channel {
     sent: u64,
     received: u64,
     /// Binds signatures to this session.
-    exporter: [u8; 32],
+    exporter: Zeroizing<[u8; 32]>,
 }
 
 impl Channel {
@@ -189,7 +189,7 @@ impl Channel {
         };
         let a2b = derive("wormdrive/v1/pair/a2b");
         let b2a = derive("wormdrive/v1/pair/b2a");
-        let exporter = *derive("wormdrive/v1/pair/exporter");
+        let exporter = derive("wormdrive/v1/pair/exporter");
         let (send, recv) = if inviter { (a2b, b2a) } else { (b2a, a2b) };
         Channel { send, recv, sent: 0, received: 0, exporter }
     }
@@ -220,9 +220,12 @@ impl Channel {
         postcard::from_bytes(&plain).map_err(|e| PairError::Protocol(e.to_string()))
     }
 
-    fn proof_msg(&self, role: &str, id: &Identity) -> Vec<u8> {
-        let mut m = format!("wormdrive/v1/pair-proof/{role}").into_bytes();
-        m.extend_from_slice(&self.exporter);
+    fn proof_msg(&self, role: &str, id: &Identity) -> Zeroizing<Vec<u8>> {
+        // (With room for all of it: growing would leave copies behind.)
+        let mut m = Zeroizing::new(Vec::with_capacity(160));
+        m.extend_from_slice(b"wormdrive/v1/pair-proof/");
+        m.extend_from_slice(role.as_bytes());
+        m.extend_from_slice(&*self.exporter);
         m.extend_from_slice(&id.device.0);
         m.extend_from_slice(&id.keys.fingerprint());
         m

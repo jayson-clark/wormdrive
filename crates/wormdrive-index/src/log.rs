@@ -1,6 +1,10 @@
 //! The log, the membership lists stored with it, and what peers hold.
 
 use super::*;
+use std::collections::BTreeSet;
+
+const SPLIT_META: &str = "split_logs";
+const TWICE_META: &str = "written_twice";
 
 impl Index {
     pub fn log_get(&self, origin: ShortId, seq: u64) -> Result<Option<Envelope>> {
@@ -45,6 +49,13 @@ impl Index {
     pub fn log_has(&self, origin: ShortId, seq: u64) -> Result<bool> {
         let mut stmt = self.conn.prepare_cached("SELECT 1 FROM log WHERE origin_dev = ?1 AND seq = ?2")?;
         Ok(stmt.exists(params![origin.0 as i64, seq as i64])?)
+    }
+
+    /// The first entry held of `origin` from `from` on.
+    pub fn log_first(&self, origin: ShortId, from: u64) -> Result<Option<u64>> {
+        let mut stmt = self.conn.prepare_cached("SELECT min(seq) FROM log WHERE origin_dev = ?1 AND seq >= ?2")?;
+        let seq: Option<i64> = stmt.query_row(params![origin.0 as i64, from as i64], |r| r.get(0))?;
+        Ok(seq.map(|s| s as u64))
     }
 
     /// Entries of `origin` with seq > `after`, oldest first: up to `bytes` of them, but
@@ -112,6 +123,16 @@ impl Index {
         Ok(())
     }
 
+    /// See [`Writer::set_split_logs`].
+    pub fn split_logs(&self) -> Result<Frontier> {
+        Ok(self.meta(SPLIT_META)?.and_then(|b| postcard::from_bytes(&b).ok()).unwrap_or_default())
+    }
+
+    /// See [`Writer::set_written_twice`].
+    pub fn written_twice(&self) -> Result<BTreeSet<(ShortId, u64)>> {
+        Ok(self.meta(TWICE_META)?.and_then(|b| postcard::from_bytes(&b).ok()).unwrap_or_default())
+    }
+
     /// Every log we hold entries of, with the highest seq held (gaps or not).
     pub fn log_heads(&self) -> Result<Frontier> {
         let mut stmt = self
@@ -172,6 +193,33 @@ impl Writer<'_> {
                 "UPDATE log SET envelope = ?3, record = NULL, dropped = ?4 WHERE origin_dev = ?1 AND seq = ?2",
             )?
             .execute(params![env.replica.0 as i64, env.seq as i64, env.to_bytes(), at_ns])?;
+        Ok(())
+    }
+
+    /// This index's own log is another one from now on.
+    pub fn set_replica(&mut self, id: ShortId) -> Result<()> {
+        self.tx
+            .prepare_cached("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")?
+            .execute(params![REPLICA_META, id.0.to_be_bytes()])?;
+        Ok(())
+    }
+
+    /// Entries of other devices' logs that came in two versions. Their devices must be told,
+    /// also after a restart.
+    pub fn set_written_twice(&mut self, entries: &BTreeSet<(ShortId, u64)>) -> Result<()> {
+        let b = postcard::to_stdvec(entries).expect("a set of numbers serializes");
+        self.tx
+            .prepare_cached("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")?
+            .execute(params![TWICE_META, b])?;
+        Ok(())
+    }
+
+    /// Our own logs that have two versions, and up to where they're the same.
+    pub fn set_split_logs(&mut self, logs: &Frontier) -> Result<()> {
+        let f = postcard::to_stdvec(logs).expect("serializing a frontier can't fail");
+        self.tx
+            .prepare_cached("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")?
+            .execute(params![SPLIT_META, f])?;
         Ok(())
     }
 

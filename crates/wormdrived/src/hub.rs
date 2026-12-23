@@ -138,6 +138,9 @@ impl Hub {
             (st, s.net.clone())
         };
         if let Some((net, access, me)) = net {
+            st.other_port = net.other_port().map(|(want, port)| {
+                format!("UDP port {want} is taken, so this device listens on {port}. A firewall rule or an address with port {want} doesn't lead here")
+            });
             st.peers = peers(&net, &access, me, &st.folders);
         }
         st

@@ -7,6 +7,8 @@ How the rules in [ignoring files](../guide/ignoring-files.md) are evaluated. Ign
 - When a rule file (`.wormignore`, `.gitignore`, `.git/info/exclude`) changes, only the subtree it governs is re-evaluated:
   - Paths that are now ignored stop being tracked (see below).
   - Directories that are now un-ignored get scanned and watched.
+- **Never part of a folder**, whatever the rules say: other folders inside it, and wormdrive's own data and config directories (a folder can be a home directory). The keys are in there. A folder can't be inside one of those directories either.
+- **A rule file that can't be read** isn't the same as none: what it's about could be meant to stay here. Nothing it governs is scanned until it can be read, and the status names it. The same goes for the device's global rules and git's `excludesFile`, for all of the folder.
 
 ## When rules change
 

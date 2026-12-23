@@ -6,7 +6,7 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use wormdrive_core::config::{ConfigError, data_dir};
+use wormdrive_core::config::{ConfigError, data_dir, private_dir};
 use wormdrive_core::{DeviceId, FolderId, ids};
 use zeroize::Zeroizing;
 
@@ -85,6 +85,13 @@ pub fn save_folder_keys(id: &FolderId, keys: &[(u32, FolderKey)]) -> Result<()> 
 /// Delete a folder's keys.
 pub fn remove_folder_keys(id: &FolderId) -> Result<()> {
     let path = folder_keys_path(id)?;
+    // Also what a write that was cut off left.
+    let left = format!("{}.", id.to_hex());
+    for e in path.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with(&left) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
     match std::fs::remove_file(&path) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(io(&path)(e)),
         _ => Ok(()),
@@ -94,20 +101,33 @@ pub fn remove_folder_keys(id: &FolderId) -> Result<()> {
 /// `data` in a new file next to `path`, mode 0600 and synced.
 fn temp(path: &Path, data: &[u8]) -> Result<PathBuf> {
     if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).map_err(io(d))?;
+        private_dir(d).map_err(io(d))?;
     }
     let mut r = [0u8; 8];
     random(&mut r);
     let tmp = path.with_extension(format!("{}.tmp", ids::hex(&r)));
     let mut f: File = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(io(&tmp))?;
-    f.write_all(data).and_then(|_| f.sync_all()).map_err(io(&tmp))?;
+    if let Err(e) = f.write_all(data).and_then(|_| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io(&tmp)(e));
+    }
     Ok(tmp)
 }
 
-/// Write `data` to `path`, mode 0600, all or nothing.
+/// After a power cut, `path` is still there under this name.
+fn sync_name(path: &Path) -> Result<()> {
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    File::open(dir).and_then(|d| d.sync_all()).map_err(io(dir))
+}
+
+/// Write `data` to `path`, mode 0600, all or nothing. It's on the disk then.
 pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     let tmp = temp(path, data)?;
-    std::fs::rename(&tmp, path).map_err(io(path))
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io(path)(e));
+    }
+    sync_name(path)
 }
 
 /// The device's secret key, created on first use.
@@ -122,9 +142,29 @@ pub fn device_secret() -> Result<Zeroizing<[u8; 32]>> {
         let _ = std::fs::remove_file(&tmp);
         match linked {
             Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(io(&path)(e)),
-            _ => {}
+            _ => sync_name(&path)?,
         }
     }
     let hex = Zeroizing::new(std::fs::read_to_string(&path).map_err(io(&path))?);
     ids::parse_hex::<32>(hex.trim()).map(Zeroizing::new).map_err(|_| invalid(&path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A key that can't be put in place isn't left lying around under another name.
+    #[test]
+    fn a_failed_write_leaves_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("key");
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_private(&path, b"secret").is_err());
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 0);
+        write_private(&path, b"secret").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 1);
+    }
 }

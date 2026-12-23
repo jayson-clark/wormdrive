@@ -61,11 +61,13 @@ const SMALL_FRAME: usize = 1024 * 1024;
 /// Messages waiting to be sent to a peer, in bytes. One that falls this far behind is
 /// disconnected, and catches up when it's back.
 const MAX_QUEUED: usize = 2 * MAX_FRAME;
+/// Connections being set up at a time that others started.
+const MAX_HANDSHAKES: usize = 64;
 /// Messages from a peer that the folders haven't handled yet, in bytes. Reading stops
 /// until they have.
 const MAX_UNHANDLED: usize = MAX_FRAME;
 /// How long a peer may take none of a chunk it asked for.
-const STALLED: Duration = Duration::from_secs(60);
+const STALLED: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetError {
@@ -253,7 +255,10 @@ impl Net {
         let endpoint = match bind(&cfg, secret.clone(), cfg.port).await {
             Ok(e) => e,
             Err(e) if cfg.port != 0 => {
-                eprintln!("wormdrive: can't listen on UDP port {} ({e}); using a random port", cfg.port);
+                wormdrive_core::report(&format!(
+                    "wormdrive: can't listen on UDP port {} ({e}); using a random port",
+                    cfg.port
+                ));
                 bind(&cfg, secret, 0).await?
             }
             Err(e) => return Err(e),
@@ -337,6 +342,12 @@ impl Net {
         *self.inner.advertised.lock().expect("advertised lock") = addrs;
     }
 
+    /// The port from the config and the one in use, if the first was taken.
+    pub fn other_port(&self) -> Option<(u16, u16)> {
+        let (want, port) = (self.inner.cfg.port, self.port());
+        (want != 0 && want != port).then_some((want, port))
+    }
+
     /// The UDP port we're bound to.
     pub fn port(&self) -> u16 {
         self.bound().first().map(|a| a.port()).unwrap_or(self.inner.cfg.port)
@@ -387,13 +398,14 @@ impl Net {
     }
 
     /// Fetch chunks from a peer over a new stream, handing each reply to `each` as
-    /// it arrives (in request order). An error means the replies stopped early.
+    /// it arrives (in request order). It returns false for a reply that wasn't asked for:
+    /// that ends the request. An error means the replies stopped early.
     pub async fn get_chunks_each(
         &self,
         peer: &DeviceId,
         folder: FolderId,
         ids: Vec<ChunkId>,
-        mut each: impl FnMut(ChunkResp),
+        mut each: impl FnMut(ChunkResp) -> bool,
     ) -> Result<(), NetError> {
         let (conn, stats) = {
             let peers = self.inner.peers.lock().expect("peers lock");
@@ -416,7 +428,9 @@ impl Net {
             if let ChunkResp::Data { bytes, .. } | ChunkResp::Sealed { bytes, .. } = &resp {
                 stats.lock().expect("stats").chunk_bytes_in += bytes.len() as u64;
             }
-            each(resp);
+            if !each(resp) {
+                return Err(NetError::Protocol("a reply that wasn't asked for".into()));
+            }
         }
         Ok(())
     }
@@ -439,7 +453,10 @@ impl Net {
             .await
             .map_err(|_| NetError::Timeout)?
             .map_err(|e| NetError::Conn(e.to_string()))?;
-        write_frame(&mut send, &wire::encode(&ChunkReq::Put { folder, chunks })).await?;
+        // A peer that stops reading doesn't hold this forever (a slow one can take its time).
+        for part in wire::encode(&ChunkReq::Put { folder, chunks }).chunks(session::WRITE) {
+            tokio::time::timeout(STALLED, write_frame(&mut send, part)).await.map_err(|_| NetError::Timeout)??;
+        }
         send.finish().map_err(|e| NetError::Conn(e.to_string()))?;
         let body = tokio::time::timeout(Duration::from_secs(120), read_frame(&mut recv, MAX_FRAME))
             .await
@@ -564,7 +581,11 @@ async fn bind(cfg: &NetConfig, secret: SecretKey, port: u16) -> Result<Endpoint,
         b = b
             .bind_addr(SocketAddr::from(([0, 0, 0, 0], port)))
             .map_err(bind_err)?
-            .bind_addr(SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)))
+            // Without IPv6 on this machine, the port still counts for IPv4.
+            .bind_addr_with_opts(
+                SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
+                BindOpts::default().set_is_required(false),
+            )
             .map_err(bind_err)?;
     }
     if cfg.mdns && cfg.mode != NetMode::TailnetOnly {
@@ -590,17 +611,29 @@ async fn read_frame(r: &mut RecvStream, max: usize) -> Result<Vec<u8>, NetError>
 }
 
 async fn accept_loop(net: Net) {
+    let room = Arc::new(Semaphore::new(MAX_HANDSHAKES));
     while let Some(incoming) = net.inner.endpoint.accept().await {
+        // Each one costs a key exchange, also for strangers. With many at once, only those
+        // that show that their address is theirs, and no more than there's room for.
+        if room.available_permits() < MAX_HANDSHAKES / 2 && !incoming.remote_addr_validated() {
+            let _ = incoming.retry();
+            continue;
+        }
+        let Ok(place) = room.clone().try_acquire_owned() else {
+            incoming.refuse();
+            continue;
+        };
         let net = net.clone();
         tokio::spawn(async move {
-            let conn = match incoming.await {
-                Ok(c) => c,
-                Err(_) => return,
-            };
+            let Ok(Ok(conn)) = tokio::time::timeout(HELLO_TIMEOUT, async { incoming.await }).await else { return };
+            drop(place);
             let peer = DeviceId(*conn.remote_id().as_bytes());
             if !net.inner.access.knows(&peer) {
                 if debug() {
-                    eprintln!("wormdrive-net: refused {}: not a member of any folder here", peer.fmt_short());
+                    wormdrive_core::report(&format!(
+                        "wormdrive-net: refused {}: not a member of any folder here",
+                        peer.fmt_short()
+                    ));
                 }
                 conn.close(1u32.into(), b"not a member");
                 return;
@@ -825,6 +858,72 @@ mod tests {
         assert!(first.is_err() || matches!(wire::decode(&first.unwrap()), Ok(Control::Auth { .. })));
         assert!(read_frame(&mut recv, MAX_FRAME).await.is_err());
         assert!(events.try_recv().is_err());
+        a.shutdown().await;
+    }
+
+    /// A peer that doesn't do its part of a transfer: requests to it end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn transfers_with_a_broken_peer_end() {
+        let (a, _events) = device([1; 32], Vec::new()).await;
+        let (_ep, conn) = dial_as_b(&a, tls_provider()).await;
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        let b = DeviceKey::from_secret(&[2; 32]);
+        let signature = b.sign_hybrid(&auth_msg(&conn, &b.id(), &a.id()).unwrap());
+        write_frame(&mut send, &wire::encode(&Control::Auth { keys: b.identity().keys, signature })).await.unwrap();
+        let hello = Control::Hello {
+            protocol: PROTOCOL,
+            device: b.id(),
+            name: "b".into(),
+            instance: 1,
+            folders: vec![FolderHello { folder: FOLDER, role: Role::Trusted }],
+            addrs: Vec::new(),
+        };
+        write_frame(&mut send, &wire::encode(&hello)).await.unwrap();
+        assert!(wait_connected(&a, &b.id()).await);
+        // It takes nothing (more than fits in the connection's buffers).
+        let chunks = (0..60).map(|n| (ChunkId([n; 32]), vec![0; 1 << 20])).collect();
+        let put = tokio::time::timeout(Duration::from_secs(30), a.put_chunks(&b.id(), FOLDER, chunks)).await;
+        assert!(matches!(put.expect("ends"), Err(NetError::Timeout)));
+        // It answers something else.
+        let (ids, id) = (vec![ChunkId([1; 32])], b.id());
+        let get = a.get_chunks_each(&id, FOLDER, ids, |r| !matches!(r, ChunkResp::Stored { .. }));
+        let answer = async {
+            conn.accept_bi().await.unwrap(); // the one above
+            let (mut s, _r) = conn.accept_bi().await.unwrap();
+            write_frame(&mut s, &wire::encode(&ChunkResp::Stored { count: 1 })).await.unwrap();
+            s.finish().unwrap();
+            std::future::pending::<()>().await
+        };
+        let got = tokio::select! { g = get => g, () = answer => unreachable!() };
+        assert!(matches!(got, Err(NetError::Protocol(_))), "{got:?}");
+        a.shutdown().await;
+    }
+
+    /// A folder counts once, however often a greeting names it: what comes of it takes memory
+    /// for each. And the name in it can't write lines into the log.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_greeting_that_repeats_itself() {
+        let (a, events) = device([1; 32], Vec::new()).await;
+        let (_ep, conn) = dial_as_b(&a, tls_provider()).await;
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        let b = DeviceKey::from_secret(&[2; 32]);
+        let signature = b.sign_hybrid(&auth_msg(&conn, &b.id(), &a.id()).unwrap());
+        let auth = Control::Auth { keys: b.identity().keys, signature };
+        write_frame(&mut send, &wire::encode(&auth)).await.unwrap();
+        let hello = Control::Hello {
+            protocol: PROTOCOL,
+            device: b.id(),
+            name: format!("b\n[1.0s] {}", "x".repeat(10_000)),
+            instance: 1,
+            folders: vec![FolderHello { folder: FOLDER, role: Role::Trusted }; 10_000],
+            addrs: vec!["10.0.0.1:7464".into(), "10.0.0.2\n:1".into()],
+        };
+        write_frame(&mut send, &wire::encode(&hello)).await.unwrap();
+        let ev = tokio::task::spawn_blocking(move || events.recv_timeout(Duration::from_secs(10))).await.unwrap();
+        let Ok(NetEvent::Connected { name, folders, addrs, .. }) = ev else { panic!("not connected") };
+        assert_eq!(folders, [FOLDER]);
+        assert!(name.len() < 300 && !name.contains('\n'), "{name}");
+        assert_eq!(addrs, ["10.0.0.1:7464"]);
         a.shutdown().await;
     }
 

@@ -160,3 +160,98 @@ fn an_empty_folder_waits_for_a_word() {
     fs::remove_dir(r.join("lost+found")).unwrap();
     assert!(root::accept(&r, s.index()).is_err());
 }
+
+/// On some network mounts, the same directory has another inode number each time.
+#[test]
+fn a_root_whose_inode_number_changes() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path().canonicalize().unwrap().join("root");
+    let mut old = Vec::new();
+    let mut fill = |n: usize| {
+        // (Kept, so that no number is used twice.)
+        let to = t.path().join(format!("old{}", old.len()));
+        if fs::rename(&r, &to).is_ok() {
+            old.push(to);
+        }
+        fs::create_dir(&r).unwrap();
+        (0..n).for_each(|i| fs::write(r.join(format!("f{i}")), "x").unwrap());
+    };
+    fill(5);
+    let mut s = live(&r);
+    root::accept(&r, s.index()).unwrap();
+    s.scan(&[], &[RelPath::root()]).unwrap();
+    for _ in 0..3 {
+        fill(5);
+        assert!(root::check(&r, s.index()).is_err(), "it could be another one");
+        root::accept(&r, s.index()).unwrap();
+        root::accept(&r, s.index()).unwrap();
+    }
+    fill(4);
+    root::check(&r, s.index()).unwrap();
+    assert_eq!(s.scan(&[], &[RelPath::root()]).unwrap().counts.deleted, 1);
+    // The files still have to be there.
+    fill(0);
+    assert!(root::check(&r, s.index()).is_err() && root::accept(&r, s.index()).is_err());
+}
+
+/// A small disk mounted at `dir`, unmounted when dropped. None if that's not possible here
+/// (Linux: without root; `unshare -Urm` is enough).
+struct Mounted<'a>(&'a Path);
+
+fn run(cmd: &str, args: &[&str], dir: &Path) -> bool {
+    std::process::Command::new(cmd).args(args).arg(dir).output().is_ok_and(|o| o.status.success())
+}
+
+fn mounted<'a>(dir: &'a Path, image: &Path) -> Option<Mounted<'a>> {
+    let ok = if cfg!(target_os = "macos") {
+        let image = image.with_extension("dmg");
+        let make = ["create", "-size", "8m", "-fs", "ExFAT", "-volname", "wdtest", "-quiet"];
+        (image.exists() || run("hdiutil", &make, &image))
+            && run("hdiutil", &["attach", "-nobrowse", "-quiet", &image.to_string_lossy(), "-mountpoint"], dir)
+    } else {
+        run("mount", &["-t", "tmpfs", "tmpfs"], dir)
+    };
+    ok.then_some(Mounted(dir))
+}
+
+impl Drop for Mounted<'_> {
+    fn drop(&mut self) {
+        let _ = if cfg!(target_os = "macos") {
+            run("hdiutil", &["detach", "-force", "-quiet"], self.0)
+        } else {
+            run("umount", &[], self.0)
+        };
+    }
+}
+
+/// What's on a disk mounted inside the folder isn't deleted when that disk is gone.
+#[test]
+fn an_unmounted_disk_in_the_folder() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path().join("root");
+    fs::create_dir_all(r.join("disk")).unwrap();
+    let (r, image) = (r.canonicalize().unwrap(), t.path().join("image"));
+    let dir = r.join("disk");
+    let Some(disk) = mounted(&dir, &image) else { return };
+    fs::create_dir(dir.join("sub")).unwrap();
+    fs::write(dir.join("sub/f"), "x").unwrap();
+    fs::write(r.join("g"), "x").unwrap();
+    let mut s = live(&r);
+    s.scan(&[], &[RelPath::root()]).unwrap();
+    assert_eq!(s.index().mounts().unwrap(), ["disk"]);
+    drop(disk);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    fs::remove_file(r.join("g")).unwrap();
+    // As a whole, and as one file changed right before.
+    for (paths, trees) in [(vec![(rel("disk/sub/f"), Instant::now())], vec![]), (vec![], vec![RelPath::root()])] {
+        let rep = s.scan(&paths, &trees).unwrap();
+        assert!(rep.walk.failed.iter().any(|(p, why)| *p == rel("disk") && why.contains("isn't connected")));
+    }
+    let kind = |s: &LiveScanner, p: &str| s.index().get_file(p).unwrap().unwrap().kind;
+    assert_eq!((kind(&s, "disk/sub/f"), kind(&s, "g")), (FileKind::File, FileKind::Tombstone));
+    // Its files are deleted if the user says so.
+    fs::remove_dir(&dir).unwrap();
+    s.scan(&[], &[RelPath::root()]).unwrap();
+    assert_eq!(kind(&s, "disk/sub/f"), FileKind::Tombstone);
+    assert!(s.index().mounts().unwrap().is_empty());
+}

@@ -3,6 +3,12 @@
 use super::*;
 
 impl Index {
+    /// Do entries of a log past `after` wait to be applied?
+    pub fn pending_after(&self, origin: ShortId, after: u64) -> Result<bool> {
+        let mut stmt = self.conn.prepare_cached("SELECT 1 FROM pending WHERE origin_dev = ?1 AND seq > ?2 LIMIT 1")?;
+        Ok(stmt.exists(params![origin.0 as i64, after as i64])?)
+    }
+
     /// `.git` directories with remote records waiting below them.
     pub fn git_dirs_pending(&self) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare_cached(

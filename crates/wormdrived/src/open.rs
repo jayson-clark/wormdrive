@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, bail};
-use wormdrive_core::FolderId;
 use wormdrive_core::config::{self, Config, FolderConfig};
 use wormdrive_core::control::{FolderState, FolderStatus, human_bytes};
 use wormdrive_core::wire::Role;
+use wormdrive_core::{FolderId, RootId};
 use wormdrive_crypto::{DeviceKey, FolderKeys, keystore};
 use wormdrive_ignore::{IgnoreEngine, IgnoreTree};
 use wormdrive_index::Index;
@@ -44,12 +44,31 @@ pub struct Shared {
 /// Why a folder isn't synced.
 pub struct Skip {
     pub why: String,
-    /// It may work later (an unmounted disk).
-    pub later: bool,
+    pub retry: Retry,
 }
 
-fn skip<T>(why: impl ToString) -> Result<Result<T, Skip>> {
-    Ok(Err(Skip { why: why.to_string(), later: false }))
+/// When to look again at a folder that isn't synced.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Retry {
+    /// Once something about it changed, and that's a reload.
+    Never,
+    /// Once its files are there (an unmounted disk).
+    Ready,
+    /// Now and then: something about it failed (its index, its keys, watching it).
+    Open,
+}
+
+impl Skip {
+    fn new(why: impl ToString, retry: Retry) -> Skip {
+        Skip { why: why.to_string(), retry }
+    }
+}
+
+/// What goes wrong with one folder only concerns that one.
+impl From<anyhow::Error> for Skip {
+    fn from(e: anyhow::Error) -> Skip {
+        Skip::new(format!("{e:#}"), Retry::Open)
+    }
 }
 
 pub enum Opened {
@@ -61,6 +80,7 @@ pub enum Opened {
 pub struct OpenFolder {
     pub id: FolderId,
     cfg: FolderConfig,
+    git: bool,
     pub keys: Arc<FolderKeys>,
     pub root: PathBuf,
     pub dir: PathBuf,
@@ -68,6 +88,8 @@ pub struct OpenFolder {
     pub replica: Replica,
     /// For serving chunks while the folder's thread writes.
     pub ro: Arc<Mutex<Index>>,
+    tree: Arc<IgnoreTree>,
+    watcher: Watcher,
     pub served: Arc<AtomicU64>,
     pub tx: Sender<Ev>,
     rx: Receiver<Ev>,
@@ -107,51 +129,73 @@ pub fn ready(f: &FolderConfig) -> Result<()> {
     Ok(())
 }
 
-pub fn open(f: &FolderConfig, device_name: &str, signer: &DeviceKey) -> Result<Result<Opened, Skip>> {
-    let me = signer.id();
-    let id = f.folder_id()?;
-    let folder_root = match f.root_id() {
-        Ok(r) => r,
-        Err(e) => return skip(e),
-    };
-    if !f.blind
-        && let Err(e) = readable(&f.path)
-    {
-        return Ok(Err(Skip { why: e.to_string(), later: true }));
-    }
-    let dir = config::folder_dir(&id)?;
-    std::fs::create_dir_all(&dir)?;
-    let index_path = dir.join("index.db");
-    let mut index = Index::open(&index_path).with_context(|| format!("opening {}", index_path.display()))?;
-    let (tx, rx) = channel();
+/// Open a folder: whatever can fail about it alone fails here, before the network knows of it.
+pub fn open(f: &FolderConfig, cfg: &Config, signer: &DeviceKey) -> Result<Opened, Skip> {
+    let id = f.folder_id().map_err(|e| Skip::new(e, Retry::Never))?;
+    let folder_root = f.root_id().map_err(|e| Skip::new(e, Retry::Never))?;
     if f.blind {
-        let log = BlindLog::open(&index, id, folder_root, me)?;
-        if log.members().role(&me) != Some(Role::Blind) {
-            return skip("this device isn't a blind member of it");
-        }
-        let packs = PackStore::open(&dir.join("packs"))?;
-        let store: SharedStore = Arc::new(Mutex::new(BlindStore { idx: index, packs }));
-        return Ok(Ok(Opened::Blind(Box::new(OpenBlind { id, log, store, tx, rx }))));
+        return Ok(Opened::Blind(Box::new(open_blind(id, folder_root, signer)?)));
     }
-    let stored = keystore::load_folder_keys(&id)?;
-    let keys = Arc::new(FolderKeys::new(id, &stored).with_context(|| format!("keys of folder {}", f.path.display()))?);
+    readable(&f.path).map_err(|e| Skip::new(e, Retry::Ready))?;
+    let dir = config::folder_dir(&id).map_err(anyhow::Error::from)?;
+    let (index_path, mut index) = open_index(&dir)?;
     let root = std::fs::canonicalize(&f.path).with_context(|| format!("folder {}", f.path.display()))?;
-    if let Err(e) = wormdrive_scan::root::accept(&root, &index) {
-        return Ok(Err(Skip { why: e.to_string(), later: true }));
+    wormdrive_scan::root::accept(&root, &index).map_err(|e| Skip::new(e, Retry::Ready))?;
+    let opened = || -> Result<Option<OpenFolder>> {
+        let stored = keystore::load_folder_keys(&id)?;
+        let keys = FolderKeys::new(id, &stored).with_context(|| format!("keys of folder {}", f.path.display()))?;
+        let crypto = Crypto { keys: Arc::new(keys), signer: signer.clone(), root: folder_root };
+        let mut replica = Replica::open(&mut index, crypto, &cfg.device.name)?;
+        let keys = replica.keys().clone();
+        if keys.export().len() > stored.len() {
+            // A key granted to us that wasn't saved (a crash, a full disk).
+            keystore::save_folder_keys(&id, &keys.export())?;
+        }
+        if !replica.members().is_trusted(&signer.id()) {
+            return Ok(None);
+        }
+        let ro = Arc::new(Mutex::new(Index::open_readonly(&index_path)?));
+        let rules = wormdrive_ignore::folder_config(cfg, f, &root)?;
+        replica.keep_others(rules.nested_roots.iter().chain(&rules.own_dirs).cloned().collect());
+        let tree = Arc::new(IgnoreTree::new(Arc::new(IgnoreEngine::new(&root, rules))));
+        if !wormdrive_sync::apply::keeps_exec(&root) {
+            replica.no_exec();
+        }
+        let git = f.git_sync()?;
+        let (tx, rx) = channel();
+        // What happens until the folder's thread runs waits in the channel.
+        let watcher = Watcher::start(tree.clone(), ChannelSink { tx: tx.clone() }, WatchConfig::default())
+            .with_context(|| format!("watching {}", root.display()))?;
+        let (cfg, served) = (f.clone(), Arc::new(AtomicU64::new(0)));
+        Ok(Some(OpenFolder { id, cfg, git, keys, root, dir, index, replica, ro, tree, watcher, served, tx, rx }))
+    };
+    match opened()? {
+        Some(o) => Ok(Opened::Trusted(Box::new(o))),
+        None => {
+            let why = "this device isn't in the folder's membership list. Pair again with `worm join`";
+            Err(Skip::new(why, Retry::Never))
+        }
     }
-    let replica = Replica::open(&mut index, Crypto { keys, signer: signer.clone(), root: folder_root }, device_name)?;
-    let keys = replica.keys().clone();
-    if keys.export().len() > stored.len() {
-        // A key granted to us that wasn't saved (a crash, a full disk).
-        keystore::save_folder_keys(&id, &keys.export())?;
+}
+
+fn open_index(dir: &Path) -> Result<(PathBuf, Index)> {
+    config::private_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join("index.db");
+    let index = Index::open(&path).with_context(|| format!("opening {}", path.display()))?;
+    Ok((path, index))
+}
+
+fn open_blind(id: FolderId, root: RootId, signer: &DeviceKey) -> Result<OpenBlind, Skip> {
+    let me = signer.id();
+    let dir = config::folder_dir(&id).map_err(anyhow::Error::from)?;
+    let (_, idx) = open_index(&dir)?;
+    let log = BlindLog::open(&idx, id, root, me).map_err(anyhow::Error::from)?;
+    if log.members().role(&me) != Some(Role::Blind) {
+        return Err(Skip::new("this device isn't a blind member of it", Retry::Never));
     }
-    if !replica.members().is_trusted(&me) {
-        return skip("this device isn't in the folder's membership list. Pair again with `worm join`");
-    }
-    let ro = Arc::new(Mutex::new(Index::open_readonly(&index_path)?));
-    let served = Arc::new(AtomicU64::new(0));
-    let cfg = f.clone();
-    Ok(Ok(Opened::Trusted(Box::new(OpenFolder { id, cfg, keys, root, dir, index, replica, ro, served, tx, rx }))))
+    let packs = PackStore::open(&dir.join("packs")).map_err(anyhow::Error::from)?;
+    let (tx, rx) = channel();
+    Ok(OpenBlind { id, log, store: Arc::new(Mutex::new(BlindStore { idx, packs })), tx, rx })
 }
 
 pub fn folder_status(f: &FolderConfig) -> FolderStatus {
@@ -191,17 +235,19 @@ impl OpenBlind {
 
 impl OpenFolder {
     /// The folder's thread, and what watches its files.
-    pub fn start(self, cfg: &Config, sh: &Shared) -> Result<(JoinHandle<()>, Watcher)> {
-        let OpenFolder { id, cfg: f, keys, root, dir, index, replica, ro, served, tx, rx } = self;
+    pub fn start(self, sh: &Shared) -> Result<(JoinHandle<()>, Watcher)> {
+        let OpenFolder { id, cfg: f, git, keys, root, dir, index, replica, ro, tree, watcher, served, tx, rx } = self;
         let key = keys.chunk_key();
         let label =
             root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| id.to_hex()[..8].into());
-        let rules = wormdrive_ignore::folder_config(cfg, &f, &root)?;
-        let tree = Arc::new(IgnoreTree::new(Arc::new(IgnoreEngine::new(&root, rules))));
         let trash = dir.join("trash");
-        let applier = Arc::new(Applier::new(tree.clone(), trash.clone()));
+        let mut applier = Applier::new(tree.clone(), trash.clone());
+        if wormdrive_scan::root::unstable(&index).unwrap_or_default() {
+            applier.unstable_root();
+        }
+        let applier = Arc::new(applier);
         let keys: SharedKeys = Arc::new(RwLock::new(keys));
-        let scanner = LiveScanner::new(tree.clone(), index, key.clone());
+        let scanner = LiveScanner::new(tree, index, key.clone());
         let ctx = Arc::new(StageCtx {
             root: root.clone(),
             trash,
@@ -221,13 +267,11 @@ impl OpenFolder {
             root.display(),
             &id.to_hex()[..8],
             if applier.case_insensitive() { ", case-insensitive filesystem" } else { "" },
-            if f.git_sync()? { "" } else { ", .git not synced" }
+            if git { "" } else { ", .git not synced" }
         ));
         let name = format!("folder-{label}");
-        let actor = FolderActor::new(label, scanner, Folder::new(replica), ctx, tx.clone(), folder_status(&f), sh);
+        let actor = FolderActor::new(label, scanner, Folder::new(replica), ctx, tx, folder_status(&f), sh);
         let thread = std::thread::Builder::new().name(name).spawn(move || actor.run(rx))?;
-        let watcher = Watcher::start(tree, ChannelSink { tx }, WatchConfig::default())
-            .with_context(|| format!("watching {}", root.display()))?;
         Ok((thread, watcher))
     }
 }

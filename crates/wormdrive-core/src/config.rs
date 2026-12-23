@@ -303,12 +303,14 @@ impl Config {
             Ok(s) => {
                 let c: Config =
                     toml::from_str(&s).map_err(|e| ConfigError::Parse { path: path.into(), err: e.to_string() })?;
-                match c.folders.iter().find(|f| !f.blind && is_empty(&f.path)) {
-                    Some(f) => {
-                        Err(ConfigError::Parse { path: path.into(), err: format!("folder {} has no path", f.id) })
+                for f in &c.folders {
+                    let wrong = |err: String| ConfigError::Parse { path: path.into(), err };
+                    f.folder_id().map_err(|e| wrong(e.to_string()))?;
+                    if !f.blind && is_empty(&f.path) {
+                        return Err(wrong(format!("folder {} has no path", f.id)));
                     }
-                    None => Ok(c),
                 }
+                Ok(c)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
             Err(err) => Err(ConfigError::Io { path: path.into(), err }),
@@ -426,6 +428,27 @@ pub fn data_dir() -> Result<PathBuf, ConfigError> {
     Ok(base.join("wormdrive"))
 }
 
+/// Where wormdrive keeps its own files, as far as they exist: keys, indexes, the config. They
+/// never sync: they'd give this device's identity to others.
+pub fn own_dirs() -> Vec<PathBuf> {
+    [data_dir(), config_dir()].into_iter().flatten().filter_map(|d| std::fs::canonicalize(d).ok()).collect()
+}
+
+/// Make a directory in the data dir. Only this user can look into the data dir: the indexes
+/// have the names of all files.
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    if let Ok(data) = data_dir()
+        && dir.starts_with(&data)
+        && std::fs::metadata(&data)?.permissions().mode() & 0o077 != 0
+    {
+        // (Some disks have no permissions.)
+        let _ = std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
 /// `$WORMDRIVE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/wormdrive`, else `~/.config/wormdrive`.
 pub fn config_dir() -> Result<PathBuf, ConfigError> {
     if let Some(d) = std::env::var_os("WORMDRIVE_CONFIG_DIR").filter(|v| !v.is_empty()) {
@@ -469,7 +492,11 @@ mod tests {
     fn inline_lists() {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("config.toml");
-        std::fs::write(&p, "peer = []\nfolder = [{ id = \"00\", root = \"r\", path = \"/a\" }]\n").unwrap();
+        std::fs::write(
+            &p,
+            "peer = []\nfolder = [{ id = \"00000000000000000000000000000000\", root = \"r\", path = \"/a\" }]\n",
+        )
+        .unwrap();
         let mut c = Config::load(&p).unwrap();
         c.save(&p).unwrap();
         assert_eq!(Config::load(&p).unwrap().folders.len(), 1);
@@ -528,13 +555,22 @@ mod tests {
         assert_eq!(Config::load(&p).unwrap().peers, c.peers);
     }
 
+    /// Everything that shows an id relies on it being one.
+    #[test]
+    fn ids_are_checked() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("config.toml");
+        std::fs::write(&p, "[[folder]]\nid = \"0é\"\nroot = \"r\"\npath = \"/a\"\n").unwrap();
+        assert!(matches!(Config::load(&p), Err(ConfigError::Parse { .. })));
+    }
+
     /// A folder's own rules stay with that folder, however the list changes.
     #[test]
     fn ignore_settings_survive_a_save() {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("config.toml");
-        let mine = "[[folder]]\nid = \"01\"\nroot = \"r\"\npath = \"/a\"\n\n[folder.ignore]\n# discs\nrules = [\"*.iso\"]\n\n\
-                    [[folder]]\nid = \"02\"\nroot = \"r\"\npath = \"/b\"\n";
+        let mine = "[[folder]]\nid = \"01010101010101010101010101010101\"\nroot = \"r\"\npath = \"/a\"\n\n[folder.ignore]\n# discs\nrules = [\"*.iso\"]\n\n\
+                    [[folder]]\nid = \"02020202020202020202020202020202\"\nroot = \"r\"\npath = \"/b\"\n";
         std::fs::write(&p, mine).unwrap();
         let mut c = Config::load(&p).unwrap();
         let rules = IgnoreSettings { rules: vec!["*.iso".into()], rescue: true, use_gitignore: true };
@@ -542,13 +578,13 @@ mod tests {
         c.save(&p).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), mine);
         c.folders.swap(0, 1);
-        c.folders.push(FolderConfig { id: "03".into(), path: "/a/c".into(), ignore: None, ..c.folders[0].clone() });
+        c.folders.push(FolderConfig { id: "03".repeat(16), path: "/a/c".into(), ignore: None, ..c.folders[0].clone() });
         c.save(&p).unwrap();
         let back = Config::load(&p).unwrap();
         assert_eq!(format!("{:?}", back.folders), format!("{:?}", c.folders));
         assert!(std::fs::read_to_string(&p).unwrap().contains("# discs"));
-        assert_eq!(back.folder_around(Path::new("/a/c/d")).unwrap().id, "03");
-        assert_eq!(back.folder_around(Path::new("/a/x")).unwrap().id, "01");
+        assert_eq!(back.folder_around(Path::new("/a/c/d")).unwrap().id, "03".repeat(16));
+        assert_eq!(back.folder_around(Path::new("/a/x")).unwrap().id, "01".repeat(16));
     }
 
     #[test]

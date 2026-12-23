@@ -47,7 +47,8 @@ impl Harness {
                 let _ = tx.send(Committed { changes: r.changes.clone(), burst: batch.burst, timing });
             }),
         );
-        let watcher = Watcher::start(tree, sink, WatchConfig::default()).unwrap();
+        let cfg = WatchConfig { rewatch: Duration::from_millis(200), ..WatchConfig::default() };
+        let watcher = Watcher::start(tree, sink, cfg).unwrap();
         let h = Harness { root, index_path, rx, _watcher: watcher, _dir: dir };
         h.next(); // startup scan
         // FSEvents can replay events from just before the stream started: let them pass.
@@ -281,4 +282,47 @@ fn git_checkout_is_one_batch() {
     // 750 modified + 500 deleted files + 5 dirs + 500 added files + 6 dirs
     let b = batches.iter().max_by_key(|b| worktree(b)).unwrap();
     assert!(worktree(b) >= 1580 && b.burst, "checkout took {git_took:?}; batches: {summary:#?}");
+}
+
+/// A directory that couldn't be read at first is watched once it can be. (On macOS, all are
+/// always watched.)
+#[test]
+#[cfg(target_os = "linux")]
+fn directories_that_become_readable() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+    let h = Harness::new(|r| {
+        fs::create_dir_all(r.join("d/sub")).unwrap();
+        fs::write(r.join("d/f"), "x").unwrap();
+        mode(&r.join("d"), 0);
+    });
+    if fs::read_dir(h.root.join("d")).is_ok() {
+        return; // root reads anything
+    }
+    mode(&h.root.join("d"), 0o755);
+    h.until(|c| c.iter().any(|c| c.path == "d/f"));
+    std::thread::sleep(Duration::from_millis(300));
+    fs::write(h.root.join("d/sub/new"), "x").unwrap();
+    h.until(|c| c.iter().any(|c| c.path == "d/sub/new"));
+}
+
+/// A disk mounted in the folder while it's watched. (Needs `unshare -Urm`, or root.)
+#[test]
+#[cfg(target_os = "linux")]
+fn a_disk_mounted_later() {
+    let h = Harness::new(|r| fs::create_dir(r.join("disk")).unwrap());
+    let dir = h.root.join("disk");
+    let run = |cmd: &str, args: &[&str]| {
+        std::process::Command::new(cmd).args(args).arg(&dir).output().is_ok_and(|o| o.status.success())
+    };
+    if !run("mount", &["-t", "tmpfs", "tmpfs"]) {
+        return;
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    fs::write(dir.join("f"), "x").unwrap();
+    h.until(|c| c.iter().any(|c| c.path == "disk/f"));
+    assert!(run("umount", &[]));
+    std::thread::sleep(Duration::from_millis(500));
+    fs::write(dir.join("g"), "x").unwrap();
+    h.until(|c| c.iter().any(|c| c.path == "disk/g"));
 }

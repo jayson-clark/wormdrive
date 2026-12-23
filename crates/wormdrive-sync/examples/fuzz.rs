@@ -22,6 +22,7 @@ fn main() {
     });
 
     let only_removals = args.iter().any(|a| a == "--removals");
+    let only_rollbacks = args.iter().any(|a| a == "--rollbacks");
 
     let start = Instant::now();
     let deadline = seconds.map(|s| start + Duration::from_secs(s));
@@ -49,6 +50,7 @@ fn main() {
                     steps: 100 + rng.below(1500),
                     big_files: rng.chance(20),
                     resets: rng.chance(30),
+                    rollbacks: only_rollbacks || rng.chance(25),
                     git: rng.chance(40),
                     like_git: false,
                     failures: rng.chance(40),
@@ -77,12 +79,13 @@ fn main() {
                 failures.fetch_add(1, Ordering::Relaxed);
                 let head: String = err.lines().next().unwrap_or("").to_string();
                 println!(
-                    "FAIL seed {seed} {cfg:?}: {head}\n  replay: WD_SIM_SEED={seed} WD_SIM_DEVICES={} WD_SIM_STEPS={}{}{}{}{}{} \
+                    "FAIL seed {seed} {cfg:?}: {head}\n  replay: WD_SIM_SEED={seed} WD_SIM_DEVICES={} WD_SIM_STEPS={}{}{}{}{}{}{} \
                      cargo test --release -p wormdrive-sync --test sim one_seed -- --nocapture",
                     cfg.devices,
                     cfg.steps,
                     if cfg.big_files { " WD_SIM_BIG=1" } else { "" },
                     if cfg.resets { " WD_SIM_RESETS=1" } else { "" },
+                    if cfg.rollbacks { " WD_SIM_ROLLBACKS=1" } else { "" },
                     if cfg.git { " WD_SIM_GIT=1" } else { "" },
                     if cfg.failures { " WD_SIM_FAILURES=1" } else { "" },
                     if cfg.removals { " WD_SIM_REMOVALS=1" } else { "" }

@@ -169,6 +169,16 @@ impl FolderActor {
         s.conflicts = idx.conflict_copies().unwrap_or_default();
         s.collisions = idx.collisions().unwrap_or_default();
         s.problems = self.problems.list();
+        let still = |(p, _): &(String, String)| idx.pending_for(p).is_ok_and(|w| !w.is_empty());
+        s.problems.extend(self.unwatched.clone());
+        s.problems.extend(
+            self.applier
+                .waiting()
+                .into_iter()
+                .filter(still)
+                .take(100)
+                .map(|(p, why)| format!("{p}: can't write it: {why}")),
+        );
         s.rescued = rescued(idx);
         if std::mem::take(&mut self.git.refs_changed) {
             s.diverged = wormdrive_sync::gitapply::kept_refs(idx, &self.ctx.root)

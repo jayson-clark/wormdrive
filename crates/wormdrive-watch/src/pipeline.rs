@@ -27,9 +27,16 @@ pub trait Sink: Send + 'static {
     /// Scan and commit `batch`. Return the paths that were still changing, to retry.
     fn process(&mut self, batch: &Batch) -> Vec<DirtyPath>;
 
-    /// A backend problem (e.g. inotify watch limit).
+    /// A backend problem.
     fn error(&mut self, message: &str) {
-        eprintln!("wormdrive: {message}");
+        wormdrive_core::report(&format!("wormdrive: {message}"));
+    }
+
+    /// Why some directories aren't watched (e.g. the inotify limit), or that all are again.
+    fn unwatched(&mut self, why: Option<String>) {
+        if let Some(w) = why {
+            self.error(&w);
+        }
     }
 }
 
@@ -42,6 +49,8 @@ pub struct WatchConfig {
     pub startup_scan: bool,
     /// Periodic safety-net scan.
     pub safety_scan: Option<Duration>,
+    /// How often to try again to watch directories that couldn't be (Linux).
+    pub rewatch: Duration,
 }
 
 impl Default for WatchConfig {
@@ -51,6 +60,7 @@ impl Default for WatchConfig {
             fsevent_latency: Duration::from_millis(5),
             startup_scan: true,
             safety_scan: Some(Duration::from_secs(60 * 60)),
+            rewatch: Duration::from_secs(60),
         }
     }
 }
@@ -67,7 +77,7 @@ impl Watcher {
     pub fn start<S: Sink>(tree: Arc<IgnoreTree>, sink: S, cfg: WatchConfig) -> io::Result<Watcher> {
         let root = tree.engine().root().to_path_buf();
         let (tx, rx) = mpsc::channel();
-        let guard = backend::start(&root, tree.clone(), tx.clone(), cfg.fsevent_latency)?;
+        let guard = backend::start(&root, tree.clone(), tx.clone(), &cfg)?;
         let mut pipeline = Pipeline { root, tree, settler: Settler::new(cfg.settle.clone()), sink };
         let thread =
             std::thread::Builder::new().name("wormdrive-watch".into()).spawn(move || pipeline.run(rx, &cfg))?;
@@ -195,6 +205,7 @@ impl<S: Sink> Pipeline<S> {
         match msg {
             Msg::Stop => return false,
             Msg::Error(e) => self.sink.error(&e),
+            Msg::Unwatched(why) => self.sink.unwatched(why),
             Msg::Rescan { path, at, .. } => {
                 let rel = path.and_then(|p| self.rel(&p)).unwrap_or_default();
                 self.tree.invalidate_subtree(&rel);

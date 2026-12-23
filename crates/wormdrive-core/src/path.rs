@@ -1,9 +1,12 @@
 //! Relative paths as wormdrive stores and sends them: `/`-separated,
 //! NFC-normalized UTF-8, relative to the folder root.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
@@ -121,8 +124,9 @@ impl RelPath {
                 && self.0.as_bytes()[ancestor.0.len()] == b'/')
     }
 
-    /// The absolute path under `root`. On Linux, a name may be stored decomposed (NFD,
-    /// from an archive made on a Mac): then that's the name returned.
+    /// The absolute path under `root`. On Linux, a name can be stored in another form than
+    /// NFC (decomposed, from an archive made on a Mac; with the ohm sign for an omega): then
+    /// the name returned is the one it has.
     pub fn to_path(&self, root: &Path) -> PathBuf {
         let mut p = root.to_path_buf();
         for c in self.components() {
@@ -138,6 +142,8 @@ impl RelPath {
                 let decomposed = p.with_file_name(c.nfd().collect::<String>());
                 if decomposed.symlink_metadata().is_ok() {
                     p = decomposed;
+                } else if let Some(name) = p.parent().and_then(|d| stored_as(d, c)) {
+                    p.set_file_name(name);
                 }
             }
         }
@@ -161,6 +167,31 @@ impl fmt::Debug for RelPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "RelPath({:?})", self.0)
     }
+}
+
+/// The names in a directory (as of its mtime) that aren't NFC, by what they are in NFC.
+type Names = (PathBuf, std::time::SystemTime, HashMap<String, String>);
+
+/// The name in `dir` that `name` is the NFC form of, if it isn't `name` itself. The last
+/// directory looked at is remembered: many of its names can be looked for in a row.
+fn stored_as(dir: &Path, name: &str) -> Option<String> {
+    static LAST: Mutex<Option<Names>> = Mutex::new(None);
+    let changed = dir.metadata().ok()?.modified().ok()?;
+    let mut last = LAST.lock().ok()?;
+    if let Some((d, at, names)) = &*last
+        && d == dir
+        && *at == changed
+    {
+        return names.get(name).cloned();
+    }
+    let all = std::fs::read_dir(dir).ok()?.flatten().filter_map(|e| e.file_name().into_string().ok());
+    let names: HashMap<String, String> = all.map(|n| (nfc(&n), n)).filter(|(c, n)| c != n).collect();
+    let found = names.get(name).cloned();
+    // Right after a change, another one could leave the same mtime.
+    if changed.elapsed().is_ok_and(|t| t > Duration::from_millis(100)) {
+        *last = Some((dir.to_path_buf(), changed, names));
+    }
+    found
 }
 
 /// NFC-normalize, skipping the allocation-heavy path for strings that already are.
@@ -202,6 +233,19 @@ mod tests {
         let at = |p: &str| RelPath::new(p).unwrap().to_path(&t);
         assert_eq!(at("\u{e9}/\u{fc}.txt"), t.join("e\u{301}/u\u{308}.txt"));
         assert_eq!(at("\u{e9}/new-\u{e9}"), t.join("e\u{301}/new-\u{e9}"));
+        // The ohm sign and a Hindi letter: NFC has others for them, and there's no way back.
+        for name in ["10 \u{2126}", "\u{958}.txt"] {
+            std::fs::write(t.join(name), "").unwrap();
+            let p = RelPath::root().join(name).unwrap();
+            assert_ne!(p.as_str(), name);
+            assert_eq!(p.to_path(&t), t.join(name));
+        }
+        // Remembered, and looked at again after a change.
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(at("10 \u{3a9}"), t.join("10 \u{2126}"));
+        std::fs::rename(t.join("10 \u{2126}"), t.join("5 \u{2126}")).unwrap();
+        assert_eq!(at("5 \u{3a9}"), t.join("5 \u{2126}"));
+        assert_eq!(at("10 \u{3a9}"), t.join("10 \u{3a9}"));
         std::fs::remove_dir_all(&t).unwrap();
     }
 

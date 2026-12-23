@@ -11,7 +11,7 @@
 //!    report the resulting stat so the index can record it (echo suppression: the
 //!    watcher's event for our own write finds a stat match).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -20,6 +20,7 @@ use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use wormdrive_chunk::{ChunkId, ChunkKey, ChunkRef, ContentHash};
 use wormdrive_core::disk::{self, Disk};
@@ -41,12 +42,16 @@ pub enum Check {
     /// Another name differing only in case (or Unicode normalization) is already
     /// there, on a filesystem that treats them as the same (docs/internals/sync-model.md, "Case collisions").
     Collision(String),
+    /// It's on a disk mounted inside the folder that isn't connected.
+    Away,
 }
 
 pub struct Applier {
     root: PathBuf,
     /// Which directory that was at first ([`disk::dir_id`]).
     root_id: Option<[u8; 24]>,
+    /// Only the disk it's on, where the other changes for no reason.
+    root_dev: Option<u64>,
     tree: Arc<IgnoreTree>,
     trash: PathBuf,
     case_insensitive: bool,
@@ -56,6 +61,8 @@ pub struct Applier {
     trashed: Mutex<Vec<TrashEntry>>,
     /// Directories installed into, not synced yet.
     unsynced: Mutex<std::collections::BTreeSet<PathBuf>>,
+    /// See [`Applier::waiting`].
+    waiting: Mutex<BTreeMap<String, String>>,
     /// Files staged before this are covered by a barrier ([`Applier::barrier`]).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     barrier: AtomicU64,
@@ -129,11 +136,13 @@ impl Applier {
         Applier {
             root,
             root_id,
+            root_dev: None,
             tree,
             trash,
             case_insensitive,
             trashed: Mutex::new(Vec::new()),
             unsynced: Mutex::default(),
+            waiting: Mutex::default(),
             barrier: AtomicU64::new(0),
             swaps: true,
             #[cfg(test)]
@@ -141,9 +150,47 @@ impl Applier {
         }
     }
 
+    /// Temp files among `found`, last changed longer than `older` ago: a crash left them. They
+    /// can be what someone had at a path that was being replaced, so they go to trash.
+    pub fn sweep<'a>(&self, found: impl Iterator<Item = &'a RelPath>, older: Duration) -> usize {
+        let stamp = wormdrive_core::record::utc_minute(wormdrive_core::now_ns()).replace('-', "T");
+        let before = wormdrive_core::now_ns() - older.as_nanos() as i64;
+        let old = |abs: &Path| {
+            fs::symlink_metadata(abs).ok().filter(|m| m.ctime() * 1_000_000_000 + m.ctime_nsec() <= before)
+        };
+        let mut n = 0;
+        for rel in found.filter(|r| is_wd_temp(r.file_name())) {
+            let abs = rel.to_path(&self.root);
+            let Some(m) = old(&abs) else { continue };
+            let gone = if m.is_file() && m.len() == 0 {
+                fs::remove_file(&abs)
+            } else {
+                self.to_trash(rel.as_str(), &abs, &self.trash.join(&stamp), true).map(|_| ())
+            };
+            match gone {
+                Ok(()) => n += 1,
+                Err(e) => wormdrive_core::report(&format!("wormdrive: can't clean up {rel}: {e}")),
+            }
+        }
+        n
+    }
+
+    /// The root's inode number says nothing here (`wormdrive_scan::root::unstable`).
+    pub fn unstable_root(&mut self) {
+        self.root_dev = fs::metadata(&self.root).ok().map(|m| m.dev());
+    }
+
+    /// Paths that couldn't be written the last time, and why.
+    pub fn waiting(&self) -> Vec<(String, String)> {
+        self.waiting.lock().expect("waiting lock").iter().map(|(p, w)| (p.clone(), w.clone())).collect()
+    }
+
     /// Is the root still the directory it was? Not if its disk was disconnected: nothing
     /// must be written into the mount point.
     fn root_there(&self) -> bool {
+        if let Some(dev) = self.root_dev {
+            return fs::metadata(&self.root).is_ok_and(|m| m.is_dir() && m.dev() == dev);
+        }
         self.root_id.is_some() && disk::dir_id(&self.root).ok() == self.root_id
     }
 
@@ -193,6 +240,10 @@ impl Applier {
     pub fn check(&self, idx: &Index, job: &Job) -> Check {
         if !self.root_there() {
             return Check::Stale(vec![job.path.clone()]);
+        }
+        let on_disk = idx.away(&self.root, &job.path);
+        if !matches!(on_disk, Ok(None)) {
+            return Check::Away;
         }
         let mut stale = Vec::new();
         let mut targets: Vec<(&str, &Base, &Record)> = vec![(job.path.as_str(), &job.base, &job.target)];
@@ -336,6 +387,7 @@ impl Applier {
             Check::Ok => {}
             Check::Stale(_) => return Outcome::Stale { job },
             Check::Ignored => return Outcome::Ignored { job },
+            Check::Away => return Outcome::Unavailable { job },
             Check::Collision(p) if p == job.path => return Outcome::Collision { job },
             // A conflict copy's name collides: rare enough to just try again later.
             Check::Collision(_) => return Outcome::Unavailable { job },
@@ -360,11 +412,15 @@ impl Applier {
                 Ok(()) => dirs.extend(self.abs(&r.path).ok().and_then(|p| p.parent().map(Path::to_path_buf))),
                 Err(Place::Stale) => return Outcome::Stale { job },
                 Err(Place::Later(why)) => {
-                    eprintln!("wormdrive: can't write {} yet: {why}", r.path);
+                    let known = self.waiting.lock().expect("waiting lock").insert(job.path.clone(), why.clone());
+                    if known.as_ref() != Some(&why) {
+                        wormdrive_core::report(&format!("wormdrive: can't write {} yet: {why}", r.path));
+                    }
                     return Outcome::Unavailable { job };
                 }
             }
         }
+        self.waiting.lock().expect("waiting lock").remove(&job.path);
         self.unsynced.lock().expect("unsynced lock").extend(dirs);
         Outcome::Done { job, written }
     }
@@ -489,6 +545,10 @@ impl Applier {
             FileKind::File => {
                 let mut staged = staged.ok_or_else(|| Place::Later("content not staged".into()))?;
                 self.ensure_dir(&r.path, written).map_err(io)?;
+                if let Some(old) = row.filter(|o| o.kind == FileKind::File) {
+                    let mode = fs::Permissions::from_mode(mode_after(old.mode, r.exec));
+                    fs::set_permissions(&staged.tmp, mode).map_err(io)?;
+                }
                 let ours = fs::symlink_metadata(&staged.tmp).map_err(io)?;
                 self.replace(&r.path, &abs, row, &mut staged, trash)?;
                 #[cfg(test)]
@@ -538,17 +598,19 @@ impl Applier {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::Unsupported || rename::unsupported(&e) => {
                 // Copy first, then look again, right before replacing it.
-                self.to_trash(rel, abs, trash, false).map_err(io)?;
-                if !is_row(abs, row, true) {
-                    return Err(Place::Stale);
+                let copy = self.to_trash(rel, abs, trash, false).map_err(io)?;
+                let done =
+                    if is_row(abs, row, true) { fs::rename(&staged.tmp, abs).map_err(io) } else { Err(Place::Stale) };
+                if done.is_err() {
+                    self.untrash(&copy); // or each try would leave one
                 }
-                return fs::rename(&staged.tmp, abs).map_err(io);
+                return done;
             }
             Err(e) => return Err(changed(e)),
         }
         let failed = if is_row(&staged.tmp, row, true) {
             match self.to_trash(rel, &staged.tmp, trash, true) {
-                Ok(()) => return Ok(()),
+                Ok(_) => return Ok(()),
                 Err(e) => io(e),
             }
         } else {
@@ -578,7 +640,7 @@ impl Applier {
         }
         let failed = if is_row(&out, row, true) {
             match self.to_trash(rel, &out, trash, true) {
-                Ok(()) => return Ok(()),
+                Ok(_) => return Ok(()),
                 Err(e) => Place::Later(e.to_string()),
             }
         } else {
@@ -587,7 +649,7 @@ impl Applier {
         if let Err(e) = rename::no_replace(&out, abs) {
             // Something newer is there already.
             if self.to_trash(rel, &out, trash, true).is_err() {
-                eprintln!("wormdrive: {rel}: {e}; an earlier version is in {}", out.display());
+                wormdrive_core::report(&format!("wormdrive: {rel}: {e}; an earlier version is in {}", out.display()));
             }
         }
         Err(failed)
@@ -599,12 +661,22 @@ impl Applier {
     fn remove_dir(&self, rel: &str, abs: &Path, trash: &Path) -> Result<(), Place> {
         let io = |e: io::Error| Place::Later(e.to_string());
         let Ok(rel_path) = RelPath::new(rel) else { return Err(Place::Stale) };
+        if self.tree.engine().config().holds_others(&rel_path) {
+            return Err(Place::Later("it has another folder in it".into()));
+        }
         let entries: Vec<_> = fs::read_dir(abs).map_err(io)?.flatten().collect();
         for e in &entries {
             let name = e.file_name();
-            let Some(name) = name.to_str() else { return Err(Place::Stale) };
+            let Some(name) = name.to_str() else {
+                // Never synced, so it's only here: not ours to take.
+                return Err(Place::Later(format!("{} is in it, which isn't synced", Path::new(&name).display())));
+            };
             let Ok(child) = rel_path.join(name) else { return Err(Place::Stale) };
             let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+            // Sockets and the like are never synced either, but there's nothing in them.
+            if e.file_type().is_ok_and(|t| !t.is_dir() && !t.is_file() && !t.is_symlink()) {
+                continue;
+            }
             if !self.tree.lookup(&child, is_dir).is_ignored() && !is_wd_temp(name) {
                 return Err(Place::Stale);
             }
@@ -625,7 +697,7 @@ impl Applier {
 
     /// Keep `abs` in trash. With `remove`, it's moved there; otherwise it's hard
     /// linked (the caller is about to rename over it).
-    pub(crate) fn to_trash(&self, rel: &str, abs: &Path, trash: &Path, remove: bool) -> io::Result<()> {
+    pub(crate) fn to_trash(&self, rel: &str, abs: &Path, trash: &Path, remove: bool) -> io::Result<PathBuf> {
         let dest = trash_dest(trash, rel);
         if let Some(p) = dest.parent() {
             fs::create_dir_all(p)?;
@@ -658,9 +730,18 @@ impl Applier {
             });
         }
         match (remove && !moved, md.is_dir()) {
-            (false, _) => Ok(()),
-            (true, true) => fs::remove_dir_all(abs),
-            (true, false) => fs::remove_file(abs),
+            (false, _) => {}
+            (true, true) => fs::remove_dir_all(abs)?,
+            (true, false) => fs::remove_file(abs)?,
+        }
+        Ok(dest)
+    }
+
+    /// Forget the copy of a file that was just put in trash at `dest`.
+    fn untrash(&self, dest: &Path) {
+        let rel = dest.strip_prefix(&self.trash).unwrap_or(dest).to_string_lossy();
+        if fs::remove_file(dest).is_ok() {
+            self.trashed.lock().expect("trashed lock").retain(|e| e.trash_path != rel);
         }
     }
 }
@@ -832,6 +913,17 @@ fn is_row(abs: &Path, row: Option<&FileRow>, moved: bool) -> bool {
     row.is_some_and(|r| fs::symlink_metadata(abs).is_ok_and(|m| is(abs, &m, r, moved)))
 }
 
+/// Who may read and write a file is up to this device: an edit from another one doesn't
+/// change that (a private `.env` stays private). Whether it can be run is synced.
+fn mode_after(old: u32, exec: bool) -> u32 {
+    let old = old & 0o777;
+    match exec {
+        true if old & 0o111 == 0 => old | (old & 0o444) >> 2,
+        true => old,
+        false => old & !0o111,
+    }
+}
+
 /// A new temp file name in `dir`.
 fn temp_in(dir: &Path) -> PathBuf {
     let mut rnd = [0u8; 8];
@@ -901,9 +993,26 @@ fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
         Ok(())
     } else if m.file_type().is_symlink() {
         std::os::unix::fs::symlink(fs::read_link(src)?, dst)
-    } else {
+    } else if m.is_file() {
         fs::copy(src, dst).map(|_| ())
+    } else {
+        Ok(()) // a pipe would block, a device has no end
     }
+}
+
+/// Does the filesystem at `root` keep whether a file can be run? exFAT says yes of all.
+pub fn keeps_exec(root: &Path) -> bool {
+    let tmp = temp_in(root);
+    let mode = |m: u32| {
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(m)).is_ok()
+            && fs::symlink_metadata(&tmp).is_ok_and(|md| (md.mode() & 0o111 != 0) == (m & 0o111 != 0))
+    };
+    if File::create(&tmp).is_err() {
+        return true; // can't tell
+    }
+    let keeps = mode(0o644) && mode(0o755);
+    let _ = fs::remove_file(&tmp);
+    keeps
 }
 
 fn probe_case_insensitive(root: &Path) -> bool {
@@ -1143,5 +1252,153 @@ mod tests {
             assert!(root.join("f").exists());
             assert!(a.trashed.lock().unwrap().is_empty());
         } // else: root may write anywhere
+    }
+
+    /// Where files can't be swapped, the old one is copied to trash first. If replacing it
+    /// fails then, each try would leave one more.
+    #[test]
+    fn a_failed_replace_leaves_nothing_in_trash() {
+        let t = tempfile::tempdir().unwrap();
+        let mut a = applier(t.path());
+        a.swaps = false;
+        let (d, trash) = (a.root().join("d"), t.path().join("trash"));
+        fs::create_dir(&d).unwrap();
+        fs::write(d.join("f"), "old").unwrap();
+        let mode = |m| fs::set_permissions(&d, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o555);
+        let outcome = put(&a, rec("d/f", FileKind::File, "remote"));
+        mode(0o755);
+        if matches!(outcome, Outcome::Done { .. }) {
+            return; // root may write anywhere
+        }
+        assert!(matches!(outcome, Outcome::Unavailable { .. }));
+        assert_eq!(a.waiting().len(), 1);
+        assert_eq!(fs::read_to_string(d.join("f")).unwrap(), "old");
+        assert!(a.take_trashed().is_empty());
+        let now = fs::read_dir(&trash).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(fs::read_dir(now.join("d")).unwrap().count(), 0);
+        assert!(matches!(put(&a, rec("d/f", FileKind::File, "remote")), Outcome::Done { .. }));
+        assert!(a.waiting().is_empty());
+    }
+
+    /// Who may read a file is this device's business; whether it's a program is synced.
+    #[test]
+    fn a_private_file_stays_private() {
+        for (old, exec, new) in
+            [(0o600, false, 0o600), (0o600, true, 0o700), (0o750, false, 0o640), (0o664, false, 0o664)]
+        {
+            let t = tempfile::tempdir().unwrap();
+            let a = applier(t.path());
+            let f = a.root().join(".env");
+            fs::write(&f, "old").unwrap();
+            fs::set_permissions(&f, fs::Permissions::from_mode(old)).unwrap();
+            let target = Record { exec, ..rec(".env", FileKind::File, "remote") };
+            let Outcome::Done { written, .. } = put(&a, target) else { panic!("{old:o}") };
+            assert_eq!(fs::metadata(&f).unwrap().mode() & 0o777, new);
+            assert!(a.disk_matches(".env", Some(&written[0].row)));
+        }
+    }
+
+    fn fifo(p: &Path) {
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL-terminated string that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+    }
+
+    /// What never syncs in a directory that goes away: a pipe goes with it, a file whose
+    /// name can't be synced keeps it, and the user is told.
+    #[test]
+    fn removed_directories_with_things_that_never_sync() {
+        let t = tempfile::tempdir().unwrap();
+        let a = applier(t.path());
+        let dir = a.root().join("d");
+        fs::create_dir(&dir).unwrap();
+        fifo(&dir.join("pipe"));
+        // (APFS refuses such names.)
+        let odd = dir.join(OsStr::from_bytes(b"caf\xe9"));
+        if fs::write(&odd, "only here").is_ok() {
+            assert!(matches!(put(&a, rec("d", FileKind::Tombstone, "")), Outcome::Unavailable { .. }));
+            assert!(a.waiting()[0].1.contains("isn't synced"));
+            assert!(dir.join("pipe").exists());
+            fs::remove_file(&odd).unwrap();
+        }
+        assert!(matches!(put(&a, rec("d", FileKind::Tombstone, "")), Outcome::Done { .. }));
+        assert!(!dir.exists() && a.waiting().is_empty());
+    }
+
+    /// Reading a pipe waits for someone to write into it.
+    #[test]
+    fn pipes_arent_copied() {
+        let t = tempfile::tempdir().unwrap();
+        let (from, to) = (t.path().join("a"), t.path().join("b"));
+        fs::create_dir(&from).unwrap();
+        fs::write(from.join("f"), "x").unwrap();
+        fifo(&from.join("pipe"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(copy_tree(&from, &to).is_ok()));
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(true));
+        assert_eq!(fs::read_dir(t.path().join("b")).unwrap().count(), 1);
+    }
+
+    /// Temp files that a crash left can hold what someone saved.
+    #[test]
+    fn old_temp_files_go_to_trash() {
+        let t = tempfile::tempdir().unwrap();
+        let a = applier(t.path());
+        for (name, text) in [(".~wd-1.tmp", "mine"), (".~wd-2.tmp", ""), ("doc", "x")] {
+            fs::write(a.root().join(name), text).unwrap();
+        }
+        let found = [".~wd-1.tmp", ".~wd-2.tmp", "doc", ".~wd-gone.tmp"].map(|p| RelPath::new(p).unwrap());
+        assert_eq!(a.sweep(found.iter(), Duration::from_secs(60)), 0);
+        assert_eq!(a.sweep(found.iter(), Duration::ZERO), 2);
+        assert!(a.root().join("doc").exists() && temps(a.root()) == 0);
+        let kept = a.take_trashed();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            fs::read_to_string(trash_file(&t.path().join("trash"), &kept[0].trash_path).unwrap()).unwrap(),
+            "mine"
+        );
+    }
+
+    /// Nothing is written into the mount point of a disk that isn't connected.
+    #[test]
+    fn a_disk_in_the_folder_that_is_away() {
+        let t = tempfile::tempdir().unwrap();
+        let a = applier(t.path());
+        fs::create_dir(a.root().join("disk")).unwrap();
+        let idx = Index::open_in_memory().unwrap();
+        let job = |path: &str| Job {
+            path: path.into(),
+            base: Base { row: None, version: Default::default() },
+            target: rec(path, FileKind::Dir, ""),
+            write: true,
+            publish: false,
+            copies: Vec::new(),
+            from: None,
+            losers: Vec::new(),
+            optional: false,
+        };
+        assert!(matches!(a.check(&idx, &job("disk/new")), Check::Ok));
+        idx.set_mounts(&["disk".into()]).unwrap();
+        assert!(matches!(a.check(&idx, &job("disk/new")), Check::Away));
+        assert!(matches!(a.check(&idx, &job("disk2")), Check::Ok));
+    }
+
+    /// Where inode numbers change on their own, the root has to be on the same disk.
+    #[test]
+    fn a_root_whose_inode_number_changes() {
+        let t = tempfile::tempdir().unwrap();
+        let mut a = applier(t.path());
+        let (root, away) = (a.root().to_path_buf(), t.path().join("away"));
+        a.root_id = None;
+        a.unstable_root();
+        assert!(matches!(put(&a, rec("f", FileKind::File, "remote")), Outcome::Done { .. }));
+        fs::rename(&root, &away).unwrap();
+        assert!(!a.root_there());
+        fs::create_dir(&root).unwrap();
+        assert!(a.root_there());
+        a.root_dev = a.root_dev.map(|d| d + 1);
+        assert!(matches!(put(&a, rec("g", FileKind::File, "remote")), Outcome::Stale { .. }));
+        assert!(!root.join("g").exists());
     }
 }

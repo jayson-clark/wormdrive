@@ -162,8 +162,14 @@ pub fn restore_entry(trash: &Path, e: &TrashEntry, dest: &Path) -> io::Result<Re
         let _ = remove_any(&tmp);
         return Err(e);
     }
-    fs::rename(&tmp, dest)?;
-    Ok(Restored::Done(dest.to_path_buf()))
+    match crate::rename::no_replace(&tmp, dest) {
+        Ok(()) => Ok(Restored::Done(dest.to_path_buf())),
+        Err(e) => {
+            let _ = remove_any(&tmp);
+            // Made while we were copying.
+            if e.kind() == io::ErrorKind::AlreadyExists { Ok(Restored::Exists(dest.to_path_buf())) } else { Err(e) }
+        }
+    }
 }
 
 fn copy_dir(src: &Path, dst: &Path) -> io::Result<()> {

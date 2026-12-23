@@ -38,6 +38,13 @@ pub trait Log: DerefMut<Target = SyncLog> {
     fn add_grants(&mut self, idx: &mut Index, grants: Vec<KeyGrant>) -> Result<(Vec<KeyGrant>, NewKeys), Error>;
     /// The membership list changed.
     fn members_changed(&mut self) {}
+    /// The log this device writes.
+    fn own_log(&self) -> Option<ShortId> {
+        None
+    }
+    /// A peer has other entries of a log of ours than we do, past `agreed`. It's about to
+    /// send them.
+    fn doubt(&mut self, _log: ShortId, _agreed: u64) {}
 }
 
 /// About how much an `Entries` message holds. (One entry can be bigger.)
@@ -50,6 +57,9 @@ const PUSH_BYTES: usize = 256 * 1024;
 /// Superseded entries told of at a time.
 const DROPPED_MSG: usize = 4096;
 
+/// Entries a peer wrote twice, to tell it of ([`FolderMsg::Frontier`]).
+const YOURS_MAX: usize = 64;
+
 /// Messages to send: (peer, message).
 pub type Outbox = Vec<(DeviceId, FolderMsg)>;
 
@@ -58,6 +68,11 @@ type Run = (ShortId, u64, u64);
 
 #[derive(Debug, Default)]
 struct Peer {
+    /// It said what it holds, and that agrees with our own log. Until then it's sent none of
+    /// that: it could have others with the same numbers ([`Folder::compare_own`]).
+    heard: bool,
+    /// It was asked for those.
+    asked: bool,
     /// Per log, a seq up to which the peer holds everything (or has been sent it).
     known: Frontier,
     /// `Entries` messages sent on this connection, and received.
@@ -93,6 +108,11 @@ pub struct Folder<L: Log = Replica> {
     peers: BTreeMap<DeviceId, Peer>,
 }
 
+/// How the signature of a log entry starts. (It stays when the payload is dropped.)
+fn signed(idx: &Index, log: ShortId, seq: u64) -> Option<[u8; 16]> {
+    idx.log_get(log, seq).ok()??.signature.get(..16)?.try_into().ok()
+}
+
 impl<L: Log> Folder<L> {
     pub fn new(replica: L) -> Folder<L> {
         Folder { replica, peers: BTreeMap::new() }
@@ -107,13 +127,50 @@ impl<L: Log> Folder<L> {
     }
 
     /// A peer that shares this folder connected: tell it what we know and hold.
-    pub fn connected(&mut self, peer: DeviceId) -> Outbox {
+    pub fn connected(&mut self, idx: &Index, peer: DeviceId) -> Outbox {
         self.peers.insert(peer, Peer::default());
-        vec![(peer, FolderMsg::Known(self.replica.digest())), (peer, self.frontier_for(&peer))]
+        vec![(peer, FolderMsg::Known(self.replica.digest())), (peer, self.frontier_for(idx, &peer))]
     }
 
-    fn frontier_for(&self, peer: &DeviceId) -> FolderMsg {
-        FolderMsg::Frontier { held: self.replica.frontier().clone(), seen: self.peers.get(peer).map_or(0, |p| p.seen) }
+    fn frontier_for(&self, idx: &Index, peer: &DeviceId) -> FolderMsg {
+        let held = self.replica.holds();
+        let mut yours = Vec::new();
+        for log in self.replica.maybe_by(peer) {
+            let from = held.get(&log).copied().unwrap_or(0);
+            let last = idx.log_first(log, from).unwrap_or_default();
+            let seqs = last.into_iter().chain(self.replica.twice(log).filter(|s| Some(*s) != last).take(YOURS_MAX));
+            yours.extend(seqs.filter_map(|seq| Some((log, seq, signed(idx, log, seq)?))));
+        }
+        FolderMsg::Frontier { held, seen: self.peers.get(peer).map_or(0, |p| p.seen), yours }
+    }
+
+    /// Does what `peer` holds of our own logs agree with ours? If not, this index was rolled
+    /// back after entries went out (a restored snapshot). Then `held` is changed to what we
+    /// last agreed on, and asking with that brings everything after it ([`Log::doubt`]).
+    /// Returns the logs that differ.
+    fn compare_own(
+        &mut self,
+        idx: &Index,
+        peer: DeviceId,
+        held: &mut Frontier,
+        yours: &[(ShortId, u64, [u8; 16])],
+    ) -> Frontier {
+        let mut differ = Frontier::new();
+        if self.replica.own_log().is_none() {
+            return differ;
+        }
+        for (log, seq, sig) in yours {
+            if self.replica.device_of(*log) == Some(self.replica.me()) && signed(idx, *log, *seq) != Some(*sig) {
+                let before = self.replica.held_by(&peer).and_then(|f| f.get(log)).copied().unwrap_or(0);
+                let agreed = differ.entry(*log).or_insert(before);
+                *agreed = (*agreed).min(seq.saturating_sub(1));
+            }
+        }
+        for (log, agreed) in &differ {
+            held.insert(*log, *agreed);
+            self.replica.doubt(*log, *agreed);
+        }
+        differ
     }
 
     /// Membership entries from `from` (a peer), or from this device (`None`: `worm
@@ -132,7 +189,7 @@ impl<L: Log> Folder<L> {
         }
         let mut out = self.forward(from, || FolderMsg::Members(changed.clone()), !changed.is_empty());
         if !changed.is_empty() {
-            out.extend(self.resync());
+            out.extend(self.resync(idx));
         }
         Ok((out, changed))
     }
@@ -165,7 +222,7 @@ impl<L: Log> Folder<L> {
         let (fresh, keys) = self.replica.add_grants(idx, grants)?;
         let mut out = self.forward(from, || FolderMsg::Keys(fresh.clone()), !fresh.is_empty());
         if !keys.is_empty() {
-            out.extend(self.resync());
+            out.extend(self.resync(idx));
         }
         Ok((out, keys))
     }
@@ -183,14 +240,16 @@ impl<L: Log> Folder<L> {
 
     /// The periodic consistency check: compare what we know and hold with every peer. It
     /// repairs whatever couldn't be stored when it came (a full disk).
-    pub fn compare(&self) -> Outbox {
+    pub fn compare(&mut self, idx: &Index) -> Outbox {
+        // (Once per connection for logs that ended: peers go on having different versions.)
+        self.peers.values_mut().filter(|p| !p.heard).for_each(|p| p.asked = false);
         let known = self.replica.digest();
-        self.peers.keys().map(|p| (*p, FolderMsg::Known(known))).chain(self.resync()).collect()
+        self.peers.keys().map(|p| (*p, FolderMsg::Known(known))).chain(self.resync(idx)).collect()
     }
 
     /// Ask every peer for entries we're missing.
-    pub fn resync(&self) -> Outbox {
-        self.peers.keys().map(|p| (*p, self.frontier_for(p))).collect()
+    pub fn resync(&self, idx: &Index) -> Outbox {
+        self.peers.keys().map(|p| (*p, self.frontier_for(idx, p))).collect()
     }
 
     /// Handle a message from `peer`. Returns replies/forwards, the entries that were
@@ -199,11 +258,18 @@ impl<L: Log> Folder<L> {
         &mut self,
         idx: &mut Index,
         peer: DeviceId,
-        msg: FolderMsg,
+        mut msg: FolderMsg,
     ) -> Result<(Outbox, Vec<Envelope>, Received), Error> {
-        if let FolderMsg::Frontier { held, .. } = &msg {
+        let mut differ = Frontier::new();
+        if let FolderMsg::Frontier { held, yours, .. } = &mut msg {
+            differ = self.compare_own(idx, peer, held, yours);
             self.replica.note_held(idx, peer, held);
         }
+        let mut ask = (!differ.is_empty()).then(|| self.frontier_for(idx, &peer));
+        if let Some(FolderMsg::Frontier { held, .. }) = &mut ask {
+            held.extend(differ.iter().map(|(log, agreed)| (*log, *agreed)));
+        }
+        let heard = self.replica.own_log().is_none_or(|l| !differ.contains_key(&l));
         let Some(p) = self.peers.get_mut(&peer) else {
             return Ok((Vec::new(), Vec::new(), Received::default()));
         };
@@ -223,15 +289,19 @@ impl<L: Log> Folder<L> {
                     (peer, FolderMsg::Keys(r.valid_grants().cloned().collect())),
                 ])
             }
-            FolderMsg::Frontier { held, seen } => {
+            FolderMsg::Frontier { held, seen, .. } => {
                 p.known = held;
                 p.on_the_way.retain(|(n, _)| *n > seen);
                 let runs: Vec<Run> = p.on_the_way.iter().flat_map(|(_, r)| r.clone()).collect();
                 runs.iter().for_each(|r| p.advance(r));
                 let asked = p.catching_up.take().map(|(_, n)| n).filter(|n| *n > seen);
                 p.catching_up = Some((p.known.clone(), asked.unwrap_or(0)));
+                p.heard = heard;
+                // (Two that were both rolled back would go on asking each other.)
+                let ask = ask.filter(|_| !std::mem::replace(&mut p.asked, true));
                 // Not yet at the message it will answer: the next window goes out then.
-                let out = if asked.is_some() { Vec::new() } else { self.next_window(idx, peer)? };
+                let mut out = if asked.is_some() { Vec::new() } else { self.next_window(idx, peer)? };
+                out.extend(ask.map(|m| (peer, m)));
                 nothing_new(out)
             }
             FolderMsg::More => nothing_new(self.next_window(idx, peer)?),
@@ -240,13 +310,14 @@ impl<L: Log> Folder<L> {
                 let keys: Vec<(ShortId, u64)> = envs.iter().map(|e| (e.replica, e.seq)).collect();
                 // If storing them fails, we don't ask for more; our next resync will.
                 let (new, stats) = self.replica.receive(idx, envs)?;
-                let mut out = Vec::new();
+                let (mut out, mut waiting) = (Vec::new(), Vec::new());
                 if more {
                     out.push((peer, FolderMsg::More));
                 }
                 // The peer holds what it sent, except what we refused: that must be
                 // sent again once we can take it.
                 let p = self.peers.get_mut(&peer).expect("checked");
+                p.asked &= !stats.later;
                 let rejected: HashSet<_> = stats.rejected.iter().copied().collect();
                 for (log, seq) in keys {
                     if !rejected.contains(&(log, seq)) {
@@ -254,6 +325,19 @@ impl<L: Log> Folder<L> {
                     }
                 }
                 out.extend(self.push(idx, &new, Some(peer))?);
+                if stats.again || stats.twice {
+                    out.extend(self.resync(idx));
+                }
+                if stats.new_log {
+                    for (id, p) in self.peers.iter_mut().filter(|(_, p)| p.asked && !p.heard) {
+                        p.heard = true;
+                        p.catching_up = Some((p.known.clone(), 0));
+                        waiting.push(*id);
+                    }
+                    for p in waiting {
+                        out.extend(self.next_window(idx, p)?);
+                    }
+                }
                 Ok((out, new, stats))
             }
             FolderMsg::Members(entries) => {
@@ -292,6 +376,9 @@ impl<L: Log> Folder<L> {
     fn next_window(&mut self, idx: &Index, peer: DeviceId) -> Result<Outbox, Error> {
         let Some(p) = self.peers.get_mut(&peer) else { return Ok(Vec::new()) };
         let Some((mut at, _)) = p.catching_up.take() else { return Ok(Vec::new()) };
+        if let Some(own) = self.replica.own_log().filter(|_| !p.heard) {
+            at.insert(own, u64::MAX >> 1);
+        }
         let mut out = Vec::new();
         for i in 0..WINDOW {
             let before = at.clone();
@@ -321,9 +408,10 @@ impl<L: Log> Folder<L> {
     pub fn push(&mut self, idx: &Index, envs: &[Envelope], except: Option<DeviceId>) -> Result<Outbox, Error> {
         let mut out = Vec::new();
         let mut behind = Vec::new();
+        let own = self.replica.own_log();
         for (id, p) in self.peers.iter_mut().filter(|(id, _)| Some(**id) != except) {
-            let send: Vec<&Envelope> =
-                envs.iter().filter(|e| e.seq > p.known.get(&e.replica).copied().unwrap_or(0)).collect();
+            let send = envs.iter().filter(|e| p.heard || Some(e.replica) != own);
+            let send: Vec<&Envelope> = send.filter(|e| e.seq > p.known.get(&e.replica).copied().unwrap_or(0)).collect();
             if send.iter().map(|e| e.wire_size()).sum::<usize>() <= PUSH_BYTES {
                 if !send.is_empty() {
                     let runs = send.iter().map(|e| (e.replica, e.seq - 1, e.seq)).collect();
@@ -420,7 +508,7 @@ mod tests {
     }
 
     fn frontier(held: &[(ShortId, u64)], seen: u64) -> FolderMsg {
-        FolderMsg::Frontier { held: held.iter().copied().collect(), seen }
+        FolderMsg::Frontier { held: held.iter().copied().collect(), seen, yours: Vec::new() }
     }
 
     /// Pass messages between two folders until there are none left.
@@ -479,6 +567,70 @@ mod tests {
         assert_eq!(knows, [(ShortId(1), envs.len() as u64)].into());
     }
 
+    /// A `touch` isn't published, so it has no say in a conflict: the others don't know of it.
+    #[test]
+    fn a_touch_doesnt_decide_a_conflict() {
+        let mut f = folder(1, 1);
+        let row = |mtime_ns, local_state| FileRow {
+            path: "f".into(),
+            kind: FileKind::File,
+            size: 1,
+            mtime_ns,
+            ctime_ns: 1,
+            inode: 1,
+            mode: 0o644,
+            content_hash: Some(wormdrive_chunk::ContentHash([1; 32])),
+            symlink_target: None,
+            local_state,
+            racy: false,
+        };
+        f.1.write(|w| w.upsert_file(&row(10, LocalState::LocalNewer))).unwrap();
+        f.0.replica.author_local(&mut f.1, false).unwrap();
+        f.1.write(|w| w.upsert_file(&row(30, LocalState::InSync))).unwrap();
+        let theirs = Record {
+            path: "f".into(),
+            kind: FileKind::File,
+            mtime_ns: 20,
+            size: 1,
+            content_hash: Some(wormdrive_chunk::ContentHash([2; 32])),
+            ..rec(ShortId(2), 1)
+        };
+        let env = keys().seal_record(&dev(2), ShortId(2), 1, &theirs);
+        assert_eq!(hear(&mut f, entries(vec![env])).new, 1);
+        let jobs = f.0.replica.plan(&mut f.1, &HashSet::new(), 10).unwrap();
+        assert_eq!((jobs.len(), jobs[0].target.mtime_ns, jobs[0].write), (1, 20, true));
+    }
+
+    /// On a filesystem where every file looks like a program (exFAT), one is what it was
+    /// before.
+    #[test]
+    fn programs_where_all_files_look_like_one() {
+        let mut f = folder(1, 1);
+        let row = |path: &str, mode| FileRow {
+            path: path.into(),
+            kind: FileKind::File,
+            size: 0,
+            mtime_ns: 1,
+            ctime_ns: 1,
+            inode: 1,
+            mode,
+            content_hash: None,
+            symlink_target: None,
+            local_state: LocalState::LocalNewer,
+            racy: false,
+        };
+        let mut save = |rows: &[FileRow]| {
+            f.1.write(|w| rows.iter().try_for_each(|r| w.upsert_file(r))).unwrap();
+            let p = f.0.replica.author_local_except(&mut f.1, false, &[]).unwrap();
+            f.0.replica.no_exec();
+            p.records.iter().map(|r| (r.path.clone(), r.exec)).collect::<Vec<_>>()
+        };
+        let (doc, tool, new) = ("doc".to_string(), "tool".to_string(), "new".to_string());
+        assert_eq!(save(&[row("doc", 0o644), row("tool", 0o755)]), [(doc.clone(), false), (tool.clone(), true)]);
+        let all = ["doc", "new", "tool"].map(|p| row(p, 0o777));
+        assert_eq!(save(&all), [(doc, false), (new, false), (tool, true)]);
+    }
+
     /// Which devices know everything a blind peer holds, so that it can drop what they
     /// don't need.
     #[test]
@@ -488,7 +640,7 @@ mod tests {
         list.push(sign_member(&dev(1), list_id(), &dev(50).identity(), "nas", Role::Blind, 60));
         let mut b = Folder::new(BlindLog::open(&idx, FOLDER, dev(1).root_id(), dev(50).id()).unwrap());
         let one = dev(1).id();
-        b.connected(one);
+        b.connected(&idx, one);
         b.on_msg(&mut idx, one, FolderMsg::Members(list)).unwrap();
         let envs = vec![entry(1, ShortId(11), 1), entry(2, ShortId(22), 1), entry(2, ShortId(22), 2)];
         assert_eq!(b.on_msg(&mut idx, one, entries(envs)).unwrap().1.len(), 3);
@@ -532,9 +684,112 @@ mod tests {
     /// Two members, connected and in sync.
     fn pair() -> ((Folder, Index), (Folder, Index)) {
         let (mut a, mut b) = (folder(1, 1), folder(2, 2));
-        let (oa, ob) = (a.0.connected(dev(2).id()), b.0.connected(dev(1).id()));
+        let (oa, ob) = (a.0.connected(&a.1, dev(2).id()), b.0.connected(&b.1, dev(1).id()));
         exchange(&mut a, &mut b, oa, ob);
         (a, b)
+    }
+
+    /// A snapshot is restored, and a file that had changed since is changed again. The entry
+    /// has a number that was used, for the version the peer has. Both versions are kept.
+    #[test]
+    fn a_number_used_twice_is_noticed() {
+        let (mut a, mut b) = pair();
+        let envs = author(&mut a, 0, 1);
+        let out = a.0.push(&a.1, &envs, None).unwrap();
+        exchange(&mut a, &mut b, out, Vec::new());
+        let snapshot = a.1.copy().unwrap();
+        let path = a.1.load_files().unwrap().into_keys().next().unwrap();
+        let change = |f: &mut (Folder, Index), size: u64| {
+            let mut row = f.1.get_file(&path).unwrap().unwrap();
+            (row.size, row.local_state) = (size, LocalState::LocalNewer);
+            f.1.write(|w| w.upsert_file(&row)).unwrap();
+            f.0.replica.author_local(&mut f.1, false).unwrap()
+        };
+        let lost = change(&mut a, 1000);
+        let out = a.0.push(&a.1, &lost, None).unwrap();
+        exchange(&mut a, &mut b, out, Vec::new());
+        // Back to the snapshot.
+        b.0.disconnected(&dev(1).id());
+        a.1 = snapshot;
+        let crypto = Crypto { keys: keys(), signer: dev(1), root: dev(1).root_id() };
+        a.0 = Folder::new(Replica::open_seeded(&mut a.1, crypto, "x", ShortId(77)).unwrap());
+        let again = change(&mut a, 2000);
+        assert_eq!((again[0].replica, again[0].seq), (lost[0].replica, lost[0].seq), "used twice");
+        assert_ne!(again[0].signature, lost[0].signature);
+        let (oa, ob) = (a.0.connected(&a.1, dev(2).id()), b.0.connected(&b.1, dev(1).id()));
+        exchange(&mut a, &mut b, oa, ob);
+        assert_ne!(a.0.replica.short(), ShortId(1), "a new log");
+        let envs = a.0.replica.author_local(&mut a.1, false).unwrap();
+        let out = a.0.push(&a.1, &envs, None).unwrap();
+        exchange(&mut a, &mut b, out, Vec::new());
+        // Neither replaces the other.
+        for f in [&a, &b] {
+            let version = |e: &Envelope| f.1.log_record(e.replica, e.seq).unwrap().unwrap().version;
+            assert_eq!(f.1.log_get(lost[0].replica, lost[0].seq).unwrap().unwrap().signature, lost[0].signature);
+            assert_eq!(version(&envs[0]).compare(&version(&lost[0])), wormdrive_core::Causal::Concurrent);
+        }
+    }
+
+    /// The device that wrote an entry twice is told, also after a restart, and also if later
+    /// entries of its log are the same.
+    #[test]
+    fn an_entry_written_twice_is_remembered() {
+        let (mut a, mut b) = pair();
+        let snapshot = a.1.copy().unwrap();
+        let first = author(&mut a, 0, 1);
+        a.1 = snapshot;
+        let crypto = |n| Crypto { keys: keys(), signer: dev(n), root: dev(1).root_id() };
+        a.0 = Folder::new(Replica::open_seeded(&mut a.1, crypto(1), "x", ShortId(77)).unwrap());
+        let second = author(&mut a, 1, 2);
+        assert_eq!((first[0].replica, first[0].seq), (second[0].replica, second[0].seq));
+        b.0.connected(&b.1, dev(1).id());
+        for envs in [first.clone(), second] {
+            b.0.on_msg(&mut b.1, dev(1).id(), FolderMsg::Entries { envs, more: false }).unwrap();
+        }
+        b.0 = Folder::new(Replica::open_seeded(&mut b.1, crypto(2), "y", ShortId(78)).unwrap());
+        let out = b.0.connected(&b.1, dev(1).id());
+        let yours = out.iter().find_map(|(_, m)| match m {
+            FolderMsg::Frontier { yours, .. } => Some(yours.clone()),
+            _ => None,
+        });
+        let told = |seq| yours.iter().flatten().any(|(log, s, _)| (*log, *s) == (first[0].replica, seq));
+        assert!(told(1) && told(2), "{yours:?}");
+    }
+
+    /// 3 says that 1's log is its own, to 2, which hadn't heard of that log yet. 1's files
+    /// arrive all the same: if 3 is still a member, if it was removed since, and if its
+    /// removal kept what it wrote there.
+    #[test]
+    fn a_log_that_another_device_claimed() {
+        let kept = |keep| Some(sign_removal(&dev(1), list_id(), dev(3).id(), keep, 50));
+        for (removal, moves) in [(None, true), (kept(vec![(ShortId(1), 2)]), true), (kept(vec![]), false)] {
+            let (mut a, mut b) = (folder(1, 1), folder(2, 2));
+            assert_eq!(hear(&mut b, entries(vec![entry(3, ShortId(1), 1), entry(3, ShortId(1), 2)])).new, 2);
+            // (As long as 3 is a member, and 1 wrote no more than it, it looks as if 2 had that.)
+            let n = if removal.is_some() { 2 } else { 3 };
+            if let Some(r) = removal {
+                hear(&mut a, FolderMsg::Removals(vec![r.clone()]));
+                hear(&mut b, FolderMsg::Removals(vec![r]));
+            }
+            author(&mut a, 0, n);
+            let (oa, ob) = (a.0.connected(&a.1, dev(2).id()), b.0.connected(&b.1, dev(1).id()));
+            exchange(&mut a, &mut b, oa, ob);
+            let log = a.0.replica.short();
+            assert_eq!(log != ShortId(1), moves);
+            let envs = a.0.replica.author_local(&mut a.1, false).unwrap();
+            assert_eq!(envs.len(), if moves { n } else { 0 });
+            let out = a.0.push(&a.1, &envs, None).unwrap();
+            exchange(&mut a, &mut b, out, Vec::new());
+            assert_eq!(b.0.replica.frontier().get(&log), Some(&(n as u64)));
+            assert_eq!(b.0.replica.device_of(log), Some(dev(1).id()));
+            // Once is enough.
+            a.0.disconnected(&dev(2).id());
+            b.0.disconnected(&dev(1).id());
+            let (oa, ob) = (a.0.connected(&a.1, dev(2).id()), b.0.connected(&b.1, dev(1).id()));
+            exchange(&mut a, &mut b, oa, ob);
+            assert_eq!(a.0.replica.short(), log);
+            assert!(a.0.replica.author_local(&mut a.1, false).unwrap().is_empty());
+        }
     }
 
     /// Entries a full disk kept us from storing aren't claimed, and the next
@@ -550,7 +805,7 @@ mod tests {
         let envs = author(&mut a, 5, 1);
         let out = a.0.push(&a.1, &envs, None).unwrap();
         exchange(&mut a, &mut b, out, Vec::new());
-        let ask = b.0.resync();
+        let ask = b.0.resync(&b.1);
         exchange(&mut a, &mut b, Vec::new(), ask);
         assert_eq!(b.0.replica.frontier().get(&ShortId(1)), Some(&6));
         assert_eq!(b.0.replica.frontier(), &b.1.frontier().unwrap());
@@ -609,15 +864,15 @@ mod tests {
         })
         .unwrap();
         a.0.replica.author_local(&mut a.1, false).unwrap();
-        a.0.connected(dev(2).id());
+        a.0.connected(&a.1, dev(2).id());
         let (out, _, _) = a.0.on_msg(&mut a.1, dev(2).id(), frontier(&[], 0)).unwrap();
         assert_eq!(out.len(), WINDOW);
         for (_, m) in &out {
             assert!(wormdrive_core::wire::encode(m).len() < 2 * MSG_BYTES);
         }
-        let ask = b.0.connected(dev(1).id());
+        let ask = b.0.connected(&b.1, dev(1).id());
         a.0.disconnected(&dev(2).id());
-        let hello = a.0.connected(dev(2).id());
+        let hello = a.0.connected(&a.1, dev(2).id());
         exchange(&mut a, &mut b, hello, ask);
         assert_eq!(b.0.replica.frontier().get(&ShortId(1)), Some(&40_000));
         // Everything that followed was a conversation, not a second copy.
@@ -641,12 +896,12 @@ mod tests {
         let (src, c, b) = (dev(9).id(), dev(3).id(), dev(2).id());
         let src_rep = ShortId(99);
         let (mut relay, mut idx) = folder(1, 1);
-        relay.connected(src);
-        relay.connected(c);
+        relay.connected(&idx, src);
+        relay.connected(&idx, c);
         // The relay gets 1 and 3 (2 is still in flight elsewhere).
         relay.on_msg(&mut idx, src, entries(vec![entry(9, src_rep, 1), entry(9, src_rep, 3)])).unwrap();
         // b connects holding nothing: it's sent 1 and 3.
-        relay.connected(b);
+        relay.connected(&idx, b);
         let (out, _, _) = relay.on_msg(&mut idx, b, frontier(&[], 0)).unwrap();
         assert_eq!(sent_seqs(&out, b), vec![1, 3]);
         // 2 arrives (from c): b must get it.
@@ -660,7 +915,7 @@ mod tests {
     fn refuses_forged_and_outsider_entries() {
         let (mut f, mut idx) = folder(1, 1);
         let peer = dev(2).id();
-        f.connected(peer);
+        f.connected(&idx, peer);
         // Device 20 isn't a member.
         let outsider = keys().seal_record(&DeviceKey::from_secret(&[20; 32]), ShortId(50), 1, &rec(ShortId(50), 1));
         let mut altered = entry(9, ShortId(51), 1);
@@ -680,7 +935,7 @@ mod tests {
         // The peer isn't taken to hold the altered 51:1: when the real one arrives
         // from someone else, it's passed on.
         let c = dev(3).id();
-        f.connected(c);
+        f.connected(&idx, c);
         let (out, new, _) = f.on_msg(&mut idx, c, entries(vec![entry(9, ShortId(51), 1)])).unwrap();
         assert_eq!(new.len(), 1);
         assert_eq!(sent_seqs(&out, peer), vec![1]);
@@ -717,8 +972,8 @@ mod tests {
     fn removal_and_rotation() {
         let (mut f2, mut idx2) = folder(2, 2);
         let (one, three) = (dev(1).id(), dev(3).id());
-        f2.connected(one);
-        f2.connected(three);
+        f2.connected(&idx2, one);
+        f2.connected(&idx2, three);
         // 3 wrote two entries before it was removed.
         let (_, new, _) =
             f2.on_msg(&mut idx2, three, entries(vec![entry(3, ShortId(30), 1), entry(3, ShortId(30), 2)])).unwrap();
@@ -788,7 +1043,7 @@ mod tests {
 
     /// `f` gets a message from device 4.
     fn hear(f: &mut (Folder, Index), m: FolderMsg) -> Received {
-        f.0.connected(dev(4).id());
+        f.0.connected(&f.1, dev(4).id());
         f.0.on_msg(&mut f.1, dev(4).id(), m).unwrap().2
     }
 
@@ -877,7 +1132,7 @@ mod tests {
         assert_eq!(author(&mut a, 0, 1)[0].epoch, 1);
         a.0.add_removals(&mut a.1, vec![removal(1, 3)], None).unwrap();
         a.0.add_grants(&mut a.1, grants(1, 2, &k2, &[3, 9], &all), None).unwrap();
-        let (oa, ob) = (a.0.connected(dev(2).id()), b.0.connected(dev(1).id()));
+        let (oa, ob) = (a.0.connected(&a.1, dev(2).id()), b.0.connected(&b.1, dev(1).id()));
         exchange(&mut a, &mut b, oa, ob);
         assert!(b.0.replica.keys().has_key(2, &k2) && !b.0.replica.keys().has_key(1, &k1));
         assert_eq!(a.0.replica.digest(), b.0.replica.digest(), "nothing to send again at each connect");
@@ -992,10 +1247,10 @@ mod tests {
     #[test]
     fn the_periodic_check_finds_a_missed_removal() {
         let (mut a, mut b) = (folder(1, 1), folder(2, 2));
-        a.0.connected(dev(2).id());
-        b.0.connected(dev(1).id());
+        a.0.connected(&a.1, dev(2).id());
+        b.0.connected(&b.1, dev(1).id());
         a.0.add_removals(&mut a.1, vec![removal(1, 3)], None).unwrap();
-        let mut to_b: Vec<FolderMsg> = b.0.compare().into_iter().map(|(_, m)| m).collect();
+        let mut to_b: Vec<FolderMsg> = b.0.compare(&b.1).into_iter().map(|(_, m)| m).collect();
         for _ in 0..3 {
             let mut to_a = Vec::new();
             for m in to_b.drain(..) {
@@ -1075,22 +1330,22 @@ mod tests {
         assert_eq!(compact(&a), 0, "others may not have it");
         let held = a.0.replica.frontier().clone();
         for m in all(&a.0).into_iter().filter(|m| *m != dev(1).id()) {
-            a.0.connected(m);
-            a.0.on_msg(&mut a.1, m, FolderMsg::Frontier { held: held.clone(), seen: 0 }).unwrap();
+            a.0.connected(&a.1, m);
+            a.0.on_msg(&mut a.1, m, FolderMsg::Frontier { held: held.clone(), seen: 0, yours: Vec::new() }).unwrap();
         }
         // A blind peer has them whole.
         let mut bidx = Index::open_in_memory().unwrap();
         let mut list = members();
         list.push(sign_member(&dev(1), list_id(), &dev(50).identity(), "nas", Role::Blind, 60));
         let mut blind = Folder::new(BlindLog::open(&bidx, FOLDER, dev(1).root_id(), dev(50).id()).unwrap());
-        blind.connected(dev(1).id());
+        blind.connected(&bidx, dev(1).id());
         blind.on_msg(&mut bidx, dev(1).id(), FolderMsg::Members(list.clone())).unwrap();
         let whole = a.1.log_after(ShortId(1), 0, 1 << 20).unwrap();
         blind.on_msg(&mut bidx, dev(1).id(), entries(whole)).unwrap();
 
         a.0.replica.compact(&mut a.1, (ShortId(0), 0), 99, 0).unwrap();
         assert_eq!(compact(&a), 2);
-        a.0.connected(dev(50).id());
+        a.0.connected(&a.1, dev(50).id());
         let (out, at) = a.0.tell_dropped(&a.1, dev(50).id(), 0).unwrap();
         assert!(a.0.tell_dropped(&a.1, dev(50).id(), at).unwrap().0.is_empty());
         for (_, m) in out {
@@ -1100,7 +1355,7 @@ mod tests {
         assert_eq!(left.iter().map(|e| e.payload.is_empty()).collect::<Vec<_>>(), [true, true, false]);
 
         b.0.add_members(&mut b.1, list, None).unwrap();
-        b.0.connected(dev(50).id());
+        b.0.connected(&b.1, dev(50).id());
         // One that claims a live entry was superseded needs a trusted member's word.
         let last = left[2].clone();
         let forged = FolderKeys::drop_payload(&dev(50), &last);
@@ -1122,7 +1377,7 @@ mod tests {
         let log = BlindLog::open(&bidx, FOLDER, dev(1).root_id(), blind_dev.id()).unwrap();
         let mut blind = Folder::new(log);
         let (one, two) = (dev(1).id(), dev(2).id());
-        blind.connected(one);
+        blind.connected(&bidx, one);
         blind.on_msg(&mut bidx, one, FolderMsg::Members(list)).unwrap();
         assert_eq!(blind.replica.members().role(&blind_dev.id()), Some(Role::Blind));
         let grant = grant_key(&dev(1), list_id(), 1, &[1; 32].into(), &dev(2).identity(), 1).unwrap();
@@ -1139,8 +1394,9 @@ mod tests {
 
         // 2 connects later: it gets members, grants and entries from the blind peer.
         let (mut f2, mut idx2) = folder(2, 2);
-        let mut q: VecDeque<(bool, FolderMsg)> = blind.connected(two).into_iter().map(|(_, m)| (true, m)).collect();
-        q.extend(f2.connected(blind_dev.id()).into_iter().map(|(_, m)| (false, m)));
+        let mut q: VecDeque<(bool, FolderMsg)> =
+            blind.connected(&bidx, two).into_iter().map(|(_, m)| (true, m)).collect();
+        q.extend(f2.connected(&idx2, blind_dev.id()).into_iter().map(|(_, m)| (false, m)));
         while let Some((to_two, m)) = q.pop_front() {
             let (out, _, _) = if to_two {
                 f2.on_msg(&mut idx2, blind_dev.id(), m).unwrap()

@@ -53,6 +53,15 @@ impl VersionVector {
         *c = (*c + 1).max(to);
     }
 
+    /// Lower `id`'s counter to `to`, if it's higher.
+    pub fn limit(&mut self, id: ShortId, to: u64) {
+        match self.0.get_mut(&id) {
+            Some(_) if to == 0 => _ = self.0.remove(&id),
+            Some(c) => *c = (*c).min(to),
+            None => {}
+        }
+    }
+
     /// Element-wise maximum.
     pub fn merge(&mut self, other: &VersionVector) {
         for (k, v) in &other.0 {

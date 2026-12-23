@@ -66,11 +66,36 @@ pub fn dir_id(path: &Path) -> io::Result<[u8; 24]> {
     if !md.is_dir() {
         return Err(io::ErrorKind::NotADirectory.into());
     }
+    Ok(id_of(&md))
+}
+
+/// Is another disk mounted at `dir`? None if `dir` isn't a directory.
+pub fn is_mount(dir: &Path) -> Option<bool> {
+    let md = symlink_metadata(dir).ok().filter(Metadata::is_dir)?;
+    Some(symlink_metadata(dir.parent()?).ok()?.dev() != md.dev())
+}
+
+/// Is `dir`, where another disk was mounted, only its mount point now?
+pub fn unmounted(dir: &Path) -> bool {
+    let empty = || {
+        // (Finder leaves those where it has looked.)
+        let real = |e: std::fs::DirEntry| e.file_name() != ".DS_Store";
+        std::fs::read_dir(dir).is_ok_and(|mut d| !d.any(|e| e.map_or(true, real)))
+    };
+    is_mount(dir) == Some(false) && empty()
+}
+
+/// [`dir_id`] for a file: a copy of it, or a restored backup, has another one.
+pub fn file_id(path: &Path) -> io::Result<[u8; 24]> {
+    Ok(id_of(&std::fs::metadata(path)?))
+}
+
+fn id_of(md: &Metadata) -> [u8; 24] {
     let made = md.created().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
     let mut id = [0; 24];
     id[..8].copy_from_slice(&md.ino().to_le_bytes());
     id[8..].copy_from_slice(&made.to_le_bytes());
-    Ok(id)
+    id
 }
 
 /// `lstat`, or `NotFound` if what's there is named differently (in case only).

@@ -11,12 +11,13 @@ pub mod root;
 pub mod walk;
 
 use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use wormdrive_chunk::{ChunkKey, ChunkRef, FileDigest};
-use wormdrive_core::disk::Disk;
+use wormdrive_core::disk::{self, Disk};
 use wormdrive_core::{FileKind, RelPath};
 use wormdrive_ignore::{IgnoreEngine, Warning};
 use wormdrive_index::{FileRow, Index, LocalState};
@@ -305,6 +306,22 @@ pub(crate) fn reconcile(
         }
     }
 
+    // Disks mounted inside the folder: what's on them isn't deleted when they're gone.
+    let known = index.mounts()?;
+    let here = std::fs::symlink_metadata(root).map(|m| m.dev()).ok();
+    let elsewhere = entries.iter().filter(|e| e.kind == FileKind::Dir && Some(e.stat.dev) != here);
+    let mut mounts = known.clone();
+    mounts.extend(elsewhere.filter(|e| disk::is_mount(&e.abs) == Some(true)).map(|e| e.rel.to_string()));
+    mounts.sort();
+    mounts.dedup();
+    let away: Vec<RelPath> =
+        mounts.iter().filter(|m| disk::unmounted(&root.join(m))).filter_map(|m| RelPath::new(m).ok()).collect();
+    // Something else is there now, or nothing.
+    mounts.retain(|m| disk::is_mount(&root.join(m)) == Some(true) || away.iter().any(|a| a.as_str() == m));
+    if mounts != known {
+        index.set_mounts(&mounts)?;
+    }
+
     // Index rows not seen on disk: deleted, or newly ignored.
     let ignored: HashSet<RelPath> = report.walk.ignored.iter().map(|i| i.rel.clone()).collect();
     let is_ignored =
@@ -318,6 +335,15 @@ pub(crate) fn reconcile(
         }
         let rel = RelPath::new(&p.path).unwrap_or_default();
         if report.walk.is_failed(&rel) || report.deferred.contains(&rel) {
+            continue;
+        }
+        if let Some(m) = away.iter().find(|m| rel != **m && rel.starts_with(m)) {
+            report.walk.failed.push((
+                m.clone(),
+                "the disk that was mounted here isn't connected. If its files are to be deleted on all devices, delete \
+                 this directory"
+                    .into(),
+            ));
             continue;
         }
         let syncable = |m: &std::fs::Metadata| m.is_file() || m.is_dir() || m.file_type().is_symlink();

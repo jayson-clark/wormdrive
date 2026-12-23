@@ -7,6 +7,7 @@ pub mod disk;
 pub mod ids;
 pub mod path;
 pub mod record;
+pub mod report;
 pub mod update;
 pub mod vv;
 pub mod wire;
@@ -16,6 +17,7 @@ pub use path::{RelPath, RelPathError};
 pub use record::{
     Dropped, Envelope, KeyGrant, MemberEntry, Record, Removal, conflict_copy_path, fingerprint, is_conflict_copy,
 };
+pub use report::{printable, report};
 pub use vv::{Causal, VersionVector};
 
 /// musl's own allocator makes scans several times slower: its threads wait for each other.

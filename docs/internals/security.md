@@ -30,11 +30,10 @@ Folder key FK         (256-bit random, per folder, per epoch)
        chunk_id_key     "wormdrive/v1/chunk-id"     keyed BLAKE3 for ChunkId
        chunk_enc_key    "wormdrive/v1/chunk-enc"    seals chunks for blind peers
        record_enc_key   "wormdrive/v1/record-enc"   encrypts records
-       liveset_key      "wormdrive/v1/liveset"      (MAC for live-set messages, if needed)
 ```
 
 - The chunk-id key comes from the folder's **first** epoch and stays for the folder's life. Rotating it would change every chunk id, which means re-hashing every file and losing dedup across epochs. The other keys follow the current epoch.
-- The device identity key is meant to live in the OS keychain (macOS Keychain, Windows DPAPI, Secret Service on Linux), with folder keys wrapped by a device-local key from the same keychain. *M4 ships the file fallback only:* `device.key` and `keys/<FolderId>` (one line per key: `<epoch> <key>`, then `+<id>` for each device that made it or handed it on, and `-<id>` for each it [shuts out](#revocation-and-key-rotation)) in the data dir, mode `0600`, outside `config.toml`. Keychain storage moves to M8, where macOS can tie keychain access to the app's identity.
+- The device identity key is meant to live in the OS keychain (macOS Keychain, Windows DPAPI, Secret Service on Linux), with folder keys wrapped by a device-local key from the same keychain. *M4 ships the file fallback only:* `device.key` and `keys/<FolderId>` (one line per key: `<epoch> <key>`, then `+<id>` for each device that made it or handed it on, and `-<id>` for each it [shuts out](#revocation-and-key-rotation)) in the data dir, mode `0600`, outside `config.toml`. The data dir itself is `0700`: the indexes in it have the names of all files. Keychain storage moves to M8, where macOS can tie keychain access to the app's identity.
 
 ## Post-quantum cryptography
 
@@ -76,7 +75,7 @@ header     = FolderId || origin || replica (u32 BE) || seq (u64 BE) || key_epoch
 nonce      = random 24 bytes
 ciphertext = nonce || XChaCha20-Poly1305(record_enc_key[key_epoch], nonce, pad(len || postcard(Record)),
                                          aad = header)
-signature  = Ed25519_sign(origin_key, "wormdrive/v1/envelope" || header || ciphertext)
+signature  = Ed25519_sign(origin_key, "wormdrive/v2/envelope" || header || SHA-256(ciphertext))
 ```
 The replica id is in the header because logs are keyed by it ([the sync model](./sync-model.md#version-vectors)). Signatures are checked with `verify_strict` (no small-order keys, no malleable signatures). A receiver checks, in order: the origin is a trusted member, the signature, decryption. Entries refused because their origin isn't known to be a member yet are asked for again once the membership list grows.
 Signatures matter even though all trusted devices share FK. Without them, any member (or a stolen FK) could forge records under another device's log, and blind peers couldn't reject garbage. They also prepare the design for multi-user sharing.
@@ -146,6 +145,12 @@ If every trusted device is lost, the data on blind peers is unrecoverable withou
 
 As built (M5): the new key goes to each remaining trusted member, this device included, in a signed **key grant**: an ephemeral X25519 key agreement with the recipient's device key (its Ed25519 key in Montgomery form) combined with ML-KEM-1024 to its KEM key, HKDF-SHA256 (`"wormdrive/v2/key-wrap"`, salt = ephemeral || recipient || ciphertext || KEM key), XChaCha20-Poly1305 bound to folder, epoch, recipient and granter. Grants travel like membership (`FolderMsg::Keys`), including through blind peers, and only those by and to currently trusted members count. A device that finds itself removed stops syncing the folder (its files stay). A removed blind peer needs no rotation, since it never had a key. Chunk ids stay keyed from the first epoch's key, so identical content still dedups across epochs.
 
+What a removed device leaves behind doesn't keep anyone else out:
+
+- **Made-up keys.** It could have added a device that others didn't know yet, with keys that aren't that device's. An entry by a member replaces that. Between two members, the entry that came first counts.
+- **Somebody else's log.** It could have written entries under another device's replica id, so that the real ones are refused where its own came first. If its removal kept none of them, the log goes back to its owner. Otherwise the owner is told, and publishes its files again in a new log. This also settles two devices that picked the same id by chance.
+- **Endless entries.** Of what a removed device signs for the list, 1,000 entries and 1,000 removals are kept.
+
 ### Which key to write with
 
 Two devices can each remove another one before they hear of each other. Then each has handed its new key to the device that the other removed, so neither key is safe. A device can also be removed while a key it was given is still spreading. So each key says how it came about, and that goes wherever the key goes (grants, the key file, pairing, the recovery kit):
@@ -165,8 +170,8 @@ Limitation, documented plainly: a removed device keeps whatever plaintext it alr
 ## Implementation rules
 
 - Only widely used, reviewed libraries: RustCrypto, dalek, BLAKE3, AWS-LC. No hand-rolled primitives.
-- All key material in `zeroize`-on-drop types.
+- All key material in `zeroize`-on-drop types, and never in a buffer that grows (that leaves copies).
 - Constant-time comparison for MACs and IDs (`subtle`).
-- Domain-separation strings on every hash, KDF and signature (`"wormdrive/v1/…"`).
+- Domain-separation strings on every KDF and signature (`"wormdrive/v1/…"`, `v2` where the format changed), and on hashes that are used by themselves. The SHA-256 of an envelope's payload has none: it only ever appears inside the signed message.
 - Parsers for untrusted input are fuzzed: randomized tampering in `wormdrive-crypto/tests/tamper.rs` (part of `cargo test`) and coverage-guided targets in `fuzz/` (`cargo +nightly fuzz run <envelope|chunk|member|pair|wire>`).
 - An external review of `wormdrive-crypto` and the pairing protocol before 1.0.

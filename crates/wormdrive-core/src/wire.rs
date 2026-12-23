@@ -18,7 +18,7 @@ pub const ALPN: &[u8] = b"wormdrive/1";
 /// repository at a time. 6: post-quantum keys in the membership list, hybrid
 /// signatures and key grants, `Control::Auth`. 9: `LiveSet::knows`.
 /// 10: `KeyGrant::key` and `without`, `Record::batch_logs`. Peers must speak the same version until v1.0.
-pub const PROTOCOL: u16 = 11;
+pub const PROTOCOL: u16 = 12;
 
 /// Files up to this size travel inline with the change that announces them
 /// (docs/internals/networking.md, "Small-change fast path").
@@ -91,6 +91,11 @@ pub enum FolderMsg {
         /// then, on this connection: later ones are still on their way, anything
         /// else missing from `held` was lost or refused.
         seen: u64,
+        /// Entries of the receiver's own logs that the sender has, with how their signatures
+        /// start: the last in `held` of each log, and those it got two versions of. If the
+        /// receiver has another one there, its index was rolled back
+        /// (docs/internals/sync-model.md, "A restored index").
+        yours: Vec<(ShortId, u64, [u8; 16])>,
     },
     /// Log entries: a push of new changes, or a reply to `Frontier`. Oldest first
     /// per origin. `more`: there's more to send; say [`FolderMsg::More`] to get it.

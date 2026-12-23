@@ -119,6 +119,10 @@ impl LiveScanner {
                     continue;
                 }
             };
+            if let Some(why) = self.tree.unreadable(s) {
+                walk.failed.push((s.clone(), why));
+                continue;
+            }
             match self.tree.lookup(s, md.is_dir()) {
                 // Rows become "newly ignored".
                 Lookup::Ignored { at, decision } => {
@@ -148,6 +152,10 @@ impl LiveScanner {
                 prev.insert(r.path.clone(), r);
             }
             let Some(md) = md else { continue }; // missing: becomes a tombstone if tracked
+            if let Some(why) = self.tree.unreadable(&p) {
+                walk.failed.push((p, why));
+                continue;
+            }
             match self.tree.lookup(&p, md.is_dir()) {
                 Lookup::Ignored { at, decision } => {
                     walk.ignored.push(IgnoredEntry { rel: at, is_dir: md.is_dir(), decision })
@@ -226,7 +234,7 @@ pub struct LiveSink {
 
 impl LiveSink {
     pub fn new(scanner: LiveScanner, hook: CommitHook) -> Self {
-        LiveSink { scanner, hook, on_error: Box::new(|m| eprintln!("wormdrive: {m}")) }
+        LiveSink { scanner, hook, on_error: Box::new(|m| wormdrive_core::report(&format!("wormdrive: {m}"))) }
     }
 
     pub fn on_error(mut self, f: impl FnMut(&str) + Send + 'static) -> Self {

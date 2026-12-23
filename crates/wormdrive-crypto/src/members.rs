@@ -36,6 +36,9 @@ const MEMBER_SIG: &[u8] = b"wormdrive/v2/member";
 const REMOVAL_SIG: &[u8] = b"wormdrive/v2/removal";
 /// Correctly signed entries kept while their signer isn't known to be a member.
 const MAX_ORPHANS: usize = 1024;
+/// Entries, and removals, kept that a removed device has signed. More of them would only fill
+/// everyone's disk.
+const MAX_FROM_REMOVED: usize = 1000;
 /// Longest device name, in bytes.
 const MAX_NAME: usize = 255;
 
@@ -129,6 +132,17 @@ impl Membership {
         }
     }
 
+    /// The list made of these: what was stored, or sent as a whole.
+    pub fn load(folder: FolderId, root: RootId, entries: Vec<MemberEntry>, removals: Vec<Removal>) -> Membership {
+        let mut m = Membership::new(folder, root);
+        m.add(entries.clone());
+        // Which of two entries with different keys counts can depend on who was removed.
+        if !m.add_removals(removals).is_empty() {
+            m.add(entries);
+        }
+        m
+    }
+
     pub fn folder(&self) -> FolderId {
         self.folder
     }
@@ -183,9 +197,14 @@ impl Membership {
                 let signer = if self.is_genesis(&e) { Some(&e.keys) } else { ever.get(&e.added_by).map(|m| &m.keys) };
                 // A device's keys never change, so an entry giving it other ones is
                 // an attempt to take over its identity.
-                if !signer.is_some_and(|k| verify_member(&e, k)) || self.keys_conflict(&e) {
+                if !signer.is_some_and(|k| verify_member(&e, k))
+                    || self.full(&e.added_by, self.known.values().map(|k| &k.added_by))
+                    || self.keys_conflict(&e)
+                {
                     continue;
                 }
+                // What a removed device said about this one's keys.
+                self.known.retain(|_, k| k.device != e.device || k.keys == e.keys);
                 self.known.insert(e.signature.clone(), e.clone());
                 added.push(e);
             }
@@ -207,6 +226,7 @@ impl Membership {
             if r.list != self.list()
                 || self.removals.contains_key(&r.signature)
                 || !ever.get(&r.by).is_some_and(|m| m.role == Role::Trusted && verify_removal(&r, &m.keys))
+                || self.full(&r.by, self.removals.values().map(|r| &r.by))
             {
                 continue;
             }
@@ -232,9 +252,18 @@ impl Membership {
             && crate::ct_eq(&e.keys.fingerprint(), &self.root.keys)
     }
 
+    /// Does an entry give a device other keys than it has? A member's word counts for more
+    /// than that of devices that aren't members any more: one of those could have made up keys
+    /// for a device that the others didn't know yet.
     fn keys_conflict(&self, e: &MemberEntry) -> bool {
+        let mut others = self.known.values().filter(|k| k.device == e.device && k.keys != e.keys);
         (e.device == self.root.device && e.keys.fingerprint() != self.root.keys)
-            || self.known.values().any(|k| k.device == e.device && k.keys != e.keys)
+            || others.any(|k| !self.is_trusted(&e.added_by) || self.is_trusted(&k.added_by))
+    }
+
+    /// Did a removed device sign too many of these?
+    fn full<'a>(&self, by: &DeviceId, signers: impl Iterator<Item = &'a DeviceId>) -> bool {
+        self.removed.contains_key(by) && signers.filter(|d| *d == by).count() >= MAX_FROM_REMOVED
     }
 
     fn recompute(&mut self) {
@@ -666,6 +695,53 @@ mod tests {
         m.add([&r2].map(|d| sign_member(&r2, list(&r), &d.identity(), "d", Role::Trusted, 0)));
         m.add_removals([sign_removal(&r2, list(&r), r.id(), vec![], 0)]);
         assert!(!m.is_trusted(&r2.id()));
+    }
+
+    /// A device about to be removed gives one that the others don't know yet made-up keys.
+    /// Once it's out, the real ones count, in whatever order everything arrives.
+    #[test]
+    fn made_up_keys_go_with_the_device_that_made_them_up() {
+        let [a, x, d] = [(); 3].map(|_| DeviceKey::generate());
+        let ga = sign_member(&a, list(&a), &a.identity(), "a", Role::Trusted, 1);
+        let ax = sign_member(&a, list(&a), &x.identity(), "x", Role::Trusted, 2);
+        let fake = Identity { device: d.id(), keys: DeviceKey::generate().identity().keys };
+        let xd = sign_member(&x, list(&a), &fake, "d", Role::Trusted, 3);
+        let ad = sign_member(&a, list(&a), &d.identity(), "d", Role::Trusted, 4);
+        let r = sign_removal(&a, list(&a), x.id(), vec![], 5);
+        let real = |m: &Membership| m.get(&d.id()).is_some_and(|e| e.keys == d.identity().keys);
+        let mut m = Membership::new(F, a.root_id());
+        m.add([ga.clone(), ax.clone(), xd.clone()]);
+        assert!(m.is_trusted(&d.id()) && m.add([ad.clone()]).is_empty(), "the first one counts");
+        m.add_removals([r.clone()]);
+        assert_eq!(m.add([ad.clone()]).len(), 1);
+        assert!(real(&m) && m.add([xd.clone()]).is_empty() && real(&m));
+        for all in [vec![ga.clone(), ax.clone(), xd.clone(), ad.clone()], vec![ga.clone(), ax.clone(), ad, xd.clone()]]
+        {
+            let n = Membership::load(F, a.root_id(), all, vec![r.clone()]);
+            assert!(real(&n));
+            assert!(n.all().eq(m.all()), "the same list everywhere");
+        }
+        // Added by a member that comes later in the tree than the removed device.
+        let [b, c] = [(); 2].map(|_| DeviceKey::generate());
+        let ab = sign_member(&a, list(&a), &b.identity(), "b", Role::Trusted, 6);
+        let bc = sign_member(&b, list(&a), &c.identity(), "c", Role::Trusted, 7);
+        let cd = sign_member(&c, list(&a), &d.identity(), "d", Role::Trusted, 8);
+        assert!(real(&Membership::load(F, a.root_id(), vec![ga, ax, xd, ab, bc, cd], vec![r])));
+    }
+
+    /// A removed device can't fill the others' disks with entries.
+    #[test]
+    fn a_removed_device_signs_only_so_much() {
+        let [a, x] = [(); 2].map(|_| DeviceKey::generate());
+        let mut m = Membership::new(F, a.root_id());
+        let by = |k: &DeviceKey, n: i64| sign_member(k, list(&a), &x.identity(), "x", Role::Trusted, n);
+        m.add([sign_member(&a, list(&a), &a.identity(), "a", Role::Trusted, 1), by(&a, 2)]);
+        m.add_removals([sign_removal(&a, list(&a), x.id(), vec![], 3)]);
+        let many = MAX_FROM_REMOVED as i64;
+        assert_eq!(m.add((0..many + 5).map(|n| by(&x, n))).len(), MAX_FROM_REMOVED);
+        assert!(m.add([by(&x, many + 9)]).is_empty() && m.add([by(&a, 9)]).len() == 1);
+        let gone = |n| sign_removal(&x, list(&a), a.id(), vec![], n);
+        assert_eq!(m.add_removals((0..many + 5).map(gone)).len(), MAX_FROM_REMOVED);
     }
 
     /// Someone who broke the members' Ed25519 keys still can't add or remove anyone,

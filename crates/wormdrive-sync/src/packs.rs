@@ -114,7 +114,9 @@ impl PackStore {
                 continue;
             }
             stored += 1;
-            match idx.sealed_get(&id)? {
+            // If what we had is gone from its pack, this replaces it.
+            let have = idx.sealed_get(&id)?.filter(|loc| !matches!(self.read(&id, loc), Ok(None)));
+            match have {
                 // Needed again: it must not go before a live set can say so.
                 Some(loc) if now_ns - loc.stored_ns > TOUCH_NS => again.push(id),
                 Some(_) => {}
@@ -172,10 +174,15 @@ impl PackStore {
         Ok(added)
     }
 
-    /// A stored sealed chunk.
-    pub fn get(&mut self, idx: &Index, id: &ChunkId) -> Option<Vec<u8>> {
+    /// A stored sealed chunk. If it's gone from its pack, it's forgotten: then it's reported
+    /// missing, and sent again.
+    pub fn get(&mut self, idx: &mut Index, id: &ChunkId) -> Option<Vec<u8>> {
         let loc = idx.sealed_get(id).ok()??;
-        self.read(id, &loc).ok()?
+        let found = self.read(id, &loc).ok()?;
+        if found.is_none() {
+            let _ = idx.write(|w| w.sealed_remove(id));
+        }
+        found
     }
 
     /// `None` if it's not there: its pack is gone, cut off, or has something else there.
@@ -255,7 +262,11 @@ impl PackStore {
         if self.current.as_ref().is_some_and(|c| c.0 == pack) {
             self.current = None;
         }
-        idx.write(|w| w.pack_remove(pack))?;
+        // On the disk first, with what says where its chunks are now: after a power cut the
+        // index must not point into a pack that's gone.
+        let tx = idx.durable_tx()?;
+        tx.w().pack_remove(pack)?;
+        tx.commit()?;
         match std::fs::remove_file(self.path(pack)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -270,6 +281,28 @@ mod tests {
 
     fn sealed(n: u8, len: usize) -> Vec<u8> {
         vec![n; len]
+    }
+
+    /// A pack that's gone although the index points into it (a power cut, a failing disk).
+    #[test]
+    fn a_lost_pack_is_filled_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = Index::open_in_memory().unwrap();
+        let mut ps = PackStore::open(dir.path()).unwrap();
+        let ids: Vec<ChunkId> = (1..=2).map(|n| ChunkId([n; 32])).collect();
+        let all = |n: u8| vec![(ids[n as usize], sealed(n, 100))];
+        ps.put(&mut idx, [all(0), all(1)].concat(), 10).unwrap();
+        idx.write(|w| w.liveset_replace(20, &ids)).unwrap();
+        std::fs::remove_file(dir.path().join("pack-00000001.pack")).unwrap();
+        let mut ps = PackStore::open(dir.path()).unwrap();
+        // Asked for: it's known to be missing from then on.
+        assert!(ps.get(&mut idx, &ids[0]).is_none());
+        assert_eq!(idx.liveset_missing().unwrap(), vec![ids[0]]);
+        // Sent again before anyone asked: stored.
+        ps.put(&mut idx, [all(0), all(1)].concat(), 30).unwrap();
+        for n in 0..2 {
+            assert_eq!(ps.get(&mut idx, &ids[n as usize]), Some(sealed(n, 100)));
+        }
     }
 
     #[test]
@@ -288,8 +321,8 @@ mod tests {
         assert_eq!(std::fs::metadata(dir.path().join("pack-00000001.pack")).unwrap().len(), size);
         // Malformed: skipped.
         assert_eq!(ps.put(&mut idx, vec![(ChunkId([9; 32]), vec![1, 2])], 11).unwrap(), 0);
-        assert_eq!(ps.get(&idx, &ids[3]).unwrap(), sealed(3, 103));
-        assert!(ps.get(&idx, &ChunkId([9; 32])).is_none());
+        assert_eq!(ps.get(&mut idx, &ids[3]).unwrap(), sealed(3, 103));
+        assert!(ps.get(&mut idx, &ChunkId([9; 32])).is_none());
 
         // Live set: only the first two. Nothing is old enough yet.
         idx.write(|w| w.liveset_replace(20, &ids[..2])).unwrap();
@@ -298,7 +331,7 @@ mod tests {
         let st = ps.gc(&mut idx, 100).unwrap();
         assert_eq!(st.chunks, 4);
         assert_eq!(idx.sealed_stats().unwrap().0, 2);
-        assert_eq!(ps.get(&idx, &ids[1]).unwrap(), sealed(1, 101));
+        assert_eq!(ps.get(&mut idx, &ids[1]).unwrap(), sealed(1, 101));
 
         // Another pack makes the first one not the last: it's rewritten.
         ps.current = None;
@@ -308,8 +341,8 @@ mod tests {
         let st = ps.gc(&mut idx, 100).unwrap();
         assert_eq!(st.packs_rewritten, 1);
         assert!(!dir.path().join("pack-00000001.pack").exists());
-        assert_eq!(ps.get(&idx, &ids[0]).unwrap(), sealed(0, 100));
-        assert_eq!(ps.get(&idx, &ChunkId([7; 32])).unwrap(), sealed(7, 50));
+        assert_eq!(ps.get(&mut idx, &ids[0]).unwrap(), sealed(0, 100));
+        assert_eq!(ps.get(&mut idx, &ChunkId([7; 32])).unwrap(), sealed(7, 50));
         assert_eq!(idx.sealed_get(&ids[0]).unwrap().unwrap().stored_ns, 10, "keeps its stored time");
     }
 
@@ -330,7 +363,7 @@ mod tests {
         }
         ps.put(&mut idx, vec![(id(n + 1, 1), sealed(1, 100))], 10).unwrap();
         for _ in 0..2 {
-            assert!((1..=n).all(|p| ps.get(&idx, &id(p, 1)) == Some(sealed(p, 100))));
+            assert!((1..=n).all(|p| ps.get(&mut idx, &id(p, 1)) == Some(sealed(p, 100))));
             assert_eq!(ps.readers.len(), READERS);
         }
         // The big ones are garbage, so every pack is to be rewritten. One can't be read.
@@ -347,7 +380,7 @@ mod tests {
         std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o644)).unwrap();
         ps.gc(&mut idx, 100).unwrap();
         assert!(!bad.exists());
-        assert!((1..=n).all(|p| ps.get(&idx, &id(p, 1)) == Some(sealed(p, 100))));
+        assert!((1..=n).all(|p| ps.get(&mut idx, &id(p, 1)) == Some(sealed(p, 100))));
     }
 
     /// Content that's needed again (a file changed back) was stored long ago.
@@ -361,7 +394,7 @@ mod tests {
         ps.put(&mut idx, vec![(a, sealed(1, 100))], 10 * TOUCH_NS).unwrap();
         idx.write(|w| w.liveset_replace(0, &[])).unwrap();
         assert_eq!(ps.gc(&mut idx, 5 * TOUCH_NS).unwrap().chunks, 1);
-        assert!(ps.get(&idx, &a).is_some() && ps.get(&idx, &b).is_none());
+        assert!(ps.get(&mut idx, &a).is_some() && ps.get(&mut idx, &b).is_none());
     }
 
     /// A chunk that can't be read must not count as stored once its pack is gone,
@@ -381,14 +414,14 @@ mod tests {
 
         idx.fail_commits(1);
         assert!(ps.gc(&mut idx, 5).is_err());
-        ids.iter().for_each(|id| assert!(ps.get(&idx, id).is_some()));
+        ids.iter().for_each(|id| assert!(ps.get(&mut idx, id).is_some()));
 
         // The last entry's bytes are cut off.
         let pack = dir.path().join("pack-00000001.pack");
         File::options().write(true).open(&pack).unwrap().set_len(3 * (100 + ENTRY_HEADER) - 1).unwrap();
         ps.gc(&mut idx, 5).unwrap();
         assert!(!pack.exists());
-        assert!(ps.get(&idx, &ids[0]).is_some() && ps.get(&idx, &ids[1]).is_some());
+        assert!(ps.get(&mut idx, &ids[0]).is_some() && ps.get(&mut idx, &ids[1]).is_some());
         assert_eq!(idx.liveset_missing().unwrap(), vec![ids[2]]);
     }
 
@@ -406,8 +439,8 @@ mod tests {
         ps.current.as_mut().unwrap().1 = File::open(&pack).unwrap();
         assert!(ps.put(&mut idx, vec![(id(2), sealed(2, 100))], 2).is_err());
         ps.put(&mut idx, vec![(id(3), sealed(3, 100))], 3).unwrap();
-        assert_eq!(ps.get(&idx, &id(1)), Some(sealed(1, 100)));
-        assert_eq!(ps.get(&idx, &id(2)), None);
-        assert_eq!(ps.get(&idx, &id(3)), Some(sealed(3, 100)));
+        assert_eq!(ps.get(&mut idx, &id(1)), Some(sealed(1, 100)));
+        assert_eq!(ps.get(&mut idx, &id(2)), None);
+        assert_eq!(ps.get(&mut idx, &id(3)), Some(sealed(3, 100)));
     }
 }

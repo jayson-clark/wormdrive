@@ -44,11 +44,13 @@ fn one_seed() {
     let steps = std::env::var("WD_SIM_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(800);
     let big_files = std::env::var("WD_SIM_BIG").is_ok();
     let resets = std::env::var("WD_SIM_RESETS").is_ok();
+    let rollbacks = std::env::var("WD_SIM_ROLLBACKS").is_ok();
     let git = std::env::var("WD_SIM_GIT").is_ok();
     let like_git = std::env::var("WD_SIM_LIKE_GIT").is_ok();
     let failures = std::env::var("WD_SIM_FAILURES").is_ok();
     let removals = std::env::var("WD_SIM_REMOVALS").is_ok();
-    let mut sim = Sim::new(seed, SimConfig { devices, steps, big_files, resets, git, like_git, failures, removals });
+    let cfg = SimConfig { devices, steps, big_files, resets, rollbacks, git, like_git, failures, removals };
+    let mut sim = Sim::new(seed, cfg);
     let res = sim.run();
     if let Ok(path) = std::env::var("WD_SIM_PATH") {
         println!("{}", sim.explain(&path));
@@ -61,6 +63,46 @@ fn one_seed() {
     }
     if let Some(m) = sim.stats.mixed.first().filter(|_| like_git) {
         panic!("seed {seed} failed: {m}{}", sim.describe());
+    }
+}
+
+/// Indexes that go back to an earlier state (a restored backup or snapshot), after entries
+/// of their log went out. Their numbers aren't used again, or if they were, that's noticed.
+#[test]
+fn rolled_back_indexes_converge() {
+    let (mut rollbacks, mut new_logs) = (0, 0);
+    for seed in 0..seeds(120) {
+        let cfg = SimConfig {
+            devices: 2 + (seed % 3) as usize,
+            steps: 400,
+            rollbacks: true,
+            git: seed % 4 == 0,
+            failures: seed % 5 == 0,
+            ..SimConfig::default()
+        };
+        let s = run(9_000_000 + seed, cfg);
+        rollbacks += s.rollbacks;
+        new_logs += s.new_logs;
+    }
+    assert!(rollbacks > 100 && new_logs > 5, "{rollbacks} rollbacks, {new_logs} new logs");
+}
+
+/// What a peer has is compared before it gets anything that would hide it; one that gets both
+/// versions of an entry says so; what comes back of the lost ones is published again, and
+/// isn't dropped while it waits. And that is still known after a restart. Each of these seeds needs one of those.
+#[test]
+fn rollback_regressions() {
+    for (seed, devices, steps) in [
+        (167, 2, 400),
+        (175, 2, 400),
+        (57, 3, 300),
+        (100, 3, 300),
+        (231, 3, 300),
+        (38, 4, 400),
+        (121, 4, 400),
+        (5102054687061482085, 2, 480),
+    ] {
+        run(seed, SimConfig { devices, steps, rollbacks: true, ..SimConfig::default() });
     }
 }
 
@@ -112,7 +154,8 @@ fn checkout_regressions() {
         (9000242, 2, 900),
         (9000069, 3, 500),
         // What's left of a deleted repository has no `HEAD` to go back to.
-        (9000103, 3, 500),
+        (9000001, 4, 900),
+        (9000158, 4, 900),
         (9000107, 4, 900),
         // A change that both sides have doesn't decide which side wins.
         (9000000, 2, 900),
@@ -153,6 +196,9 @@ fn git_regressions() {
         let circles = run(seed, cfg).circles;
         assert_eq!(circles, 0, "seed {seed}");
     }
+    // These never settle by themselves: one has to give in.
+    let cfg = SimConfig { devices: 2, steps: 1188, git: true, rollbacks: true, ..SimConfig::default() };
+    assert!(run(4899606254371611987, cfg).circles > 0);
 }
 
 /// Transactions that don't commit (a full disk): nothing is lost, and the periodic

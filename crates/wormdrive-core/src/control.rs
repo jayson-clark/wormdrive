@@ -40,6 +40,8 @@ pub struct Status {
     pub pid: u32,
     pub device: String,
     pub device_id: String,
+    /// The port to listen on was taken, so it's another one.
+    pub other_port: Option<String>,
     /// Why the daemon isn't running, if its last run ended with an error.
     pub error: Option<String>,
     pub folders: Vec<FolderStatus>,

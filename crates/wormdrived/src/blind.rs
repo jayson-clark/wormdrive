@@ -106,7 +106,7 @@ impl BlindActor {
             let now = Instant::now();
             if now >= self.next_resync {
                 self.next_resync = now + RESYNC_EVERY;
-                let out = self.folder.compare();
+                let out = self.folder.compare(&self.store.lock().expect("blind store").idx);
                 self.send(out);
             }
         }
@@ -122,7 +122,7 @@ impl BlindActor {
                 self.names.insert(peer, name.clone());
                 let path = self.net.peer_stats(&peer).map(|s| s.path).unwrap_or_default();
                 self.log.line(&format!("{}: connected to {name} ({path})", self.label));
-                let out = self.folder.connected(peer);
+                let out = self.folder.connected(&self.store.lock().expect("blind store").idx, peer);
                 self.send(out);
             }
             NetEvent::Disconnected { peer, reason } => {

@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use wormdrive_chunk::{ChunkId, ChunkKey};
@@ -44,7 +44,7 @@ use crate::folder::{Ev, FolderOpts};
 use crate::guard::GuardConfig;
 use crate::hub::Hub;
 use crate::log::Log;
-use crate::open::{Opened, Shared, Skip, folder_status, open, ready};
+use crate::open::{Opened, Retry, Shared, Skip, folder_status, open, ready};
 
 /// How often to ask Tailscale for its view of the tailnet.
 const TAILNET_EVERY: Duration = Duration::from_secs(30);
@@ -84,7 +84,7 @@ impl ChunkSource for Chunks {
         match packs.put(idx, chunks, wormdrive_core::now_ns()) {
             Ok(n) => n,
             Err(e) => {
-                eprintln!("wormdrived: storing sealed chunks: {e}");
+                wormdrive_core::report(&format!("wormdrived: storing sealed chunks: {e}"));
                 0
             }
         }
@@ -103,6 +103,9 @@ impl ChunkSource for Chunks {
 /// How often to see whether a folder that couldn't be read at startup (an unmounted
 /// disk, a permission not granted yet) can be read now.
 const RETRY_FOLDERS: Duration = Duration::from_secs(15);
+
+/// The same for one whose index, keys or watcher failed.
+const RETRY_FAILED: Duration = Duration::from_secs(30);
 
 /// Exit status when a service was told to terminate by anything but `worm stop` or
 /// the service manager: launchd and systemd start it again.
@@ -157,14 +160,14 @@ fn main() {
             return;
         }
         Err(e) => {
-            eprintln!("wormdrived: {e:#}");
+            wormdrive_core::report(&format!("wormdrived: {e:#}"));
             std::process::exit(2);
         }
     };
     if let Some(path) = &args.log
         && let Err(e) = log::to_file(path, true)
     {
-        eprintln!("wormdrived: can't log to {}: {e}", path.display());
+        wormdrive_core::report(&format!("wormdrived: can't log to {}: {e}", path.display()));
     }
     // `RUST_LOG=iroh=debug` etc. for transport-level debugging.
     if std::env::var_os("RUST_LOG").is_some() {
@@ -178,6 +181,9 @@ fn main() {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
         report(p);
+        if let Ok(path) = control::last_error_path() {
+            let _ = std::fs::write(path, format!("{p}\n"));
+        }
         std::process::abort();
     }));
     // Before anything can replace the binary: a reload starts whatever is there then.
@@ -186,7 +192,7 @@ fn main() {
     let _lock = match lock() {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("wormdrived: {e:#}");
+            wormdrive_core::report(&format!("wormdrived: {e:#}"));
             std::process::exit(1);
         }
     };
@@ -207,16 +213,16 @@ fn main() {
         Ok(End::Reload) => {
             use std::os::unix::process::CommandExt;
             let err = match exe {
-                Ok(exe) => std::process::Command::new(exe).args(std::env::args_os().skip(1)).exec(),
+                Ok(exe) => std::process::Command::new(exe).args(std::env::args_os().skip(1)).env(RELOADED, "1").exec(),
                 Err(e) => e,
             };
-            eprintln!("wormdrived: can't start again: {err}");
+            wormdrive_core::report(&format!("wormdrived: can't start again: {err}"));
             std::process::exit(1);
         }
         Ok(End::Terminated) if args.service => std::process::exit(TERMINATED),
         Ok(_) => {}
         Err(e) => {
-            eprintln!("wormdrived: {e:#}");
+            wormdrive_core::report(&format!("wormdrived: {e:#}"));
             std::process::exit(1);
         }
     }
@@ -238,15 +244,27 @@ fn raise_file_limit() {
     }
 }
 
+/// Set when a daemon replaces itself.
+const RELOADED: &str = "WORMDRIVE_RELOADED";
+/// How long that one waits for its own lock. A program (git) that was being started right
+/// then has a copy of it for a moment.
+const RELOAD_WAIT: Duration = Duration::from_secs(10);
+
 fn lock() -> Result<std::fs::File> {
     let dir = config::data_dir()?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    config::private_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join("daemon.lock");
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
-    match f.try_lock() {
-        Ok(()) => Ok(f),
-        Err(std::fs::TryLockError::WouldBlock) => bail!("already running (`worm status`, `worm stop`)"),
-        Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("locking {}", path.display())),
+    let until = std::env::var_os(RELOADED).map(|_| Instant::now() + RELOAD_WAIT);
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(std::fs::TryLockError::WouldBlock) if until.is_some_and(|u| Instant::now() < u) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => bail!("already running (`worm status`, `worm stop`)"),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e).context(format!("locking {}", path.display())),
+        }
     }
 }
 
@@ -281,7 +299,7 @@ impl PeerBook {
             let mut l = self.learned.lock().expect("learned addrs");
             let changed = l.set(peer, name, addrs);
             if changed && let Err(e) = l.save() {
-                eprintln!("wormdrived: saving learned addresses: {e}");
+                wormdrive_core::report(&format!("wormdrived: saving learned addresses: {e}"));
             }
             changed
         };
@@ -408,14 +426,14 @@ fn run(args: &Args) -> Result<End> {
             &id[..8]
         );
     }
-    // Folders that couldn't be read: look again later.
-    let mut unreadable: Vec<FolderConfig> = Vec::new();
+    // Folders that couldn't be opened don't stop the others: look again later.
+    let mut skipped: Vec<(FolderConfig, Retry)> = Vec::new();
     for f in &cfg.folders {
-        match open(f, &cfg.device.name, &signer)? {
-            Err(Skip { why, later }) => {
+        match open(f, &cfg, &signer) {
+            Err(Skip { why, retry }) => {
                 log.line(&format!("wormdrived: skipping {}: {why}", f.path.display()));
                 hub.set_folder(FolderStatus { state: FolderState::Error, error: Some(why), ..folder_status(f) });
-                unreadable.extend(later.then(|| f.clone()));
+                skipped.push((f.clone(), retry));
                 continue;
             }
             Ok(Opened::Blind(b)) => {
@@ -448,12 +466,18 @@ fn run(args: &Args) -> Result<End> {
     if cfg.device.update_check && mode == NetMode::Default {
         hub.clone().check_for_updates();
     }
+    let retry = |f: &(FolderConfig, Retry)| match f {
+        (_, Retry::Never) => false,
+        (f, Retry::Ready) => ready(f).is_ok(),
+        (f, Retry::Open) => open(f, &cfg, &signer).is_ok(),
+    };
+    let retry = |how: Retry| skipped.iter().any(|f| f.1 == how && retry(f));
     let idle = folders.is_empty() && blind_folders.is_empty();
     if idle {
-        if unreadable.is_empty() {
+        if skipped.is_empty() {
             log.line("no folders to sync yet; add one with `worm folder create <dir>` or `worm join`");
         }
-        return Ok(wait(&rt, args, &mut term, &mut requested, &unreadable));
+        return Ok(wait(&rt, args, &mut term, &mut requested, &retry));
     }
     let tailnet = if mode == NetMode::LanOnly { None } else { tailscale::status() };
     match (&tailnet, mode) {
@@ -532,7 +556,7 @@ fn run(args: &Args) -> Result<End> {
         net: net.clone(),
         rt: rt.handle().clone(),
         book,
-        signer,
+        signer: signer.clone(),
         opts: FolderOpts {
             verbose,
             guard: GuardConfig {
@@ -549,12 +573,12 @@ fn run(args: &Args) -> Result<End> {
         threads.push(b.start(&shared)?);
     }
     for f in folders {
-        let (thread, watcher) = f.start(&cfg, &shared)?;
+        let (thread, watcher) = f.start(&shared)?;
         threads.push(thread);
         watchers.push(watcher);
     }
 
-    let end = wait(&rt, args, &mut term, &mut requested, &unreadable);
+    let end = wait(&rt, args, &mut term, &mut requested, &retry);
     log.line("shutting down");
     drop(watchers);
     for tx in routes.values() {
@@ -564,6 +588,9 @@ fn run(args: &Args) -> Result<End> {
         let _ = t.join();
     }
     rt.block_on(net.shutdown());
+    // Whatever still runs (a name lookup) isn't worth waiting for.
+    drop(net);
+    rt.shutdown_timeout(Duration::from_secs(2));
     Ok(end)
 }
 
@@ -591,21 +618,19 @@ fn wait(
     args: &Args,
     term: &mut tokio::signal::unix::Signal,
     requested: &mut tokio::sync::mpsc::UnboundedReceiver<Request>,
-    unreadable: &[FolderConfig],
+    retry: &dyn Fn(Retry) -> bool,
 ) -> End {
     rt.block_on(async {
-        let mut retry = tokio::time::interval(RETRY_FOLDERS);
+        let mut if_ready = tokio::time::interval(RETRY_FOLDERS);
+        let mut if_opens = tokio::time::interval_at(tokio::time::Instant::now() + RETRY_FAILED, RETRY_FAILED);
         let mut hourly = tokio::time::interval(Duration::from_secs(3600));
         loop {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => return End::Stop,
                 _ = term.recv() => return End::Terminated,
                 Some(r) = requested.recv() => return if r == Request::Stop { End::Stop } else { End::Reload },
-                _ = retry.tick(), if !unreadable.is_empty() => {
-                    if unreadable.iter().any(|f| ready(f).is_ok()) {
-                        return End::Reload;
-                    }
-                }
+                _ = if_ready.tick() => if retry(Retry::Ready) { return End::Reload },
+                _ = if_opens.tick() => if retry(Retry::Open) { return End::Reload },
                 _ = hourly.tick() => {
                     if let Some(p) = &args.log {
                         let _ = log::to_file(p, false);

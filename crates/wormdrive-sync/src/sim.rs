@@ -107,6 +107,8 @@ struct Dev {
     /// What was checked out in a repository each time this device published a change to
     /// it: `.git` directory, and the state ([`checkout`]).
     checkouts: BTreeSet<(String, String)>,
+    /// Its index and files at some earlier time.
+    backup: Option<(Index, BTreeMap<String, Node>)>,
 }
 
 /// Is `path` part of what's checked out in this `.git` directory, or of a merge or rebase?
@@ -138,6 +140,9 @@ pub struct SimConfig {
     /// Devices occasionally lose their index (and maybe their files) and rejoin
     /// with the same device id, as after a reinstall or a corrupt index.
     pub resets: bool,
+    /// Devices occasionally go back to an earlier state of their index, and maybe of their
+    /// files: a restored backup, or a snapshot of the whole disk.
+    pub rollbacks: bool,
     /// Directories may be named `.git` (and `refs`): what's below one is published
     /// a batch at a time and applied a repository at a time (docs/internals/git.md).
     pub git: bool,
@@ -158,6 +163,7 @@ impl Default for SimConfig {
             steps: 600,
             big_files: false,
             resets: false,
+            rollbacks: false,
             git: false,
             like_git: false,
             failures: false,
@@ -189,6 +195,9 @@ pub struct SimStats {
     pub forgotten: u64,
     /// Paths left waiting for content a reset destroyed.
     pub lost_paths: u64,
+    /// Restored indexes, and new logs started because a peer had more of the old one.
+    pub rollbacks: u64,
+    pub new_logs: u64,
     /// Devices removed, and keys made because a removed device had all there were.
     pub removed: u64,
     pub new_keys: u64,
@@ -263,6 +272,7 @@ impl Sim {
                 inflight: Vec::new(),
                 busy: HashSet::new(),
                 checkouts: BTreeSet::new(),
+                backup: None,
             });
         }
         let mut links = BTreeMap::new();
@@ -341,6 +351,14 @@ impl Sim {
             }
             if self.rng.chance(2) {
                 self.tend_keys(d)?;
+            }
+        }
+        if self.cfg.rollbacks && self.rng.chance(3) {
+            if self.devs[d].backup.is_none() || self.rng.chance(50) {
+                let dev = &mut self.devs[d];
+                dev.backup = Some((dev.idx.copy().map_err(|e| e.to_string())?, dev.disk.clone()));
+            } else {
+                self.roll_back(d);
             }
         }
         match self.rng.below(100) {
@@ -471,8 +489,10 @@ impl Sim {
         self.note(format!("link {a}-{b} up"));
         self.links.get_mut(&(a, b)).expect("link").up = true;
         let (ia, ib) = (self.devs[a].id, self.devs[b].id);
-        let out_a = self.devs[a].folder.connected(ib);
-        let out_b = self.devs[b].folder.connected(ia);
+        let dev = &mut self.devs[a];
+        let out_a = dev.folder.connected(&dev.idx, ib);
+        let dev = &mut self.devs[b];
+        let out_b = dev.folder.connected(&dev.idx, ia);
         self.enqueue(a, out_a);
         self.enqueue(b, out_b);
     }
@@ -506,6 +526,40 @@ impl Sim {
         if wipe {
             dev.disk.clear();
         }
+        for (a, b) in was_up {
+            self.link_up(a, b);
+        }
+    }
+
+    /// Device `d` goes back to its backup and restarts. What it sent since stays sent.
+    fn roll_back(&mut self, d: usize) {
+        let Some((idx, disk)) = self.devs[d].backup.take() else { return };
+        self.stats.rollbacks += 1;
+        // A restored index file is seen to be another one. One in a snapshot isn't: peers notice.
+        // (Several of those one after the other, on several devices, are too much.)
+        let first = self.stats.rollbacks == 1;
+        let (noticed, files) = (!first || self.rng.chance(20), self.rng.chance(50));
+        let what = if files { " and files" } else { "" };
+        self.note(format!("d{d}'s index{what} rolled back{}", if noticed { ", noticed" } else { "" }));
+        let was_up: Vec<(usize, usize)> =
+            self.links.iter().filter(|((a, b), l)| l.up && (*a == d || *b == d)).map(|(k, _)| *k).collect();
+        for &(a, b) in &was_up {
+            self.link_down(a, b);
+        }
+        let fresh = ShortId(self.rng.next() as u32);
+        let dev = &mut self.devs[d];
+        dev.idx = idx;
+        if noticed {
+            dev.idx.set_meta(wormdrive_index::REPLICA_META, &[]).expect("in-memory index");
+        }
+        if files {
+            dev.disk = disk;
+        }
+        let keys = dev.folder.replica.keys().clone();
+        let crypto = Crypto { keys, signer: dev.signer.clone(), root: self.members[0].identity().root_id() };
+        dev.folder = Folder::new(Replica::open_seeded(&mut dev.idx, crypto, &dev.name, fresh).expect("replica"));
+        dev.inflight.clear();
+        dev.busy.clear();
         for (a, b) in was_up {
             self.link_up(a, b);
         }
@@ -554,7 +608,7 @@ impl Sim {
     fn deliver(&mut self, from: usize, to: usize, msg: FolderMsg) -> Result<(), String> {
         self.stats.messages += 1;
         let desc = match &msg {
-            FolderMsg::Frontier { held, seen } => format!("frontier {held:?} seen {seen}"),
+            FolderMsg::Frontier { held, seen, .. } => format!("frontier {held:?} seen {seen}"),
             FolderMsg::More => "more".into(),
             FolderMsg::Known(_) => "known".into(),
             FolderMsg::Entries { envs: e, .. } => format!(
@@ -598,7 +652,11 @@ impl Sim {
         self.trip(to);
         let dev = &mut self.devs[to];
         let res = dev.folder.on_msg(&mut dev.idx, from_id, msg);
-        if let Some((out, _new, _)) = self.tolerate(to, res)? {
+        if let Some((out, _new, stats)) = self.tolerate(to, res)? {
+            if stats.new_log {
+                self.stats.new_logs += 1;
+                self.note(format!("d{to} starts a new log: {}", self.devs[to].folder.replica.short()));
+            }
             self.enqueue(to, out);
         }
         Ok(())
@@ -1301,7 +1359,8 @@ impl Sim {
                 // The periodic consistency check: it must repair whatever failed.
                 resynced = true;
                 for d in 0..self.devs.len() {
-                    let out = self.devs[d].folder.compare();
+                    let dev = &mut self.devs[d];
+                    let out = dev.folder.compare(&dev.idx);
                     self.enqueue(d, out);
                 }
             }

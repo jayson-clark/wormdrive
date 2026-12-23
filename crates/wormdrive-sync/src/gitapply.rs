@@ -113,7 +113,7 @@ impl Applier {
                 Check::Collision(p) if p == job.path && is_ref_file(&p) => {
                     res.outcomes.push(Outcome::Collision { job });
                 }
-                Check::Collision(_) => {
+                Check::Collision(_) | Check::Away => {
                     blocked = true;
                     res.outcomes.push(Outcome::Unavailable { job });
                 }
@@ -201,7 +201,7 @@ impl Applier {
         // 4. Conflicts that need content.
         for (path, losers) in merges {
             if let Err(e) = self.merge_losers(&path, losers, names, &mut res) {
-                eprintln!("wormdrive: keeping the losing side of {path}: {e}");
+                wormdrive_core::report(&format!("wormdrive: keeping the losing side of {path}: {e}"));
             }
         }
         // The branch checked out here, if it went away with a `packed-refs` that hasn't
@@ -215,7 +215,7 @@ impl Applier {
             let rel = format!("{git_dir}/{module}{branch}");
             match self.abs(&rel).and_then(|abs| write_atomic(&abs, format!("{oid}\n").as_bytes(), &gd)) {
                 Ok(()) => res.derived.push(rel),
-                Err(e) => eprintln!("wormdrive: keeping {rel}: {e}"),
+                Err(e) => wormdrive_core::report(&format!("wormdrive: keeping {rel}: {e}")),
             }
         }
         // 5. Caches naming packs or graphs that are gone (changes from two devices
@@ -231,8 +231,8 @@ impl Applier {
             let Ok(inner) = abs.strip_prefix(&abs_git) else { continue };
             let rel = format!("{git_dir}/{}", inner.to_string_lossy());
             match self.to_trash(&rel, &abs, &self.trash_dir().join(&stamp), true) {
-                Ok(()) => res.derived.push(rel),
-                Err(e) => eprintln!("wormdrive: removing stale {rel}: {e}"),
+                Ok(_) => res.derived.push(rel),
+                Err(e) => wormdrive_core::report(&format!("wormdrive: removing stale {rel}: {e}")),
             }
         }
         self.sync_repo(&abs_git);

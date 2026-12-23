@@ -96,6 +96,8 @@ pub enum Ev {
         id: u64,
         result: StageResult,
     },
+    /// Some directories aren't watched, and why, or all are again.
+    Unwatched(Option<String>),
     /// `worm` changed something in the index.
     Refresh,
     Stop,
@@ -122,7 +124,11 @@ impl Sink for ChannelSink {
     }
 
     fn error(&mut self, message: &str) {
-        eprintln!("wormdrive: {message}");
+        wormdrive_core::report(&format!("wormdrive: {message}"));
+    }
+
+    fn unwatched(&mut self, why: Option<String>) {
+        let _ = self.tx.send(Ev::Unwatched(why));
     }
 }
 
@@ -185,11 +191,14 @@ pub struct FolderActor {
     /// is synced any more, and the daemon is starting over.
     root_lost: bool,
     peer_names: HashMap<DeviceId, String>,
+    pushes: Arc<blind::Pushes>,
     /// Applies since the last progress line (bulk sync).
     progress: Progress,
     scanned: bool,
     guard: Guard,
     problems: Problems,
+    /// Changes in some directories aren't noticed, and why.
+    unwatched: Option<String>,
     /// Since when a member has lacked a key (see `grant_missing`).
     ungranted: Option<Instant>,
     /// Directories the guard holds (and ones the user allowed), as in the index.
@@ -301,10 +310,12 @@ impl FolderActor {
             removed: false,
             root_lost: false,
             peer_names: HashMap::new(),
+            pushes: Arc::default(),
             progress: Progress::default(),
             scanned: false,
             guard: Guard::new(opts.guard),
             problems: Problems::default(),
+            unwatched: None,
             ungranted: None,
             held,
             transfer,
@@ -347,6 +358,13 @@ impl FolderActor {
                         let _ = reply.send(retry);
                     }
                     Ev::Net(e) => self.on_net(e),
+                    Ev::Unwatched(why) => {
+                        if let Some(w) = &why {
+                            self.log.line(&format!("{}: {w}", self.label));
+                        }
+                        self.unwatched = why;
+                        self.status_due = true;
+                    }
                     Ev::Refresh => {
                         self.reload_held();
                         self.reload_members();
@@ -365,7 +383,7 @@ impl FolderActor {
             let now = Instant::now();
             if now >= self.next_resync {
                 self.next_resync = now + RESYNC_EVERY;
-                let out = self.folder.compare();
+                let out = self.folder.compare(self.scanner.index_mut());
                 self.send(out);
             }
             if now >= self.next_housekeeping {
@@ -443,6 +461,9 @@ impl FolderActor {
                 }
                 self.reconsider_ignored(batch);
                 self.note_problems(&r, batch);
+                if batch.subtrees.iter().any(RelPath::is_root) {
+                    self.sweep(&r);
+                }
                 if self.scanned {
                     let held = |p: &str| self.held.iter().any(|h| !h.allowed && under(p, &h.path));
                     let sent: Vec<_> = r.changes.iter().rev().filter(|c| !held(&c.path)).take(RECENT).collect();
@@ -461,11 +482,21 @@ impl FolderActor {
         if !self.scanned && !self.root_lost {
             self.scanned = true;
             // Local state is known: safe to apply remote changes now.
-            let out = self.folder.resync();
+            let out = self.folder.resync(self.scanner.index_mut());
             self.send(out);
             self.next_release = Instant::now() + Duration::from_secs(3);
         }
         retry
+    }
+
+    /// Clean up temp files that a crash left. `worm restore` can be writing one right now.
+    fn sweep(&mut self, r: &ScanReport) {
+        let older = Duration::from_secs(if self.scanned { 24 * 3600 } else { 300 });
+        let n = self.applier.sweep(r.walk.ignored.iter().map(|i| &i.rel), older);
+        if n > 0 {
+            self.log.line(&format!("{}: moved {n} temp file(s) left by a crash to trash", self.label));
+            self.record_trash();
+        }
     }
 
     /// Rules may have changed for what's in the batch (a rule file, what git tracks):
@@ -543,8 +574,7 @@ impl FolderActor {
     /// content of small files inline.
     fn publish(&mut self, burst: bool) {
         let holding: Vec<String> = self.held.iter().filter(|h| !h.allowed).map(|h| h.path.clone()).collect();
-        let hold = |p: &str| holding.iter().any(|h| under(p, h));
-        match self.folder.replica.author_local_except(self.scanner.index_mut(), burst, &hold) {
+        match self.folder.replica.author_local_except(self.scanner.index_mut(), burst, &holding) {
             Ok(p) => self.send_published(p),
             Err(e) => self.log.line(&format!("{}: publishing failed: {e}", self.label)),
         }
@@ -560,8 +590,8 @@ impl FolderActor {
         let peers: BTreeSet<DeviceId> = out.iter().map(|(p, _)| *p).filter(|p| !self.is_blind(p)).collect();
         let blind = self.blind_peers();
         if !blind.is_empty() {
-            let ids: BTreeSet<ChunkId> = p.records.iter().flat_map(|r| r.chunks.iter().map(|c| c.0)).collect();
-            self.push_sealed(ids.into_iter().collect(), blind);
+            let ids: Vec<ChunkId> = p.records.iter().flat_map(|r| r.chunks.iter().map(|c| c.0)).collect();
+            self.push_published(&ids, &blind);
         }
         if !peers.is_empty() {
             let inline = self.inline_content(&p.records);
@@ -624,7 +654,7 @@ impl FolderActor {
                     if blind { " (blind peer)" } else { "" },
                     path
                 ));
-                let out = self.folder.connected(peer);
+                let out = self.folder.connected(self.scanner.index_mut(), peer);
                 self.ctx.fetcher.set_peers(self.folder.peers().copied().collect());
                 self.stuck.clear();
                 self.send(out);
@@ -646,7 +676,7 @@ impl FolderActor {
                         let name = self.peer_names.get(&peer).cloned().unwrap_or_else(|| peer.fmt_short());
                         self.log.line(&format!("{}: {name} is missing {} chunk(s)", self.label, ids.len()));
                     }
-                    self.push_sealed(ids, vec![peer]);
+                    self.push_missing(&ids, peer);
                 }
             }
             // Live sets go to blind peers, not from them.
@@ -675,6 +705,16 @@ impl FolderActor {
                         }
                         self.keys_changed(stats.new_keys.clone());
                         self.send(out);
+                        if stats.new_log {
+                            self.log.line(&format!(
+                                "{}: this device's index is older than what it sent before (a restored snapshot?). \
+                                 Starting a new log",
+                                self.label
+                            ));
+                        }
+                        if stats.again {
+                            self.publish(false);
+                        }
                         if stats.members > 0 || stats.removals > 0 {
                             self.members_changed();
                         }
@@ -755,7 +795,7 @@ impl FolderActor {
             }
             Check::Ignored => return Some(Outcome::Ignored { job }),
             Check::Collision(p) if p == job.path => return Some(Outcome::Collision { job }),
-            Check::Collision(_) => return Some(Outcome::Unavailable { job }),
+            Check::Collision(_) | Check::Away => return Some(Outcome::Unavailable { job }),
         }
         let mut files: Vec<Record> = Vec::new();
         if job.write && job.target.kind == FileKind::File {

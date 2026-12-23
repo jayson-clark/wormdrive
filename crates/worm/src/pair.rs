@@ -23,6 +23,7 @@ use wormdrive_crypto::pair::{self, Code, FolderGrant, Grant, Joiner, Offer, Pair
 use wormdrive_crypto::recovery::{self, KdfParams, KitContents, KitFolder};
 use wormdrive_crypto::{DeviceKey, FolderKey, FolderKeys, Membership, keystore, new_key, sign_member};
 use wormdrive_index::Index;
+use zeroize::Zeroizing;
 
 use crate::fmt::tilde;
 
@@ -33,7 +34,7 @@ pub fn device_key() -> Result<DeviceKey> {
 
 fn index_for(id: &FolderId) -> Result<Index> {
     let dir = config::folder_dir(id)?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    config::private_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let p = dir.join("index.db");
     Index::open(&p).with_context(|| format!("opening {}", p.display()))
 }
@@ -61,10 +62,7 @@ pub fn put_roster(id: &FolderId, entries: &[MemberEntry], removals: &[Removal]) 
 pub fn membership(f: &FolderConfig) -> Result<Membership> {
     let id = f.folder_id()?;
     let idx = index_for(&id)?;
-    let mut m = Membership::new(id, f.root_id()?);
-    m.add(idx.members()?);
-    m.add_removals(idx.removals()?);
-    Ok(m)
+    Ok(Membership::load(id, f.root_id()?, idx.members()?, idx.removals()?))
 }
 
 /// `~/x` for paths under the home directory, so a folder maps between
@@ -90,6 +88,15 @@ fn expand_home(s: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// wormdrive's own directories can't be synced. (If they're somewhere in a folder, they're
+/// left out.)
+fn not_our_own(root: &Path) -> Result<()> {
+    if let Some(d) = config::own_dirs().iter().find(|d| root.starts_with(d)) {
+        bail!("{} is wormdrive's own (keys and settings of this device)", tilde(d));
+    }
+    Ok(())
+}
+
 /// `worm folder create`: a new folder with a fresh key, this device as its root.
 pub fn create_folder(dir: &Path, git: Option<String>) -> Result<()> {
     let path = config::config_path()?;
@@ -98,6 +105,7 @@ pub fn create_folder(dir: &Path, git: Option<String>) -> Result<()> {
     if cfg.folder_for(&root).is_some() {
         bail!("{} is already a folder", tilde(&root));
     }
+    not_our_own(&root)?;
     let me = device_key()?;
     let id = FolderId::random();
     let keys = FolderKeys::generate(id);
@@ -532,9 +540,7 @@ fn accept_grant(
     let mut plans = Vec::new();
     let want = if blind { Role::Blind } else { Role::Trusted };
     for f in &g.folders {
-        let mut m = Membership::new(f.id, f.root);
-        m.add(f.members.clone());
-        m.add_removals(f.removals.clone());
+        let m = Membership::load(f.id, f.root, f.members.clone(), f.removals.clone());
         if m.role(&me.id()) != Some(want) || !m.is_trusted(&g.inviter) {
             bail!("the membership list for folder {} doesn't include us", &f.id.to_hex()[..8]);
         }
@@ -581,6 +587,7 @@ fn accept_grant(
             if let Some(other) = cfg.folder_for(&path) {
                 bail!("{} is already folder {}", tilde(&path), &other.id[..8]);
             }
+            not_our_own(&path)?;
             path
         };
         plans.push((f, m, Some(path), f.keys.clone()));
@@ -703,7 +710,8 @@ pub fn recover(kit: &Path) -> Result<()> {
     let text = std::fs::read_to_string(kit).with_context(|| format!("reading {}", kit.display()))?;
     eprint!("Recovery phrase (24 words): ");
     std::io::stderr().flush()?;
-    let mut line = String::new();
+    // (With room for all of it: growing would leave copies behind.)
+    let mut line = Zeroizing::new(String::with_capacity(1024));
     std::io::stdin().lock().read_line(&mut line)?;
     let contents = recovery::open_kit(&line, &text).map_err(|e| match e {
         wormdrive_crypto::CryptoError::Decrypt => anyhow::anyhow!("that phrase doesn't open this kit"),
@@ -718,9 +726,7 @@ pub fn recover(kit: &Path) -> Result<()> {
             println!("  {} (folder {}): already set up here", f.path, &f.id.to_hex()[..8]);
             continue;
         }
-        let mut m = Membership::new(f.id, f.root);
-        m.add(f.members.clone());
-        m.add_removals(f.removals.clone());
+        let mut m = Membership::load(f.id, f.root, f.members.clone(), f.removals.clone());
         // A new device starts a new membership list with itself as the root: the
         // devices in the kit's list are presumed lost. Any that survive must pair
         // with this device again, and get the new key then. What the old keys say about

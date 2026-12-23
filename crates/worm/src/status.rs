@@ -13,6 +13,9 @@ pub(super) fn cmd_status(verbose: bool) -> Result<()> {
                 s.peers.iter().filter(|p| p.connected).count(),
                 s.peers.len()
             );
+            if let Some(p) = &s.other_port {
+                println!("  {p}");
+            }
             for a in s.alerts.iter().filter(|a| a.kind == "update") {
                 println!("  {}: run `worm update`", a.title);
             }
@@ -85,9 +88,8 @@ pub(super) fn cmd_status(verbose: bool) -> Result<()> {
             bytes(s.bytes)
         );
         if let Ok(root) = f.root_id() {
-            let mut m = wormdrive_crypto::Membership::new(id, root);
-            m.add(idx.members().unwrap_or_default());
-            m.add_removals(idx.removals().unwrap_or_default());
+            let (entries, removals) = (idx.members().unwrap_or_default(), idx.removals().unwrap_or_default());
+            let m = wormdrive_crypto::Membership::load(id, root, entries, removals);
             let me = device_id()?;
             let mut names: Vec<String> = m
                 .entries()

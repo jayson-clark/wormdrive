@@ -132,6 +132,9 @@ fn unreadable_dir_does_not_look_deleted() {
     let mut idx = Index::open_in_memory().unwrap();
     scan(r, &mut idx);
     fs::set_permissions(r.join("src"), fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(r.join("src")).is_ok() {
+        return; // root reads anything
+    }
     let rep = scan(r, &mut idx);
     fs::set_permissions(r.join("src"), fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(rep.counts.deleted, 0, "{:?}", rep.counts);

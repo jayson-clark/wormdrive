@@ -67,7 +67,8 @@ impl FolderActor {
 
     /// Start over with the log, and forget deleted git objects everyone knows are gone.
     pub(super) fn start_compacting(&mut self) {
-        self.compact_at = Some((ShortId(0), 0));
+        // A long log takes more than one round.
+        self.compact_at.get_or_insert((ShortId(0), 0));
         for gd in self.scanner.index().git_dirs().unwrap_or_default() {
             if let Err(e) = self.folder.replica.forget_deleted_objects(self.scanner.index_mut(), &gd) {
                 self.log.line(&format!("{}: forgetting objects deleted from {gd} failed: {e}", self.label));
