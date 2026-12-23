@@ -96,7 +96,31 @@ impl Replica {
             }
             self.keep_worktrees(idx, here, &mut jobs)?;
         }
+        self.one_value_per_path(idx, &mut jobs)?;
         Ok(GitPlan::Ready(jobs))
+    }
+
+    /// A losing value can't be kept under a name that another device's comes in under just
+    /// now: it gets the one it would have if that were here already.
+    fn one_value_per_path(&self, idx: &Index, jobs: &mut [Job]) -> Result<(), Error> {
+        let incoming: HashMap<String, Record> = jobs
+            .iter()
+            .filter(|j| j.write && j.target.kind != FileKind::Tombstone)
+            .map(|j| (j.path.clone(), j.target.clone()))
+            .collect();
+        for j in jobs {
+            for c in std::mem::take(&mut j.copies) {
+                match incoming.get(&c.record.path) {
+                    None => j.copies.push(c),
+                    Some(r) if r.same_content(&c.record) => {}
+                    Some(_) => {
+                        let path = format!("{}-{}", c.record.path, wormdrive_core::fingerprint(&c.record));
+                        j.copies.extend(self.copy_at(idx, &path, &c.record)?);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Objects are immutable, so a deletion of one (a pack or loose object that a

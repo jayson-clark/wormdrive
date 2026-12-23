@@ -302,7 +302,7 @@ impl State {
     }
 
     fn rescan(&self, d: &RelPath, reason: &str) {
-        let path = Some(d.to_path(&self.root)).filter(|_| !d.is_root());
+        let path = (!d.is_root()).then(|| d.to_path(&self.root));
         let _ = self.tx.send(Msg::Rescan { path, reason: reason.into(), at: Instant::now() });
     }
 

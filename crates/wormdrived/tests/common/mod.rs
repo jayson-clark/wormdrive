@@ -17,6 +17,11 @@ pub fn worm_bin() -> PathBuf {
     let build = || {
         let daemon = PathBuf::from(env!("CARGO_BIN_EXE_wormdrived"));
         let worm = daemon.with_file_name("worm");
+        // cargo puts it in place anew each time: many runs side by side (torture, with
+        // other seeds) share the one that's there.
+        if std::env::var_os("WD_PREBUILT").is_some() {
+            return worm;
+        }
         let release = daemon.parent().is_some_and(|d| d.ends_with("release"));
         let mut cmd = Command::new(env!("CARGO"));
         cmd.args(["build", "-q", "-p", "worm"]);

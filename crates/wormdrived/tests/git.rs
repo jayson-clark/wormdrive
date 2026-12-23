@@ -88,6 +88,34 @@ fn repository_syncs_as_a_unit() {
     laptop.stop();
 }
 
+/// The laptop is off while the desktop commits, and refreshes its index along with another
+/// change. The index that was published can still be had.
+#[test]
+fn a_published_index_outlives_its_refresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut laptop, desktop) = two_devices(tmp.path());
+    let (l, d) = (laptop.folder.join("repo"), desktop.folder.join("repo"));
+    std::thread::sleep(Duration::from_secs(1));
+    laptop.stop();
+    let mark = desktop.log().len();
+    commit(&d, "new.txt", "new");
+    wait_for("the commit is published", Duration::from_secs(20), &[&desktop], || {
+        desktop.log_since(mark).contains("→ git")
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    let mark = desktop.log().len();
+    git_ok(&d, &["branch", "other"]);
+    fs::write(d.join("new.txt"), "new\n").unwrap();
+    git_ok(&d, &["status", "--short"]);
+    wait_for("the branch is published, without the index", Duration::from_secs(20), &[&desktop], || {
+        let since = desktop.log_since(mark);
+        since.contains("refreshed by git") && since.contains("→ git")
+    });
+    laptop.start_with(&["-v"]);
+    wait_for("the laptop has both", Duration::from_secs(20), &[&laptop, &desktop], || same_repo(&l, &d));
+    fsck(&l).unwrap();
+}
+
 /// A small deterministic RNG (xorshift64*), seeded from `WD_SEED` or the clock.
 struct Rng(u64);
 
@@ -198,7 +226,12 @@ fn random_op(rng: &mut Rng, dir: &Path, step: usize) -> String {
             "pack-refs".into()
         }
         _ => {
+            // It deletes at once what nothing names yet, such as a pack that a `git fetch`
+            // or the daemon is adding just then (docs/internals/git.md, "Limitations").
+            let lock = dir.join(".git/index.lock");
+            wait_for("index.lock to be free", Duration::from_secs(10), &[], || fs::File::create_new(&lock).is_ok());
             git_retry(dir, &["repack", "-adq"]);
+            fs::remove_file(&lock).unwrap();
             // `repack` drops commits without updating the commit-graph that lists
             // them, which fsck reports with or without wormdrive.
             git_retry(dir, &["commit-graph", "write", "--reachable"]);
@@ -254,6 +287,11 @@ fn torture() {
         while res.is_err() && background_maintenance() && t.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(200));
             res = fsck(&dirs[which]);
+        }
+        if res.is_err() {
+            let packs = fs::read_dir(dirs[which].join(".git/objects/pack")).into_iter().flatten().flatten();
+            let packs: Vec<_> = packs.map(|e| e.file_name()).collect();
+            eprintln!("again, still locked: {:?}; packs {packs:?}; lock there: {}", fsck(&dirs[which]), lock.exists());
         }
         for l in reflog(which).lines() {
             written.borrow_mut().entry(l.to_string()).or_insert_with(|| format!("step {step}, {}", devs[which].name));
@@ -318,10 +356,22 @@ fn torture() {
         }
     }
     let t = Instant::now();
+    let state = |d: &Path| format!("{}\n{}", fs::read_to_string(d.join(".git/HEAD")).unwrap_or_default(), refs(d));
     wait_for("the repositories converge", Duration::from_secs(90), &[&laptop, &desktop], || {
-        same_repo(&dirs[0], &dirs[1])
+        let same = same_repo(&dirs[0], &dirs[1])
             && git(&dirs[0], &["symbolic-ref", "-q", "HEAD"]).stdout
-                == git(&dirs[1], &["symbolic-ref", "-q", "HEAD"]).stdout
+                == git(&dirs[1], &["symbolic-ref", "-q", "HEAD"]).stdout;
+        if !same && t.elapsed() > Duration::from_secs(85) {
+            for (d, dev) in dirs.iter().zip([&laptop, &desktop]) {
+                eprintln!(
+                    "==== {}\n{}\n{}",
+                    dev.name,
+                    state(d),
+                    String::from_utf8_lossy(&dev.worm(&["status", "-v"]).stdout)
+                );
+            }
+        }
+        same
     });
     eprintln!("converged {} ms after healing", t.elapsed().as_millis());
     // And stay converged: nothing is still going back and forth.
@@ -329,11 +379,32 @@ fn torture() {
     assert!(same_repo(&dirs[0], &dirs[1]), "diverged again after converging");
     check(0, steps, &ops, [&laptop, &desktop]);
     check(1, steps, &ops, [&laptop, &desktop]);
+    // The losing side's lines are merged once everything else is in place.
+    let t = Instant::now();
+    let all = |which: usize| {
+        let now = reflog(which);
+        let now: std::collections::HashSet<&str> = now.lines().collect();
+        written.borrow().keys().all(|l| now.contains(l.as_str()))
+    };
+    while !(all(0) && all(1)) && t.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    eprintln!("every reflog line on both {} ms later", t.elapsed().as_millis());
     for (which, dev) in [&laptop, &desktop].into_iter().enumerate() {
         let now = reflog(which);
         let now: std::collections::HashSet<&str> = now.lines().collect();
         let written = written.borrow();
         let lost: Vec<_> = written.iter().filter(|(l, _)| !now.contains(l.as_str())).collect();
+        if !lost.is_empty() {
+            eprintln!("ops: {ops:?}\n---- laptop log ----\n{}\n---- desktop log ----\n{}", laptop.log(), desktop.log());
+            for d in &dirs {
+                eprintln!(
+                    "---- {} ----\n{}",
+                    d.display(),
+                    fs::read_to_string(d.join(".git/logs/HEAD")).unwrap_or_default()
+                );
+            }
+        }
         assert!(lost.is_empty(), "{}: HEAD reflog lines lost (and where first seen): {lost:#?}", dev.name);
     }
     let conflicts = refs(&dirs[0]).lines().filter(|l| l.contains("refs/wormdrive/conflicts/")).count();

@@ -96,6 +96,8 @@ impl Drop for Staging {
 #[derive(Debug)]
 pub struct Staged {
     pub tmp: PathBuf,
+    /// What was verified to be in it.
+    hash: Option<ContentHash>,
     /// Its place in the order files were staged in ([`STAGED`]).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     at: u64,
@@ -108,7 +110,7 @@ static STAGED: AtomicU64 = AtomicU64::new(1);
 
 impl Staged {
     fn new(tmp: PathBuf) -> Staged {
-        Staged { tmp, at: STAGED.fetch_add(1, Ordering::SeqCst), keep: false }
+        Staged { tmp, hash: None, at: STAGED.fetch_add(1, Ordering::SeqCst), keep: false }
     }
 }
 
@@ -544,6 +546,10 @@ impl Applier {
             }
             FileKind::File => {
                 let mut staged = staged.ok_or_else(|| Place::Later("content not staged".into()))?;
+                // Recorded as this version, it would never be noticed to be another.
+                if staged.hash != r.content_hash {
+                    return Err(Place::Later("what's staged is another version".into()));
+                }
                 self.ensure_dir(&r.path, written).map_err(io)?;
                 if let Some(old) = row.filter(|o| o.kind == FileKind::File) {
                     let mode = fs::Permissions::from_mode(mode_after(old.mode, r.exec));
@@ -822,6 +828,7 @@ impl Staging {
         #[cfg(not(target_os = "macos"))]
         file.sync_data()?;
         staged.at = STAGED.fetch_add(1, Ordering::SeqCst);
+        staged.hash = r.content_hash;
         Ok(staged)
     }
 }
@@ -1074,6 +1081,12 @@ mod tests {
 
     /// Install `target`, with whatever is at its path now in the index.
     fn put(a: &Applier, target: Record) -> Outcome {
+        let staged = target.clone();
+        put_staged(a, target, &staged, b"remote")
+    }
+
+    /// `target`, with what was staged for `of`.
+    fn put_staged(a: &Applier, target: Record, of: &Record, content: &[u8]) -> Outcome {
         let mut idx = Index::open_in_memory().unwrap();
         let abs = a.abs(&target.path).unwrap();
         if let Ok(m) = fs::symlink_metadata(&abs) {
@@ -1087,8 +1100,8 @@ mod tests {
         let mut staged = HashMap::new();
         if target.kind == FileKind::File {
             let mut st = a.stage_at_root().unwrap();
-            st.write_at(0, b"remote").unwrap();
-            staged.insert(target.path.clone(), st.finish(&target).unwrap());
+            st.write_at(0, content).unwrap();
+            staged.insert(target.path.clone(), st.finish(of).unwrap());
         }
         let job = Job {
             path: target.path.clone(),
@@ -1411,5 +1424,15 @@ mod tests {
         a.root_dev = a.root_dev.map(|d| d + 1);
         assert!(matches!(put(&a, rec("g", FileKind::File, "remote")), Outcome::Stale { .. }));
         assert!(!root.join("g").exists());
+    }
+
+    /// Content that's not the version it would be recorded as isn't put in place.
+    #[test]
+    fn another_versions_content_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let a = applier(t.path());
+        let (new, old) = (rec("f", FileKind::File, "new"), rec("f", FileKind::File, "old"));
+        assert!(matches!(put_staged(&a, new, &old, b"old"), Outcome::Unavailable { .. }));
+        assert!(!a.root.join("f").exists());
     }
 }

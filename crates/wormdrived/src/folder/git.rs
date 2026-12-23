@@ -231,10 +231,9 @@ impl FolderActor {
         }
         self.git.dirty.remove(gd);
         let changed = self.scanner.index().local_newer_under(gd).unwrap_or_default();
-        let indexes: Vec<String> = changed.into_iter().map(|(r, _)| r.path).filter(|p| is_index(p)).collect();
-        for path in &indexes {
-            self.git_skip_refresh(gd, path);
-        }
+        let mut indexes: Vec<String> = changed.into_iter().map(|(r, _)| r.path).filter(|p| is_index(p)).collect();
+        // What's kept of a skipped one stays the version that was published.
+        indexes.retain(|path| !self.git_skip_refresh(gd, path));
         let published = match self.folder.replica.author_git(self.scanner.index_mut(), gd) {
             Ok(e) => e,
             Err(e) => return self.log.line(&format!("{label}: publishing {gd} failed: {e}")),
@@ -317,21 +316,23 @@ impl FolderActor {
     }
 
     /// An `index` rewritten with new stat data but the same entries: take the new
-    /// stat as ours without publishing it.
-    fn git_skip_refresh(&mut self, gd: &str, path: &str) {
+    /// stat as ours without publishing it. True if that's what it was.
+    fn git_skip_refresh(&mut self, gd: &str, path: &str) -> bool {
         let idx = self.scanner.index();
-        let Ok(Some(row)) = idx.get_file(path) else { return };
+        let Ok(Some(row)) = idx.get_file(path) else { return false };
         if row.local_state != LocalState::LocalNewer || row.kind != FileKind::File {
-            return;
+            return false;
         }
-        let Ok(Some(known)) = idx.meta(&digest_key(path)) else { return };
-        let Ok(data) = std::fs::read(self.abs(path)) else { return };
-        if index_digest(&data, oid_len(&self.abs(gd))).is_some_and(|d| d[..] == known[..]) {
+        let Ok(Some(known)) = idx.meta(&digest_key(path)) else { return false };
+        let Ok(data) = std::fs::read(self.abs(path)) else { return false };
+        let same = index_digest(&data, oid_len(&self.abs(gd))).is_some_and(|d| d[..] == known[..]);
+        if same {
             let _ = self.scanner.index_mut().write(|w| w.set_local_state(path, LocalState::InSync));
             if self.verbose {
                 self.log.line(&format!("{}: {path}: refreshed by git, entries unchanged; not publishing", self.label));
             }
         }
+        same
     }
 
     /// Objects never change. If a change to one arrives, it's damaged there (a power cut, a
@@ -384,9 +385,13 @@ impl FolderActor {
         let Ok(data) = std::fs::read(self.abs(path)) else { return };
         let row = self.scanner.index().get_file(path).ok().flatten();
         let d = digest_bytes(&data, &self.ctx.key);
-        if row.is_some_and(|r| r.content_hash == Some(d.content_hash))
-            && let Err(e) = self.scanner.index_mut().write(|w| w.keep_chunks(path, &data, &d.chunks))
-        {
+        if row.is_none_or(|r| r.content_hash != Some(d.content_hash)) {
+            // Rewritten since, and what others need of it is gone: publish the next one,
+            // even if it's only refreshed.
+            let _ = self.scanner.index().clear_meta(&digest_key(path));
+            return;
+        }
+        if let Err(e) = self.scanner.index_mut().write(|w| w.keep_chunks(path, &data, &d.chunks)) {
             self.log.line(&format!("{}: keeping {path} failed: {e}", self.label));
         }
         if let Some(d) = index_digest(&data, oid_len(&self.abs(gd))) {

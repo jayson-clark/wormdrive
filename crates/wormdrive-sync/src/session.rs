@@ -1287,6 +1287,36 @@ mod tests {
         assert!(!waits(&mut f, "a/.git") && !waits(&mut f, "b/.git"));
     }
 
+    /// Two devices moved a branch, and a third kept another value under the name the loser
+    /// gets: both values are kept.
+    #[test]
+    fn two_losing_values_for_one_name() {
+        let mut f = folder(2, 4);
+        let main = "a/.git/refs/heads/main";
+        let env = |by: u8, log: u32, path: &str, text: &[u8]| {
+            let mut r = rec(ShortId(log), 1);
+            (r.path, r.batch, r.kind) = (path.into(), Some(7), FileKind::File);
+            (r.content_hash, r.size) = (Some(wormdrive_chunk::content_hash(text)), text.len() as u64);
+            r.batch_end = Some([(ShortId(log), 1)].into_iter().collect());
+            keys().seal_record(&dev(by), ShortId(log), 1, &r)
+        };
+        hear(&mut f, entries(vec![env(1, 10, main, b"one"), env(3, 30, main, b"three")]));
+        let plan = |f: &mut (Folder, Index)| match f.0.replica.plan_git(&mut f.1, "a/.git", None).unwrap() {
+            crate::GitPlan::Ready(jobs) => jobs,
+            other => panic!("{other:?}"),
+        };
+        let copies = |jobs: &[crate::Job]| -> Vec<Record> {
+            jobs.iter().flat_map(|j| &j.copies).map(|c| c.record.clone()).collect()
+        };
+        let [lost] = &copies(&plan(&mut f))[..] else { panic!() };
+        hear(&mut f, entries(vec![env(4, 40, &lost.path, b"four")]));
+        let jobs = plan(&mut f);
+        assert!(jobs.iter().any(|j| j.path == lost.path && j.write));
+        let [beside] = &copies(&jobs)[..] else { panic!("{jobs:?}") };
+        assert_eq!(beside.content_hash, lost.content_hash);
+        assert!(beside.path.starts_with(&format!("{}-", lost.path)), "{}", beside.path);
+    }
+
     /// Entries of a removed device that came past a gap no one will ever fill don't hold a
     /// repository, or an older version of the same file.
     #[test]
