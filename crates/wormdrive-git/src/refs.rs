@@ -12,12 +12,24 @@ pub fn packed_refs(data: &[u8]) -> BTreeMap<String, String> {
         }
         if let Some((oid, name)) = line.split_once(' ')
             && is_hex(oid)
-            && !name.is_empty()
+            && is_ref_name(name)
         {
             out.insert(name.to_string(), oid.to_string());
         }
     }
     out
+}
+
+/// Is this the full name of a ref, by git's rules (`git check-ref-format`)? The names in
+/// a file from elsewhere can be anything, and are used as paths.
+pub fn is_ref_name(name: &str) -> bool {
+    let bad = |c: char| c.is_ascii_control() || " ~^:?*[\\".contains(c);
+    name.starts_with("refs/")
+        && !name.contains(bad)
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.ends_with('.')
+        && name.split('/').all(|c| !c.is_empty() && !c.starts_with('.') && !c.ends_with(".lock"))
 }
 
 pub(super) fn is_hex(s: &str) -> bool {
@@ -32,6 +44,20 @@ pub fn effective_ref(git_dir: &Path, name: &str) -> Option<String> {
     }
     let packed = fs::read(git_dir.join("packed-refs")).ok()?;
     packed_refs(&packed).remove(name)
+}
+
+/// The branch `HEAD` names, and the commit it's at.
+pub fn checked_out(git_dir: &Path) -> Option<(String, String)> {
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let branch = head.trim().strip_prefix("ref: ")?.to_string();
+    let oid = is_ref_name(&branch).then(|| effective_ref(git_dir, &branch)).flatten()?;
+    is_hex(&oid).then_some((branch, oid))
+}
+
+/// Does some ref contain this commit? False if git can't tell.
+pub fn on_a_ref(git_dir: &Path, oid: &str) -> bool {
+    let out = git(git_dir).args(["for-each-ref", "--count=1", "--format=x", "--contains", oid]).output();
+    out.is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
 }
 
 /// Does `git` say commit `old` is an ancestor of (or equal to) `new` here? False if
@@ -80,6 +106,13 @@ pub fn lost_refs(git_dir: &Path, refs: BTreeMap<String, String>) -> Vec<(String,
     lost
 }
 
+/// The commits in either of two `shallow` files.
+pub fn merge_shallow(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let (a, b) = (String::from_utf8_lossy(a), String::from_utf8_lossy(b));
+    let all: std::collections::BTreeSet<&str> = a.lines().chain(b.lines()).filter(|l| is_hex(l)).collect();
+    all.into_iter().flat_map(|l| [l, "\n"]).collect::<String>().into_bytes()
+}
+
 /// Both sides' reflog entries, in time order, each once (docs/internals/git.md, "Conflicts":
 /// reflogs merge by union). Deterministic: any device merging the same two logs
 /// writes the same bytes.
@@ -102,6 +135,25 @@ pub fn merge_reflogs(a: &[u8], b: &[u8]) -> Vec<u8> {
         out.push(b'\n');
     }
     out
+}
+
+/// The stash's reflog after a merge, with each entry following from the one before. Git finds
+/// `stash@{1}` by what the entry after it says it replaced, and with two sides' first stashes
+/// that's nothing. The rest of an entry says which it is: the same one can come with another
+/// predecessor, from an earlier merge.
+pub fn relink_stash_log(log: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(log);
+    let mut seen = std::collections::HashSet::new();
+    let mut before: Option<&str> = None;
+    let mut out = String::new();
+    for (old, rest) in text.lines().filter_map(|l| l.split_once(' ')) {
+        if !seen.insert(rest) {
+            continue;
+        }
+        out.extend([before.unwrap_or(old), " ", rest, "\n"]);
+        before = rest.split(' ').next();
+    }
+    out.into_bytes()
 }
 
 /// `merged` without the reflog entries that name an object this repository

@@ -10,7 +10,8 @@ impl FolderActor {
             let idx = self.scanner.index();
             r.changes
                 .iter()
-                .filter(|c| c.kind == ChangeKind::Added)
+                // (A repository is synced as a whole, whatever its size.)
+                .filter(|c| c.kind == ChangeKind::Added && !wormdrive_git::is_git_path(&c.path))
                 .filter_map(|c| {
                     let row = idx.get_file(&c.path).ok()??;
                     Some((c.path.clone(), row.kind == FileKind::Dir, row.size))

@@ -22,7 +22,9 @@ pub fn cmd_update() -> Result<()> {
     if cfg!(target_os = "macos") && !me.ends_with("Wormdrive.app/Contents/MacOS/worm") {
         bail!("{} isn't in Wormdrive.app; update it the way you installed it", me.display());
     }
-    let st = Command::new("sh").arg("-c").arg(script).env(var, dir).env_remove("WORMDRIVE_FROM").status()?;
+    // (Not in whatever directory this is: a checkout is built instead.)
+    let mut sh = Command::new("sh");
+    let st = sh.arg("-c").arg(script).current_dir("/").env(var, dir).env_remove("WORMDRIVE_FROM").status()?;
     if !st.success() {
         bail!("the installer failed");
     }

@@ -109,6 +109,11 @@ pub struct FileDigest {
     pub chunks: Vec<ChunkRef>,
 }
 
+/// The content hash of a file that says `data`.
+pub fn content_hash(data: &[u8]) -> ContentHash {
+    ContentHash(*blake3::hash(data).as_bytes())
+}
+
 /// Hash and chunk an in-memory buffer.
 pub fn digest_bytes(data: &[u8], key: &ChunkKey) -> FileDigest {
     digest_reader(data, data.len() as u64, key, false).expect("reading memory")

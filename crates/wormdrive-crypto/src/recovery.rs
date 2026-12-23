@@ -4,12 +4,13 @@
 //! the kit file anywhere; neither is any use without the other.
 
 use serde::{Deserialize, Serialize};
-use wormdrive_core::{FolderId, MemberEntry, RootId};
+use wormdrive_core::config::{self, ConfigError};
+use wormdrive_core::{FolderId, MemberEntry, Removal, RootId};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::{CryptoError, FolderKey, keys, random};
+use crate::{CryptoError, FolderKey, keys, keystore, random};
 
-const MAGIC: &str = "wormdrive recovery kit v2";
+const MAGIC: &str = "wormdrive recovery kit v4";
 const AAD: &[u8] = b"wormdrive/v1/recovery-kit";
 
 /// Argon2id cost. The phrase already has 256 bits, so this guards against a
@@ -36,9 +37,16 @@ pub struct KitFolder {
     /// Where it was, with the home directory as `~`.
     #[zeroize(skip)]
     pub path: String,
+    /// Whether `.git` is synced, as in the config.
+    #[zeroize(skip)]
+    pub git: Option<String>,
     pub keys: Vec<(u32, FolderKey)>,
+    /// All entries and removals, as in pairing: without the removals, a removed device
+    /// would be a member again.
     #[zeroize(skip)]
     pub members: Vec<MemberEntry>,
+    #[zeroize(skip)]
+    pub removals: Vec<Removal>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +55,27 @@ pub struct KitContents {
     /// The device that made the kit.
     pub device: String,
     pub folders: Vec<KitFolder>,
+}
+
+/// Remember what a kit has, for [`kit_lacks`].
+pub fn kit_made(kit: &KitContents) -> Result<(), ConfigError> {
+    let folders = kit.folders.iter().map(|f| format!("{} {}\n", f.id.to_hex(), f.keys.len()));
+    keystore::write_private(&kit_file()?, folders.collect::<String>().as_bytes())
+}
+
+/// Which of these folders (and how many keys they have) the last kit made on this device
+/// doesn't have, or not all keys of. `None` if there's no kit.
+pub fn kit_lacks(folders: &[(FolderId, usize)]) -> Option<Vec<FolderId>> {
+    let made = std::fs::read_to_string(kit_file().ok()?).ok()?;
+    let has = |id: &FolderId| {
+        let id = id.to_hex();
+        made.lines().find_map(|l| l.strip_prefix(&id)?.trim().parse::<usize>().ok()).unwrap_or(0)
+    };
+    Some(folders.iter().filter(|(id, keys)| has(id) < *keys).map(|(id, _)| *id).collect())
+}
+
+fn kit_file() -> Result<std::path::PathBuf, ConfigError> {
+    Ok(config::data_dir()?.join("recovery-kit-made"))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,7 +94,14 @@ pub fn new_phrase() -> Zeroizing<String> {
 
 /// Check a typed phrase (word count, words, checksum) and normalize it.
 pub fn parse_phrase(s: &str) -> Result<Zeroizing<String>, CryptoError> {
-    let joined = s.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>().join(" ");
+    // (With room for all of it: growing would leave copies behind.)
+    let mut joined = Zeroizing::new(String::with_capacity(s.len() * 3 + 1));
+    for w in s.split_whitespace() {
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.extend(w.chars().flat_map(char::to_lowercase));
+    }
     let m = bip39::Mnemonic::parse_normalized(&joined).map_err(|_| CryptoError::Malformed)?;
     if m.word_count() != 24 {
         return Err(CryptoError::Malformed);
@@ -142,8 +178,10 @@ mod tests {
                 id: FolderId([1; 16]),
                 root: RootId { device: wormdrive_core::DeviceId([2; 32]), keys: [3; 32] },
                 path: "~/code".into(),
+                git: Some("ignore".into()),
                 keys: vec![(0, [3; 32].into()), (1, [4; 32].into())],
                 members: Vec::new(),
+                removals: Vec::new(),
             }],
         }
     }

@@ -3,6 +3,12 @@
 use super::*;
 
 impl Index {
+    /// Do entries of a log past `after` wait to be applied?
+    pub fn pending_after(&self, origin: ShortId, after: u64) -> Result<bool> {
+        let mut stmt = self.conn.prepare_cached("SELECT 1 FROM pending WHERE origin_dev = ?1 AND seq > ?2 LIMIT 1")?;
+        Ok(stmt.exists(params![origin.0 as i64, after as i64])?)
+    }
+
     /// `.git` directories with remote records waiting below them.
     pub fn git_dirs_pending(&self) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare_cached(
@@ -18,6 +24,17 @@ impl Index {
             "SELECT DISTINCT path FROM pending WHERE ignored = 0 AND path >= ?1 || '/' AND path < ?1 || '0' ORDER BY path",
         )?;
         Ok(stmt.query_map([dir], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// For each log with records waiting below `dir`: the first of them. Not those that wait
+    /// for the user (ignored, or a name collision).
+    pub fn first_pending_under(&self, dir: &str) -> Result<Vec<(ShortId, u64)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT origin_dev, min(seq) FROM pending WHERE ignored = 0 AND path >= ?1 || '/' AND path < ?1 || '0' \
+             AND path NOT IN (SELECT path FROM collisions) GROUP BY origin_dev",
+        )?;
+        let rows = stmt.query_map([dir], |r| Ok((ShortId(r.get::<_, i64>(0)? as u32), r.get::<_, i64>(1)? as u64)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Paths with remote records waiting (except ignored ones), in path order, starting

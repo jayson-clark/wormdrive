@@ -3,10 +3,12 @@
 //! `max_user_watches` even in monorepos (no watches inside `node_modules`), which is
 //! why we don't use `notify`'s recursive mode.
 
-use std::collections::HashMap;
-use std::ffi::OsString;
-use std::io;
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, Read, Seek};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -17,6 +19,7 @@ use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask};
 use wormdrive_core::RelPath;
 use wormdrive_ignore::{IgnoreTree, RuleImpact, conditional_children, rule_impact};
 
+use crate::WatchConfig;
 use crate::event::{Msg, RawKind};
 
 const MASK: WatchMask = WatchMask::CREATE
@@ -53,10 +56,22 @@ struct State {
     tx: Sender<Msg>,
     dirs: HashMap<WatchDescriptor, RelPath>,
     watches: HashMap<RelPath, WatchDescriptor>,
-    limit_reported: bool,
+    /// Directories to try again: unreadable, or over the limit.
+    lost: BTreeSet<RelPath>,
+    every: Duration,
+    /// The limit on watches is reached, and whether the sink knows.
+    limit: bool,
+    told: bool,
+    /// The kernel's list of mounts, and those that concern the folder: a directory where a
+    /// disk is mounted or not is another one, without an event.
+    mountinfo: Option<File>,
+    mounts: BTreeSet<Mount>,
 }
 
-pub fn start(root: &Path, tree: Arc<IgnoreTree>, tx: Sender<Msg>, _latency: Duration) -> io::Result<Guard> {
+/// A mount's id, and where it is.
+type Mount = (Vec<u8>, PathBuf);
+
+pub fn start(root: &Path, tree: Arc<IgnoreTree>, tx: Sender<Msg>, cfg: &WatchConfig) -> io::Result<Guard> {
     // SAFETY: plain syscall; the result is checked before use.
     let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
     if efd < 0 {
@@ -71,10 +86,17 @@ pub fn start(root: &Path, tree: Arc<IgnoreTree>, tx: Sender<Msg>, _latency: Dura
         tx,
         dirs: HashMap::new(),
         watches: HashMap::new(),
-        limit_reported: false,
+        lost: BTreeSet::new(),
+        every: cfg.rewatch,
+        limit: false,
+        told: false,
+        mountinfo: File::open("/proc/self/mountinfo").ok(),
+        mounts: BTreeSet::new(),
     };
+    st.mounts = st.read_mounts();
     // Watch everything before returning, so no event after `start` is missed.
     st.add_tree(&RelPath::root());
+    st.tell();
     let thread = std::thread::Builder::new().name("wormdrive-inotify".into()).spawn(move || st.run(efd))?;
     Ok(Guard { stop, thread: Some(thread) })
 }
@@ -82,13 +104,21 @@ pub fn start(root: &Path, tree: Arc<IgnoreTree>, tx: Sender<Msg>, _latency: Dura
 impl State {
     fn run(mut self, stop_fd: i32) {
         let mut buf = vec![0u8; 256 * 1024];
+        let mut next = Instant::now() + self.every;
         loop {
+            let mounts = self.mountinfo.as_ref().map_or(-1, |f| f.as_raw_fd()); // (-1 is skipped)
             let mut fds = [
                 libc::pollfd { fd: self.inotify.as_raw_fd(), events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: stop_fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: mounts, events: libc::POLLPRI, revents: 0 },
             ];
-            // SAFETY: `fds` is a valid array of two pollfds.
-            let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            let wait = if self.lost.is_empty() {
+                -1
+            } else {
+                next.saturating_duration_since(Instant::now()).as_millis().min(3_600_000) as i32 + 1
+            };
+            // SAFETY: `fds` is a valid array of three pollfds.
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), 3, wait) };
             if n < 0 {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;
@@ -98,6 +128,17 @@ impl State {
             }
             if fds[1].revents != 0 {
                 return;
+            }
+            if fds[2].revents != 0 {
+                self.mounts_changed();
+            }
+            if !self.lost.is_empty() && Instant::now() >= next {
+                self.find_lost();
+                next = Instant::now() + self.every;
+            }
+            if fds[0].revents == 0 {
+                self.tell();
+                continue;
             }
             let at = Instant::now();
             let events: Vec<(WatchDescriptor, EventMask, Option<OsString>)> = match self.inotify.read_events(&mut buf) {
@@ -111,6 +152,7 @@ impl State {
             for (wd, mask, name) in events {
                 self.handle(wd, mask, name, at);
             }
+            self.tell();
         }
     }
 
@@ -202,16 +244,16 @@ impl State {
                         self.watches.insert(d.clone(), wd);
                     }
                     Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {
-                        if !self.limit_reported {
-                            self.limit_reported = true;
-                            let _ = self.tx.send(Msg::Error(format!(
-                                "inotify watch limit reached ({} watches); raise fs.inotify.max_user_watches or ignore more directories",
-                                self.watches.len()
-                            )));
-                        }
+                        self.limit = true;
+                        self.lost.insert(d);
+                        self.lost.extend(stack);
                         return;
                     }
-                    Err(_) => continue, // vanished or unreadable
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                        self.lost.insert(d);
+                        continue;
+                    }
+                    Err(_) => continue, // vanished
                 }
             }
             let Ok(rd) = std::fs::read_dir(d.to_path(&self.root)) else { continue };
@@ -225,6 +267,70 @@ impl State {
                 }
             }
         }
+    }
+
+    /// Tell the sink if directories aren't watched, once, and when they are again.
+    fn tell(&mut self) {
+        // (Unreadable ones are reported by the scan.)
+        if self.limit == self.told {
+            return;
+        }
+        self.told = self.limit;
+        let why = self.limit.then(|| {
+            format!(
+                "not all directories are watched, so changes in some are only found by the hourly scan: inotify's \
+                 limit is reached ({} watches). Raise fs.inotify.max_user_watches, or ignore more directories",
+                self.watches.len()
+            )
+        });
+        let _ = self.tx.send(Msg::Unwatched(why));
+    }
+
+    /// Try the directories again that couldn't be watched. What changed in them meanwhile
+    /// has to be looked for.
+    fn find_lost(&mut self) {
+        self.limit = false;
+        for d in std::mem::take(&mut self.lost) {
+            if self.tree.dir(&d).is_ignored() || self.watches.contains_key(&d) {
+                continue;
+            }
+            self.add_tree(&d);
+            if self.watches.contains_key(&d) {
+                self.rescan(&d, "it can be watched again");
+            }
+        }
+    }
+
+    fn rescan(&self, d: &RelPath, reason: &str) {
+        let path = (!d.is_root()).then(|| d.to_path(&self.root));
+        let _ = self.tx.send(Msg::Rescan { path, reason: reason.into(), at: Instant::now() });
+    }
+
+    fn mounts_changed(&mut self) {
+        let now = self.read_mounts();
+        let changed: BTreeSet<PathBuf> = now.symmetric_difference(&self.mounts).map(|(_, p)| p.clone()).collect();
+        self.mounts = now;
+        for p in changed {
+            // At or above the root, it's another folder now: the scan sees that.
+            let rel = p.strip_prefix(&self.root).ok().and_then(|p| RelPath::from_path(p).ok()).unwrap_or_default();
+            if self.tree.dir(&rel).is_ignored() {
+                continue;
+            }
+            self.remove_tree(&rel);
+            self.add_tree(&rel);
+            self.rescan(&rel, "a disk was mounted or unmounted");
+        }
+    }
+
+    /// The mounts at, above and below the root.
+    fn read_mounts(&mut self) -> BTreeSet<Mount> {
+        let mut text = Vec::new();
+        let read = self.mountinfo.as_mut().map(|f| f.rewind().and_then(|()| f.read_to_end(&mut text)));
+        if !matches!(read, Some(Ok(_))) {
+            return BTreeSet::new();
+        }
+        let ours = |p: &Path| p.starts_with(&self.root) || self.root.starts_with(p);
+        text.split(|b| *b == b'\n').filter_map(mount).filter(|(_, p)| ours(p)).collect()
     }
 
     /// Watch the highest unwatched directory above `dir` (or `dir`), and what's below it.
@@ -258,5 +364,41 @@ impl State {
         if !self.tree.dir(rel).is_ignored() {
             self.add_tree(rel);
         }
+    }
+}
+
+/// A line of `/proc/self/mountinfo`: the first field is the id, the fifth the path, with
+/// spaces and the like as `\\040`.
+fn mount(line: &[u8]) -> Option<Mount> {
+    let mut fields = line.split(|b| *b == b' ');
+    let id = fields.next()?.to_vec();
+    let escaped = fields.nth(3)?;
+    let mut path = Vec::with_capacity(escaped.len());
+    let mut rest = escaped;
+    while let Some((&b, tail)) = rest.split_first() {
+        let octal = tail.get(..3).and_then(|t| std::str::from_utf8(t).ok()).and_then(|t| u8::from_str_radix(t, 8).ok());
+        match octal.filter(|_| b == b'\\') {
+            Some(c) => {
+                path.push(c);
+                rest = &tail[3..];
+            }
+            None => {
+                path.push(b);
+                rest = tail;
+            }
+        }
+    }
+    Some((id, PathBuf::from(OsStr::from_bytes(&path))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mount_lines() {
+        let line = br"36 35 98:0 /mnt1 /my\040disk/a rw,noatime master:1 - ext3 /dev/root rw";
+        assert_eq!(mount(line), Some((b"36".to_vec(), PathBuf::from("/my disk/a"))));
+        assert_eq!(mount(b""), None);
     }
 }

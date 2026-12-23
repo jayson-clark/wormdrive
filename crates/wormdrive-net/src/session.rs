@@ -1,5 +1,7 @@
 //! One connection: authentication, hello, then messages and chunks until it closes.
 
+use std::collections::BTreeSet;
+
 use super::*;
 
 /// Both sides prove they hold their post-quantum keys. Returns the fingerprint of the
@@ -53,7 +55,7 @@ pub(super) async fn run_session(
         Ok(k) => k,
         Err(why) => {
             if debug() {
-                eprintln!("wormdrive-net: refused {}: {why}", peer.fmt_short());
+                wormdrive_core::report(&format!("wormdrive-net: refused {}: {why}", peer.fmt_short()));
             }
             return conn.close(5u32.into(), why.as_bytes());
         }
@@ -75,14 +77,16 @@ pub(super) async fn run_session(
     if device != peer {
         return conn.close(2u32.into(), b"bad hello");
     }
+    let name = wormdrive_core::printable(&name[..name.floor_char_boundary(MAX_NAME)]);
     if protocol != PROTOCOL {
-        eprintln!(
+        wormdrive_core::report(&format!(
             "wormdrive: {name} speaks protocol {protocol}, this device {PROTOCOL}: update wormdrive on both devices"
-        );
+        ));
         return conn.close(3u32.into(), b"protocol version mismatch");
     }
-    // Folders we both have, where the peer is a member with the role it claims.
-    let shared: Vec<FolderId> = folders
+    // Folders we both have, where the peer is a member with the role it claims. Each once,
+    // however often it says so.
+    let shared: BTreeSet<FolderId> = folders
         .iter()
         .filter(|f| {
             inner.access.proven_role(&f.folder, &peer, &keys) == Some(f.role)
@@ -90,6 +94,7 @@ pub(super) async fn run_session(
         })
         .map(|f| f.folder)
         .collect();
+    let shared: Vec<FolderId> = shared.into_iter().collect();
     if shared.is_empty() {
         return conn.close(4u32.into(), b"no shared folders");
     }
@@ -100,7 +105,8 @@ pub(super) async fn run_session(
     let tx = Queue { tx, bytes: queued.clone(), conn: conn.clone() };
     let generation = inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let stats = Arc::new(Mutex::new(PeerStats { name: name.clone(), ..PeerStats::default() }));
-    let addrs: Vec<String> = addrs.into_iter().take(16).filter(|a| a.len() < 256).collect();
+    let plain = |a: &String| a.len() < 256 && a.chars().all(|c| c.is_ascii_graphic());
+    let addrs: Vec<String> = addrs.into_iter().take(16).filter(plain).collect();
     {
         let mut peers = inner.peers.lock().expect("peers lock");
         // Two live connections from the same peer instance: simultaneous dials, so
@@ -177,7 +183,10 @@ pub(super) async fn run_session(
             Control::Folder { folder, msg } => {
                 if shared.contains(&folder) && inner.access.role(&folder, &peer).is_some() {
                     let n = body.len() as u32;
-                    let room = room.clone().acquire_many_owned(n).await.expect("never closed");
+                    let room = tokio::select! {
+                        r = room.clone().acquire_many_owned(n) => r.expect("never closed"),
+                        e = conn.closed() => break e.to_string(),
+                    };
                     (inner.events)(NetEvent::Folder { peer, folder, msg, room: Arc::new(room) });
                 }
             }
@@ -260,7 +269,9 @@ pub(super) fn is_local(ip: &IpAddr) -> bool {
 }
 
 /// Bytes of chunks written at a time.
-const WRITE: usize = 64 * 1024;
+pub(super) const WRITE: usize = 64 * 1024;
+/// Longest name of a device that's used, in bytes.
+const MAX_NAME: usize = 255;
 
 pub(super) async fn serve_chunks(
     net: Net,

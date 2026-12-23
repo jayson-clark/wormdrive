@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rayon::prelude::*;
 use wormdrive_core::wire::{Frontier, Role};
 use wormdrive_core::{DeviceId, Envelope, FolderId, KeyGrant, MemberEntry, Removal, RootId, ShortId};
-use wormdrive_crypto::{Membership, verify_grant};
+use wormdrive_crypto::{FolderKey, FolderKeys, Made, Membership, verify_grant};
 use wormdrive_index::{Index, Tx};
 
 use crate::Error;
@@ -41,6 +41,14 @@ pub struct Received {
     /// Folder keys granted to this device that were new: `(epoch, key)`. The
     /// replica uses them already; the driver stores them.
     pub new_keys: Vec<u32>,
+    /// This index was rolled back, so this device started a new log.
+    pub new_log: bool,
+    /// This device has changes to publish again.
+    pub again: bool,
+    /// What the peer has of our own logs is to be asked for again.
+    pub later: bool,
+    /// Another device has used the number of an entry twice.
+    pub twice: bool,
 }
 
 /// Why an entry wasn't taken.
@@ -61,13 +69,14 @@ pub struct SyncLog {
     devices: BTreeMap<ShortId, DeviceId>,
     /// What each member last said it holds.
     held: BTreeMap<DeviceId, Frontier>,
+    /// Entries of which another version came, just as well signed: the index of the device
+    /// that wrote them was rolled back. It's told which ones we have.
+    twice: BTreeSet<LogKey>,
 }
 
 impl SyncLog {
     pub fn open(idx: &Index, folder: FolderId, root: RootId, me: DeviceId) -> Result<SyncLog, Error> {
-        let mut members = Membership::new(folder, root);
-        members.add(idx.members()?);
-        members.add_removals(idx.removals()?);
+        let members = Membership::load(folder, root, idx.members()?, idx.removals()?);
         Ok(SyncLog {
             folder,
             me,
@@ -76,6 +85,7 @@ impl SyncLog {
             frontier: idx.frontier()?,
             devices: idx.devices()?.into_iter().map(|(s, d, _)| (s, d)).collect(),
             held: idx.member_frontiers()?,
+            twice: idx.written_twice()?,
         })
     }
 
@@ -84,6 +94,11 @@ impl SyncLog {
         if self.held.get(&member) != Some(held) && idx.set_member_frontier(&member, held).is_ok() {
             self.held.insert(member, held.clone());
         }
+    }
+
+    /// What a member last said it holds.
+    pub(crate) fn held_by(&self, member: &DeviceId) -> Option<&Frontier> {
+        self.held.get(member)
     }
 
     /// Do all other trusted members satisfy this, going by what they last said they hold?
@@ -108,6 +123,28 @@ impl SyncLog {
         &self.grants
     }
 
+    /// The grants that count: by and to members. Those of a device since removed say
+    /// nothing about who has a key, because no one takes them any more.
+    pub fn valid_grants(&self) -> impl Iterator<Item = &KeyGrant> {
+        self.grants.iter().filter(|g| self.members.is_trusted(&g.by) && self.members.is_trusted(&g.to))
+    }
+
+    /// How a key was made: what came with it, and what its grants say.
+    pub(crate) fn key_made(&self, key: &FolderKey) -> Made {
+        let mut made = key.made.clone();
+        let id = key.fingerprint();
+        for g in self.valid_grants().filter(|g| g.key == id) {
+            made.without.extend(&g.without);
+            made.by.insert(g.by);
+        }
+        made
+    }
+
+    /// May entry `seq` of a log be accepted, going by whose log it is?
+    pub(crate) fn accepts(&self, (replica, seq): LogKey) -> bool {
+        self.device_of(replica).is_none_or(|d| self.members.accepts_entry(&d, replica, seq))
+    }
+
     pub fn frontier(&self) -> &Frontier {
         &self.frontier
     }
@@ -115,6 +152,41 @@ impl SyncLog {
     /// The frontier changed on disk (entries we wrote ourselves).
     pub(crate) fn set_frontier(&mut self, f: Frontier) {
         self.frontier = f;
+    }
+
+    /// Entries of a log that we have and that its device has written differently as well.
+    pub(crate) fn twice(&self, log: ShortId) -> impl Iterator<Item = u64> {
+        self.twice.range((log, 0)..=(log, u64::MAX)).map(|(_, seq)| *seq)
+    }
+
+    /// The logs a device may have written: those we know as its own, and of those we say we
+    /// hold, the ones of removed devices and the ones that two devices say are theirs.
+    pub(crate) fn maybe_by(&self, device: &DeviceId) -> Vec<ShortId> {
+        let unsure =
+            |log, d| self.twice(log).next().is_some() || (!self.members.is_trusted(d) && self.accepts((log, 1)));
+        self.devices.iter().filter(|(log, d)| *d == device || unsure(**log, d)).map(|(log, _)| *log).collect()
+    }
+
+    /// What we say we hold. Not what nobody takes any more: a log may be another device's then.
+    pub(crate) fn holds(&self) -> Frontier {
+        self.frontier.iter().filter(|(log, _)| self.accepts((**log, 1))).map(|(log, seq)| (*log, *seq)).collect()
+    }
+
+    /// A log is another device's than we thought. Forget what's in it.
+    fn give_log(&mut self, idx: &mut Index, log: ShortId, to: DeviceId) -> Result<(), Error> {
+        let name = self.members.name(&to);
+        idx.write(|w| {
+            w.log_cut(log, 0)?;
+            w.set_frontier(log, 0)?;
+            w.upsert_device(log, &to, name.as_deref())
+        })?;
+        self.frontier.remove(&log);
+        self.devices.insert(log, to);
+        Ok(())
+    }
+
+    pub(crate) fn add_device(&mut self, replica: ShortId, device: DeviceId) {
+        self.devices.insert(replica, device);
     }
 
     /// The device a replica belongs to, if known.
@@ -134,7 +206,7 @@ impl SyncLog {
         let m = &self.members;
         let sigs: BTreeSet<&[u8]> = (m.all().map(|e| &e.signature[..]))
             .chain(m.all_removals().map(|r| &r.signature[..]))
-            .chain(self.grants.iter().map(|g| &g.signature[..]))
+            .chain(self.valid_grants().map(|g| &g.signature[..]))
             .collect();
         *blake3::hash(&sigs.into_iter().flatten().copied().collect::<Vec<u8>>()).as_bytes()
     }
@@ -168,18 +240,36 @@ impl SyncLog {
         let mut members = self.members.clone();
         let changed = members.add_removals(removals);
         if !changed.is_empty() {
-            idx.write(|w| changed.iter().try_for_each(|r| w.removal_put(r)))?;
+            // What came past a gap in a log that ends before it: the gap is never filled, and a
+            // repository would wait for that. (If a removal that keeps more turns up, it's asked
+            // for again.)
+            let mut cut: Vec<(ShortId, u64)> = Vec::new();
+            for (log, head) in idx.log_heads()? {
+                let held = self.frontier.get(&log).copied().unwrap_or(0);
+                let device = self.device_of(log).filter(|_| head > held);
+                if device.is_some_and(|d| !members.accepts_entry(&d, log, held + 1)) {
+                    cut.push((log, held));
+                }
+            }
+            let older = if cut.is_empty() { Vec::new() } else { replaced_by(idx, &cut)? };
+            idx.write(|w| {
+                changed.iter().try_for_each(|r| w.removal_put(r))?;
+                cut.iter().try_for_each(|(log, held)| w.log_cut(*log, *held))?;
+                older.iter().try_for_each(|(path, (log, seq))| w.pending_add(path, *log, *seq))
+            })?;
         }
         self.members = members;
         Ok(changed)
     }
 
     /// Those of `grants` not known yet, for this folder, correctly signed by a
-    /// trusted member.
+    /// trusted member. None for the first key: chunk ids depend on it, and whoever joins
+    /// gets it when pairing.
     pub(crate) fn fresh_grants(&self, grants: Vec<KeyGrant>) -> Vec<KeyGrant> {
         let mut fresh: Vec<KeyGrant> = Vec::new();
         for g in grants {
-            if g.folder == self.folder
+            if g.list == self.members.list()
+                && g.epoch > 0
                 && !self.grants.iter().chain(&fresh).any(|k| k.signature == g.signature)
                 && self.members.role(&g.to) == Some(Role::Trusted)
                 && self.members.is_trusted(&g.by)
@@ -219,13 +309,27 @@ impl SyncLog {
             stats.rejected.push((env.replica, env.seq));
         };
         let mut candidates = Vec::new();
+        let mut twice = Vec::new();
         for env in envs {
             // A replica belongs to one device.
-            let other_device = self.devices.get(&env.replica).is_some_and(|d| *d != env.origin);
+            let mut other_device = self.devices.get(&env.replica).is_some_and(|d| *d != env.origin);
+            if other_device && self.members.is_trusted(&env.origin) && FolderKeys::verify_envelope(&env).is_ok() {
+                if self.accepts((env.replica, 1)) {
+                    // It has to use another id: it's told what we have under this one.
+                    twice.extend(idx.log_first(env.replica, 1)?.map(|seq| (env.replica, seq)));
+                } else {
+                    // The other one was removed, and nothing is left of what it wrote there.
+                    self.give_log(idx, env.replica, env.origin)?;
+                    other_device = false;
+                }
+            }
             if env.folder != self.folder || env.seq == 0 || other_device {
                 refuse(&mut stats, &env, Refused::Invalid);
-            } else if idx.log_has(env.replica, env.seq)? {
+            } else if let Some(ours) = idx.log_get(env.replica, env.seq)? {
                 stats.duplicate += 1;
+                if ours.signature != env.signature && FolderKeys::verify_envelope(&env).is_ok() {
+                    twice.push((env.replica, env.seq));
+                }
             } else if !self.members.accepts_entry(&env.origin, env.replica, env.seq) {
                 refuse(&mut stats, &env, Refused::Unknown);
             } else if env.dropped.as_ref().is_some_and(|d| !self.members.is_trusted(&d.by)) {
@@ -278,7 +382,15 @@ impl SyncLog {
             stats.new += 1;
             new.push(env);
         }
+        twice.sort_unstable();
+        twice.dedup();
+        twice.retain(|k| !self.twice.contains(k));
+        if !twice.is_empty() {
+            stats.twice = true;
+            tx.w().set_written_twice(&self.twice.iter().chain(&twice).copied().collect())?;
+        }
         tx.commit()?;
+        self.twice.extend(twice);
         self.frontier = frontier;
         self.devices.extend(devices);
         Ok((new, stats))
@@ -307,4 +419,28 @@ impl SyncLog {
         }
         Ok(out)
     }
+}
+
+/// Entries whose files also wait for one that's about to be cut (`cut`: logs, and the last
+/// entry each keeps). They may have been put aside for that one, so they're looked at again.
+fn replaced_by(idx: &Index, cut: &[(ShortId, u64)]) -> Result<Vec<(String, LogKey)>, Error> {
+    let goes = |(log, seq): LogKey| cut.iter().any(|(l, last)| *l == log && seq > *last);
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    for path in idx.pending_paths(None, i64::MAX as usize)? {
+        if idx.pending_for(&path)?.into_iter().any(goes) {
+            paths.insert(path);
+        }
+    }
+    let mut older = Vec::new();
+    let mut at = (ShortId(0), 0);
+    while !paths.is_empty() {
+        let page = idx.log_page(at, 500)?;
+        let Some((last, _)) = page.last() else { break };
+        at = (last.replica, last.seq);
+        for (env, record) in page {
+            let key = (env.replica, env.seq);
+            older.extend(record.filter(|r| paths.contains(&r.path) && !goes(key)).map(|r| (r.path, key)));
+        }
+    }
+    Ok(older)
 }

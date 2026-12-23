@@ -32,6 +32,7 @@ fn fixture() -> &'static Fixture {
             committed_ns: 1,
             batch: None,
             batch_end: None,
+            batch_logs: Vec::new(),
         };
         let sealed = keys.seal_record(&dev, ShortId(1), 1, &r);
         // Print once so a seed corpus can be made from it.

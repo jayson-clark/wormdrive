@@ -10,7 +10,7 @@ pub(super) fn open_index(root: &Path, explicit: Option<PathBuf>) -> Result<(Inde
         None => folder_state_dir(root)?.join("index.db"),
     };
     if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
+        config::private_dir(d).with_context(|| format!("creating {}", d.display()))?;
     }
     let index = Index::open(&path).with_context(|| format!("opening index {}", path.display()))?;
     let key = ChunkKey::derive(&index.dev_folder_key()?);
@@ -46,7 +46,7 @@ pub(super) fn cmd_watch(dir: &Path, index_path: Option<PathBuf>, verbose: bool, 
             }
         } else if r.changes.len() <= 3 && !verbose {
             for ch in &r.changes {
-                println!("{t} {:<13} {}", change_label(ch.kind), ch.path);
+                println!("{t} {:<13} {}", ch.kind.label(), ch.path);
             }
         } else {
             let mut kinds: Vec<(ChangeKind, u64)> = Vec::new();
@@ -56,7 +56,7 @@ pub(super) fn cmd_watch(dir: &Path, index_path: Option<PathBuf>, verbose: bool, 
                     None => kinds.push((ch.kind, 1)),
                 }
             }
-            let parts: Vec<String> = kinds.iter().map(|(k, n)| format!("{} {}", num(*n), change_label(*k))).collect();
+            let parts: Vec<String> = kinds.iter().map(|(k, n)| format!("{} {}", num(*n), k.label())).collect();
             let mode = if batch.burst { "burst, " } else { "" };
             println!(
                 "{t} {} changes ({mode}{} events): {}",
@@ -66,7 +66,7 @@ pub(super) fn cmd_watch(dir: &Path, index_path: Option<PathBuf>, verbose: bool, 
             );
             if verbose {
                 for ch in &r.changes {
-                    println!("{:>12} {:<13} {}", "", change_label(ch.kind), ch.path);
+                    println!("{:>12} {:<13} {}", "", ch.kind.label(), ch.path);
                 }
             }
         }
@@ -100,16 +100,6 @@ pub(super) fn cmd_watch(dir: &Path, index_path: Option<PathBuf>, verbose: bool, 
     println!("Watching {} (index {}). Ctrl-C to stop.", tilde(&root), tilde(&index_path));
     loop {
         std::thread::park();
-    }
-}
-
-pub(super) fn change_label(k: ChangeKind) -> &'static str {
-    match k {
-        ChangeKind::Added => "added",
-        ChangeKind::Modified => "modified",
-        ChangeKind::MetaOnly => "metadata",
-        ChangeKind::Deleted => "deleted",
-        ChangeKind::NewlyIgnored => "now ignored",
     }
 }
 

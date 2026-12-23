@@ -25,7 +25,7 @@ macOS and Linux work today. What got done, with measurements, is in the [milesto
 | Save → visible on peer, via relay | ≤ 2·RTT + 50 ms |
 | Startup rescan, 100k tracked files, unchanged | ≤ 1 s |
 | Hash + chunk throughput | ≥ 1 GB/s per core-ish (BLAKE3 + FastCDC), disk-bound in practice |
-| Idle CPU | ~0% (no polling, event-driven only) |
+| Idle CPU | ~0% (a look around every 2 s per folder: is the disk still there, did `worm` change something) |
 | Idle memory | ≤ 50 MB for 100k tracked files |
 | inotify watches | one per *non-ignored* directory |
 

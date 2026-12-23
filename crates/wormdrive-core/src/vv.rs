@@ -43,6 +43,7 @@ impl VersionVector {
     }
 
     /// Bump `id`'s counter: a change made on device `id`.
+    #[cfg(test)]
     pub fn increment(&mut self, id: ShortId) {
         *self.0.entry(id).or_insert(0) += 1;
     }
@@ -51,6 +52,15 @@ impl VersionVector {
     pub fn advance(&mut self, id: ShortId, to: u64) {
         let c = self.0.entry(id).or_insert(0);
         *c = (*c + 1).max(to);
+    }
+
+    /// Lower `id`'s counter to `to`, if it's higher.
+    pub fn limit(&mut self, id: ShortId, to: u64) {
+        match self.0.get_mut(&id) {
+            Some(_) if to == 0 => _ = self.0.remove(&id),
+            Some(c) => *c = (*c).min(to),
+            None => {}
+        }
     }
 
     /// Element-wise maximum.

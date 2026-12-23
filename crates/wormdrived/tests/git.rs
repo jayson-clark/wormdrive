@@ -10,94 +10,8 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use common::git::*;
 use common::*;
-
-/// Leave git's automatic maintenance in the background, as users have it?
-fn background_maintenance() -> bool {
-    std::env::var_os("WD_GIT_DETACH").is_some()
-}
-
-pub fn git(dir: &Path, args: &[&str]) -> std::process::Output {
-    Command::new("git")
-        .env("GIT_CONFIG_COUNT", if background_maintenance() { "0" } else { "2" })
-        .env("GIT_CONFIG_KEY_0", "maintenance.autoDetach")
-        .env("GIT_CONFIG_VALUE_0", "false")
-        .env("GIT_CONFIG_KEY_1", "gc.autoDetach")
-        .env("GIT_CONFIG_VALUE_1", "false")
-        .current_dir(dir)
-        .args(args)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_AUTHOR_NAME", "t")
-        .env("GIT_AUTHOR_EMAIL", "t@example.com")
-        .env("GIT_COMMITTER_NAME", "t")
-        .env("GIT_COMMITTER_EMAIL", "t@example.com")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .output()
-        .expect("running git")
-}
-
-pub fn git_ok(dir: &Path, args: &[&str]) -> String {
-    let out = git(dir, args);
-    assert!(
-        out.status.success(),
-        "git {args:?} in {} failed:\n{}{}",
-        dir.display(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-/// `git fsck --strict`, with whatever it said if it failed.
-pub fn fsck(dir: &Path) -> Result<(), String> {
-    let out = git(dir, &["fsck", "--strict", "--no-progress"]);
-    let err = String::from_utf8_lossy(&out.stderr).to_string();
-    // Dangling objects are normal (amended commits, rebases); errors aren't.
-    if out.status.success() && !err.contains("error") && !err.contains("missing") {
-        Ok(())
-    } else {
-        Err(format!("{}{err}", String::from_utf8_lossy(&out.stdout)))
-    }
-}
-
-/// Every ref and what it points at.
-pub fn refs(dir: &Path) -> String {
-    git_ok(dir, &["for-each-ref", "--format=%(refname) %(objectname)"])
-}
-
-pub fn head(dir: &Path) -> String {
-    git(dir, &["rev-parse", "HEAD"]).stdout.iter().map(|&b| b as char).collect::<String>().trim().to_string()
-}
-
-/// Two paired devices syncing `repo` (a git repository with one commit).
-pub fn two_devices(tmp: &Path) -> (Dev, Dev) {
-    let mut laptop = Dev::new(tmp, "laptop");
-    let mut desktop = Dev::new(tmp, "desktop");
-    let repo = laptop.folder.join("repo");
-    fs::create_dir_all(&repo).unwrap();
-    git_ok(&repo, &["init", "-q", "-b", "main"]);
-    git_ok(&repo, &["config", "gc.auto", "0"]);
-    fs::write(repo.join("README.md"), "hello\n").unwrap();
-    git_ok(&repo, &["add", "-A"]);
-    git_ok(&repo, &["commit", "-qm", "first"]);
-    laptop.worm_ok(&["folder", "create", &laptop.folder.to_string_lossy()]);
-    laptop.start_with(&["-v"]);
-    wait_for("laptop's first scan", Duration::from_secs(20), &[&laptop], || laptop.log().contains("scanned in"));
-    let d_folder = desktop.folder.to_string_lossy().to_string();
-    pair(&laptop, &desktop, &["--to", &d_folder]);
-    desktop.start_with(&["-v"]);
-    let d_repo = desktop.folder.join("repo");
-    wait_for("desktop has the repository", Duration::from_secs(30), &[&laptop, &desktop], || {
-        d_repo.join(".git/HEAD").exists() && head(&d_repo) == head(&repo)
-    });
-    (laptop, desktop)
-}
-
-pub fn same_repo(a: &Path, b: &Path) -> bool {
-    head(a) == head(b) && refs(a) == refs(b)
-}
 
 #[test]
 fn repository_syncs_as_a_unit() {
@@ -172,6 +86,34 @@ fn repository_syncs_as_a_unit() {
         laptop.log().contains("diverging git history") || desktop.log().contains("diverging git history")
     });
     laptop.stop();
+}
+
+/// The laptop is off while the desktop commits, and refreshes its index along with another
+/// change. The index that was published can still be had.
+#[test]
+fn a_published_index_outlives_its_refresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut laptop, desktop) = two_devices(tmp.path());
+    let (l, d) = (laptop.folder.join("repo"), desktop.folder.join("repo"));
+    std::thread::sleep(Duration::from_secs(1));
+    laptop.stop();
+    let mark = desktop.log().len();
+    commit(&d, "new.txt", "new");
+    wait_for("the commit is published", Duration::from_secs(20), &[&desktop], || {
+        desktop.log_since(mark).contains("→ git")
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    let mark = desktop.log().len();
+    git_ok(&d, &["branch", "other"]);
+    fs::write(d.join("new.txt"), "new\n").unwrap();
+    git_ok(&d, &["status", "--short"]);
+    wait_for("the branch is published, without the index", Duration::from_secs(20), &[&desktop], || {
+        let since = desktop.log_since(mark);
+        since.contains("refreshed by git") && since.contains("→ git")
+    });
+    laptop.start_with(&["-v"]);
+    wait_for("the laptop has both", Duration::from_secs(20), &[&laptop, &desktop], || same_repo(&l, &d));
+    fsck(&l).unwrap();
 }
 
 /// A small deterministic RNG (xorshift64*), seeded from `WD_SEED` or the clock.
@@ -284,7 +226,12 @@ fn random_op(rng: &mut Rng, dir: &Path, step: usize) -> String {
             "pack-refs".into()
         }
         _ => {
+            // It deletes at once what nothing names yet, such as a pack that a `git fetch`
+            // or the daemon is adding just then (docs/internals/git.md, "Limitations").
+            let lock = dir.join(".git/index.lock");
+            wait_for("index.lock to be free", Duration::from_secs(10), &[], || fs::File::create_new(&lock).is_ok());
             git_retry(dir, &["repack", "-adq"]);
+            fs::remove_file(&lock).unwrap();
             // `repack` drops commits without updating the commit-graph that lists
             // them, which fsck reports with or without wormdrive.
             git_retry(dir, &["commit-graph", "write", "--reachable"]);
@@ -340,6 +287,11 @@ fn torture() {
         while res.is_err() && background_maintenance() && t.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(200));
             res = fsck(&dirs[which]);
+        }
+        if res.is_err() {
+            let packs = fs::read_dir(dirs[which].join(".git/objects/pack")).into_iter().flatten().flatten();
+            let packs: Vec<_> = packs.map(|e| e.file_name()).collect();
+            eprintln!("again, still locked: {:?}; packs {packs:?}; lock there: {}", fsck(&dirs[which]), lock.exists());
         }
         for l in reflog(which).lines() {
             written.borrow_mut().entry(l.to_string()).or_insert_with(|| format!("step {step}, {}", devs[which].name));
@@ -404,10 +356,22 @@ fn torture() {
         }
     }
     let t = Instant::now();
+    let state = |d: &Path| format!("{}\n{}", fs::read_to_string(d.join(".git/HEAD")).unwrap_or_default(), refs(d));
     wait_for("the repositories converge", Duration::from_secs(90), &[&laptop, &desktop], || {
-        same_repo(&dirs[0], &dirs[1])
+        let same = same_repo(&dirs[0], &dirs[1])
             && git(&dirs[0], &["symbolic-ref", "-q", "HEAD"]).stdout
-                == git(&dirs[1], &["symbolic-ref", "-q", "HEAD"]).stdout
+                == git(&dirs[1], &["symbolic-ref", "-q", "HEAD"]).stdout;
+        if !same && t.elapsed() > Duration::from_secs(85) {
+            for (d, dev) in dirs.iter().zip([&laptop, &desktop]) {
+                eprintln!(
+                    "==== {}\n{}\n{}",
+                    dev.name,
+                    state(d),
+                    String::from_utf8_lossy(&dev.worm(&["status", "-v"]).stdout)
+                );
+            }
+        }
+        same
     });
     eprintln!("converged {} ms after healing", t.elapsed().as_millis());
     // And stay converged: nothing is still going back and forth.
@@ -415,11 +379,32 @@ fn torture() {
     assert!(same_repo(&dirs[0], &dirs[1]), "diverged again after converging");
     check(0, steps, &ops, [&laptop, &desktop]);
     check(1, steps, &ops, [&laptop, &desktop]);
+    // The losing side's lines are merged once everything else is in place.
+    let t = Instant::now();
+    let all = |which: usize| {
+        let now = reflog(which);
+        let now: std::collections::HashSet<&str> = now.lines().collect();
+        written.borrow().keys().all(|l| now.contains(l.as_str()))
+    };
+    while !(all(0) && all(1)) && t.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    eprintln!("every reflog line on both {} ms later", t.elapsed().as_millis());
     for (which, dev) in [&laptop, &desktop].into_iter().enumerate() {
         let now = reflog(which);
         let now: std::collections::HashSet<&str> = now.lines().collect();
         let written = written.borrow();
         let lost: Vec<_> = written.iter().filter(|(l, _)| !now.contains(l.as_str())).collect();
+        if !lost.is_empty() {
+            eprintln!("ops: {ops:?}\n---- laptop log ----\n{}\n---- desktop log ----\n{}", laptop.log(), desktop.log());
+            for d in &dirs {
+                eprintln!(
+                    "---- {} ----\n{}",
+                    d.display(),
+                    fs::read_to_string(d.join(".git/logs/HEAD")).unwrap_or_default()
+                );
+            }
+        }
         assert!(lost.is_empty(), "{}: HEAD reflog lines lost (and where first seen): {lost:#?}", dev.name);
     }
     let conflicts = refs(&dirs[0]).lines().filter(|l| l.contains("refs/wormdrive/conflicts/")).count();
@@ -460,4 +445,131 @@ fn config_stays_local_and_late_joiners_get_the_index() {
         rc.join(".git/index").exists() && head(&rc) == head(&ra)
     });
     assert_eq!(git_ok(&rc, &["status", "--short"]), "");
+}
+
+/// `feature` is a file under `refs/heads` where `feature/y` needs a directory.
+#[test]
+fn a_branch_can_become_a_directory_of_branches() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, b) = two_devices(t.path());
+    let (l, d) = (a.folder.join("repo"), b.folder.join("repo"));
+    let same = |what: &str| {
+        wait_for(what, Duration::from_secs(20), &[&a, &b], || same_repo(&l, &d));
+    };
+    git_ok(&l, &["branch", "feature"]);
+    same("the branch");
+    git_ok(&l, &["branch", "-m", "feature", "feature/y"]);
+    same("feature -> feature/y");
+    commit(&l, "later", "after the rename");
+    same("a commit after the rename");
+    git_ok(&l, &["branch", "-m", "feature/y", "feature"]);
+    same("feature/y -> feature");
+    assert!(refs(&d).contains("refs/heads/feature "));
+}
+
+/// The laptop's branch loses twice before anyone merges: both commits stay reachable.
+#[test]
+fn a_second_divergence_keeps_the_first_ones_commit() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, mut b) = two_devices(t.path());
+    let (l, d) = (a.folder.join("repo"), b.folder.join("repo"));
+    let mut lost = Vec::new();
+    for i in 0..2 {
+        b.stop();
+        lost.push(commit(&l, "l", &format!("laptop {i}")));
+        std::thread::sleep(Duration::from_millis(1200));
+        let won = commit(&d, "d", &format!("desktop {i}")); // later, so it wins
+        b.start_with(&["-v"]);
+        wait_for("the desktop's commit", Duration::from_secs(30), &[&a, &b], || {
+            same_repo(&l, &d) && git_ok(&l, &["rev-parse", "main"]) == won
+        });
+        for dir in [&l, &d] {
+            for c in &lost {
+                let on = git_ok(dir, &["for-each-ref", "--contains", c, "--format=%(refname)"]);
+                assert!(!on.is_empty(), "{c} is on no ref in {} after round {i}:\n{}", dir.display(), refs(dir));
+            }
+        }
+    }
+}
+
+/// A `packed-refs` that lost a conflict can name anything; only refs are kept from it.
+#[test]
+fn packed_refs_cant_name_files_outside_the_repository() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, mut b) = two_devices(t.path());
+    let (l, d) = (a.folder.join("repo"), b.folder.join("repo"));
+    for r in ["old", "keep"] {
+        git_ok(&l, &["branch", r]);
+    }
+    git_ok(&l, &["pack-refs", "--all"]);
+    wait_for("the branches", Duration::from_secs(20), &[&a, &b], || same_repo(&l, &d));
+    let victims = [t.path().join("victim"), a.home.join("victim"), b.home.join("victim"), a.folder.join("victim")];
+    for v in &victims {
+        fs::write(v, "precious\n").unwrap();
+    }
+    b.stop();
+    let p = l.join(".git/packed-refs");
+    let mut s = fs::read_to_string(&p).unwrap();
+    for up in 4..12 {
+        s += &format!("{} refs/heads/{}victim\n", "ab".repeat(20), "../".repeat(up));
+    }
+    fs::remove_file(&p).unwrap();
+    fs::write(&p, s).unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    git_ok(&d, &["branch", "-D", "old"]); // later, so its packed-refs wins
+    b.start_with(&["-v"]);
+    wait_for("the conflict to settle", Duration::from_secs(30), &[&a, &b], || {
+        fs::read(l.join(".git/packed-refs")).unwrap() == fs::read(d.join(".git/packed-refs")).unwrap()
+    });
+    std::thread::sleep(Duration::from_secs(2)); // the losing side is merged after that
+    for v in &victims {
+        assert_eq!(fs::read_to_string(v).unwrap(), "precious\n", "{} was overwritten", v.display());
+    }
+    fsck(&d).unwrap();
+}
+
+/// `feature` here and `feature/x` there can't both exist. The one that goes is kept as a
+/// conflict ref, also when the name for that is taken the same way.
+#[test]
+fn a_branch_and_a_directory_of_branches_conflict() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, mut b) = two_devices(t.path());
+    let (l, d) = (a.folder.join("repo"), b.folder.join("repo"));
+    git_ok(&l, &["branch", "feature/x"]);
+    wait_for("the branch", Duration::from_secs(20), &[&a, &b], || same_repo(&l, &d));
+    b.stop();
+    git_ok(&l, &["branch", "-m", "feature/x", "feature"]);
+    git_ok(&l, &["checkout", "-q", "feature"]);
+    let lost = commit(&l, "l", "laptop work");
+    git_ok(&l, &["checkout", "-q", "main"]);
+    std::thread::sleep(Duration::from_millis(1200));
+    git_ok(&d, &["checkout", "-q", "feature/x"]);
+    let won = commit(&d, "d", "desktop work");
+    git_ok(&d, &["checkout", "-q", "main"]);
+    b.start_with(&["-v"]);
+    wait_for("the merge", Duration::from_secs(30), &[&a, &b], || {
+        same_repo(&l, &d) && refs(&l).contains("refs/wormdrive/conflicts/")
+    });
+    for c in [&lost, &won] {
+        let on = git_ok(&d, &["for-each-ref", "--contains", c, "--format=%(refname)"]);
+        assert!(!on.is_empty(), "{c} is on no ref:\n{}", refs(&d));
+    }
+    assert!(refs(&d).contains("refs/heads/feature/x"), "{}", refs(&d));
+
+    // `conflicts/laptop/heads/feature` is in the way of `…/feature/x`.
+    b.stop();
+    git_ok(&l, &["checkout", "-q", "feature/x"]);
+    let lost2 = commit(&l, "l2", "more laptop work");
+    std::thread::sleep(Duration::from_millis(1200));
+    git_ok(&d, &["checkout", "-q", "feature/x"]);
+    let won2 = commit(&d, "d2", "more desktop work");
+    b.start_with(&["-v"]);
+    wait_for("the second merge", Duration::from_secs(30), &[&a, &b], || {
+        same_repo(&l, &d) && git_ok(&l, &["rev-parse", "feature/x"]) == won2
+    });
+    for c in [&lost, &lost2, &won2] {
+        let on = git_ok(&l, &["for-each-ref", "--contains", c, "--format=%(refname)"]);
+        assert!(!on.is_empty(), "{c} is on no ref:\n{}", refs(&l));
+    }
+    fsck(&l).unwrap();
 }

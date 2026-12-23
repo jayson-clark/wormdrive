@@ -24,3 +24,6 @@ thiserror.workspace = true
 wormdrive-chunk.workspace = true
 wormdrive-core.workspace = true
 zeroize = { version = "1.8", features = ["derive"] }
+
+[dev-dependencies]
+tempfile.workspace = true

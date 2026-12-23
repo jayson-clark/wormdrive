@@ -25,6 +25,7 @@ fn main() {
             committed_ns: 1_796_162_670_000_000_000,
             batch: None,
             batch_end: None,
+            batch_logs: Vec::new(),
         })
         .collect();
     let t = Instant::now();

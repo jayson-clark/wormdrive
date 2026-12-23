@@ -15,9 +15,9 @@ mod pq;
 pub mod recovery;
 pub mod rotate;
 
-pub use keys::{DeviceKey, FolderKey, FolderKeys, PAD, verify, verify_hybrid};
+pub use keys::{DeviceKey, FolderKey, FolderKeys, Made, PAD, verify, verify_hybrid};
 pub use members::{Membership, sign_member, sign_removal, verify_member, verify_removal};
-pub use rotate::{grant_key, open_grant, sign_liveset, verify_grant, verify_liveset};
+pub use rotate::{grant_key, new_key, open_grant, sign_liveset, verify_grant, verify_liveset};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum CryptoError {

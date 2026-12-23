@@ -58,7 +58,7 @@ mod upkeep;
 
 use staging::stage_files;
 pub use staging::{DISK_PARALLEL, InlineCache, KeptStages, StageFail};
-use status::{Progress, apply_label, change_label};
+use status::{Progress, apply_label};
 use upkeep::release_memory;
 
 /// Jobs staging at once.
@@ -96,10 +96,15 @@ pub enum Ev {
         id: u64,
         result: StageResult,
     },
+    /// Some directories aren't watched, and why, or all are again.
+    Unwatched(Option<String>),
     /// `worm` changed something in the index.
     Refresh,
     Stop,
 }
+
+/// The same while there's no one to ask: only a copy that turns up here would help.
+const RETRY_ALONE: Duration = Duration::from_secs(600);
 
 /// A path whose content couldn't be had: when to try again.
 struct Stuck {
@@ -122,7 +127,11 @@ impl Sink for ChannelSink {
     }
 
     fn error(&mut self, message: &str) {
-        eprintln!("wormdrive: {message}");
+        wormdrive_core::report(&format!("wormdrive: {message}"));
+    }
+
+    fn unwatched(&mut self, why: Option<String>) {
+        let _ = self.tx.send(Ev::Unwatched(why));
     }
 }
 
@@ -171,6 +180,10 @@ pub struct FolderActor {
     busy: HashSet<String>,
     next_job: u64,
     stuck: HashMap<String, Stuck>,
+    /// Something may have to be applied that didn't before.
+    pump_due: bool,
+    /// When that was last looked at.
+    pumped: Instant,
     /// How far the log has been compacted, this time round.
     compact_at: Option<(ShortId, u64)>,
     next_resync: Instant,
@@ -181,12 +194,18 @@ pub struct FolderActor {
     next_release: Instant,
     /// This device was removed from the folder: stop.
     removed: bool,
+    /// The folder's root is gone or another directory (a disk was disconnected): nothing
+    /// is synced any more, and the daemon is starting over.
+    root_lost: bool,
     peer_names: HashMap<DeviceId, String>,
+    pushes: Arc<blind::Pushes>,
     /// Applies since the last progress line (bulk sync).
     progress: Progress,
     scanned: bool,
     guard: Guard,
     problems: Problems,
+    /// Changes in some directories aren't noticed, and why.
+    unwatched: Option<String>,
     /// Since when a member has lacked a key (see `grant_missing`).
     ungranted: Option<Instant>,
     /// Directories the guard holds (and ones the user allowed), as in the index.
@@ -288,6 +307,8 @@ impl FolderActor {
             busy: HashSet::new(),
             next_job: 0,
             stuck: HashMap::new(),
+            pump_due: true,
+            pumped: now,
             compact_at: None,
             next_resync: now + RESYNC_EVERY,
             next_housekeeping: now + HOUSEKEEPING_EVERY,
@@ -296,11 +317,14 @@ impl FolderActor {
             next_liveset: now + LIVESET_EVERY,
             next_release: now + TRASH_EVERY,
             removed: false,
+            root_lost: false,
             peer_names: HashMap::new(),
+            pushes: Arc::default(),
             progress: Progress::default(),
             scanned: false,
             guard: Guard::new(opts.guard),
             problems: Problems::default(),
+            unwatched: None,
             ungranted: None,
             held,
             transfer,
@@ -321,8 +345,11 @@ impl FolderActor {
         loop {
             let retry = self.stuck.values().map(|s| s.at).filter(|t| *t > Instant::now()).min();
             let next = [retry, self.git_deadline()].into_iter().flatten().min();
-            let wait = next.map(|t| t.saturating_duration_since(Instant::now())).unwrap_or(Duration::from_secs(1));
-            let first = match rx.recv_timeout(wait.min(Duration::from_secs(1))) {
+            // With nothing under way, housekeeping is all there is to wake up for.
+            let quiet = !self.status_due && self.inflight.is_empty() && self.progress.since.is_none();
+            let most = if quiet { self.next_housekeeping } else { Instant::now() + Duration::from_secs(1) };
+            let wait = next.map_or(most, |t| t.min(most)).saturating_duration_since(Instant::now());
+            let first = match rx.recv_timeout(wait) {
                 Ok(ev) => Some(ev),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return self.save_stats(),
@@ -334,6 +361,10 @@ impl FolderActor {
                 evs.push(ev);
             }
             self.status_due |= !evs.is_empty();
+            // Going through what's pending takes a while if it's a lot: only if something
+            // happened, or it's time to try one again.
+            let retry_due = |s: &Stuck| s.at > self.pumped && s.at <= Instant::now();
+            self.pump_due |= !evs.is_empty() || self.stuck.values().any(retry_due);
             let mut outcomes = Vec::new();
             for ev in evs {
                 match ev {
@@ -343,6 +374,13 @@ impl FolderActor {
                         let _ = reply.send(retry);
                     }
                     Ev::Net(e) => self.on_net(e),
+                    Ev::Unwatched(why) => {
+                        if let Some(w) = &why {
+                            self.log.line(&format!("{}: {w}", self.label));
+                        }
+                        self.unwatched = why;
+                        self.status_due = true;
+                    }
                     Ev::Refresh => {
                         self.reload_held();
                         self.reload_members();
@@ -361,11 +399,14 @@ impl FolderActor {
             let now = Instant::now();
             if now >= self.next_resync {
                 self.next_resync = now + RESYNC_EVERY;
-                let out = self.folder.resync();
+                let out = self.folder.compare(self.scanner.index_mut());
                 self.send(out);
             }
             if now >= self.next_housekeeping {
                 self.next_housekeeping = now + HOUSEKEEPING_EVERY;
+                if let Err(e) = wormdrive_scan::root::check(&self.ctx.root, self.scanner.index()) {
+                    self.scan_failed(&e);
+                }
                 self.reload_held();
                 self.save_stats();
                 self.git_housekeeping();
@@ -377,6 +418,7 @@ impl FolderActor {
             if now >= self.next_collisions {
                 self.next_collisions = now + COLLISIONS_EVERY;
                 self.check_collisions();
+                self.pump_due = true;
             }
             if now >= self.next_trash {
                 self.next_trash = now + TRASH_EVERY;
@@ -399,13 +441,15 @@ impl FolderActor {
                 self.hub.set_folder(self.status.clone());
                 return self.save_stats();
             }
-            if self.scanned {
+            if self.scanned && !self.root_lost {
                 self.git_tick();
-                self.pump();
+                if std::mem::take(&mut self.pump_due) {
+                    self.pump();
+                }
                 self.git_pump();
             }
             self.flush_progress(false);
-            if self.scanned && self.status_due && now >= self.next_status {
+            if self.scanned && !self.root_lost && self.status_due && now >= self.next_status {
                 self.update_status();
             }
         }
@@ -436,29 +480,42 @@ impl FolderActor {
                 }
                 self.reconsider_ignored(batch);
                 self.note_problems(&r, batch);
+                if batch.subtrees.iter().any(RelPath::is_root) {
+                    self.sweep(&r);
+                }
                 if self.scanned {
                     let held = |p: &str| self.held.iter().any(|h| !h.allowed && under(p, &h.path));
                     let sent: Vec<_> = r.changes.iter().rev().filter(|c| !held(&c.path)).take(RECENT).collect();
                     for c in sent.into_iter().rev() {
-                        self.note_recent(&c.path, change_label(c.kind), None);
+                        self.note_recent(&c.path, c.kind.label(), None);
                     }
                 }
                 self.publish(batch.burst);
             }
             Err(e) => {
-                self.log.line(&format!("{}: scan failed: {e}", self.label));
+                self.scan_failed(&e);
                 let all = batch.paths.iter().map(|d| &d.path).chain(&batch.subtrees);
                 self.problems.add(all.map(|p| (p.clone(), None)));
             }
         }
-        if !self.scanned {
+        if !self.scanned && !self.root_lost {
             self.scanned = true;
             // Local state is known: safe to apply remote changes now.
-            let out = self.folder.resync();
+            let out = self.folder.resync(self.scanner.index_mut());
             self.send(out);
             self.next_release = Instant::now() + Duration::from_secs(3);
         }
         retry
+    }
+
+    /// Clean up temp files that a crash left. `worm restore` can be writing one right now.
+    fn sweep(&mut self, r: &ScanReport) {
+        let older = Duration::from_secs(if self.scanned { 24 * 3600 } else { 300 });
+        let n = self.applier.sweep(r.walk.ignored.iter().map(|i| &i.rel), older);
+        if n > 0 {
+            self.log.line(&format!("{}: moved {n} temp file(s) left by a crash to trash", self.label));
+            self.record_trash();
+        }
     }
 
     /// Rules may have changed for what's in the batch (a rule file, what git tracks):
@@ -511,17 +568,32 @@ impl FolderActor {
                 self.git_note(r.changes.iter().map(|c| c.path.as_str()), Instant::now());
                 self.publish(false);
             }
-            Err(e) => self.log.line(&format!("{}: scan failed: {e}", self.label)),
+            Err(e) => self.scan_failed(&e),
         }
         self.status_due = true;
+    }
+
+    /// Without its root (a disk was disconnected), the folder can't go on: its files
+    /// aren't watched any more either. The daemon starts over, and waits for it.
+    fn scan_failed(&mut self, e: &wormdrive_scan::Error) {
+        if self.root_lost {
+            return;
+        }
+        self.log.line(&format!("{}: scan failed: {e}", self.label));
+        if matches!(e, wormdrive_scan::Error::Root(_)) {
+            self.root_lost = true;
+            self.status.state = FolderState::Error;
+            self.status.error = Some(e.to_string());
+            self.hub.set_folder(self.status.clone());
+            self.hub.reload();
+        }
     }
 
     /// Publish local changes (rows the scanner marked) and push them, with the
     /// content of small files inline.
     fn publish(&mut self, burst: bool) {
         let holding: Vec<String> = self.held.iter().filter(|h| !h.allowed).map(|h| h.path.clone()).collect();
-        let hold = |p: &str| holding.iter().any(|h| under(p, h));
-        match self.folder.replica.author_local_except(self.scanner.index_mut(), burst, &hold) {
+        match self.folder.replica.author_local_except(self.scanner.index_mut(), burst, &holding) {
             Ok(p) => self.send_published(p),
             Err(e) => self.log.line(&format!("{}: publishing failed: {e}", self.label)),
         }
@@ -537,8 +609,8 @@ impl FolderActor {
         let peers: BTreeSet<DeviceId> = out.iter().map(|(p, _)| *p).filter(|p| !self.is_blind(p)).collect();
         let blind = self.blind_peers();
         if !blind.is_empty() {
-            let ids: BTreeSet<ChunkId> = p.records.iter().flat_map(|r| r.chunks.iter().map(|c| c.0)).collect();
-            self.push_sealed(ids.into_iter().collect(), blind);
+            let ids: Vec<ChunkId> = p.records.iter().flat_map(|r| r.chunks.iter().map(|c| c.0)).collect();
+            self.push_published(&ids, &blind);
         }
         if !peers.is_empty() {
             let inline = self.inline_content(&p.records);
@@ -601,7 +673,7 @@ impl FolderActor {
                     if blind { " (blind peer)" } else { "" },
                     path
                 ));
-                let out = self.folder.connected(peer);
+                let out = self.folder.connected(self.scanner.index_mut(), peer);
                 self.ctx.fetcher.set_peers(self.folder.peers().copied().collect());
                 self.stuck.clear();
                 self.send(out);
@@ -623,7 +695,7 @@ impl FolderActor {
                         let name = self.peer_names.get(&peer).cloned().unwrap_or_else(|| peer.fmt_short());
                         self.log.line(&format!("{}: {name} is missing {} chunk(s)", self.label, ids.len()));
                     }
-                    self.push_sealed(ids, vec![peer]);
+                    self.push_missing(&ids, peer);
                 }
             }
             // Live sets go to blind peers, not from them.
@@ -652,6 +724,16 @@ impl FolderActor {
                         }
                         self.keys_changed(stats.new_keys.clone());
                         self.send(out);
+                        if stats.new_log {
+                            self.log.line(&format!(
+                                "{}: this device's index is older than what it sent before (a restored snapshot?). \
+                                 Starting a new log",
+                                self.label
+                            ));
+                        }
+                        if stats.again {
+                            self.publish(false);
+                        }
                         if stats.members > 0 || stats.removals > 0 {
                             self.members_changed();
                         }
@@ -686,6 +768,7 @@ impl FolderActor {
     /// Plan jobs and start them, as long as there's room.
     fn pump(&mut self) {
         let now = Instant::now();
+        self.pumped = now;
         let mut tried: HashSet<String> =
             self.stuck.iter().filter(|(_, s)| s.at > now).map(|(p, _)| p.clone()).collect();
         loop {
@@ -699,7 +782,10 @@ impl FolderActor {
                 let idx = self.scanner.index_mut();
                 match self.folder.replica.plan(idx, &skip, room.min(256)) {
                     Ok(j) => j,
-                    Err(e) => return self.log.line(&format!("{}: planning failed: {e}", self.label)),
+                    Err(e) => {
+                        self.pump_due = true;
+                        return self.log.line(&format!("{}: planning failed: {e}", self.label));
+                    }
                 }
             };
             if jobs.is_empty() {
@@ -732,7 +818,7 @@ impl FolderActor {
             }
             Check::Ignored => return Some(Outcome::Ignored { job }),
             Check::Collision(p) if p == job.path => return Some(Outcome::Collision { job }),
-            Check::Collision(_) => return Some(Outcome::Unavailable { job }),
+            Check::Collision(_) | Check::Away => return Some(Outcome::Unavailable { job }),
         }
         let mut files: Vec<Record> = Vec::new();
         if job.write && job.target.kind == FileKind::File {
@@ -842,7 +928,8 @@ impl FolderActor {
             match o {
                 Outcome::Unavailable { job } => {
                     let s = self.stuck.entry(job.path.clone()).or_insert(Stuck { at: Instant::now(), wait: RETRY / 2 });
-                    s.wait = (2 * s.wait).min(RETRY_MAX);
+                    let alone = needs_content(job) && !self.ctx.fetcher.has_peers();
+                    s.wait = if alone { RETRY_ALONE } else { (2 * s.wait).min(RETRY_MAX) };
                     s.at = Instant::now() + s.wait;
                 }
                 Outcome::Done { job, .. } | Outcome::Stale { job } => _ = self.stuck.remove(&job.path),

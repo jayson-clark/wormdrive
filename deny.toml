@@ -1,0 +1,8 @@
+# `cargo deny check advisories`, in CI.
+[advisories]
+yanked = "deny"
+ignore = [
+    # In curve25519-dalek 4 only with a nightly compiler and AVX-512, and we use neither.
+    # Goes away with ed25519-dalek 3.
+    { id = "RUSTSEC-2026-0620", reason = "the AVX-512 backend isn't compiled" },
+]

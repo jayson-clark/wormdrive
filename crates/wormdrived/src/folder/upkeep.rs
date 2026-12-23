@@ -67,7 +67,8 @@ impl FolderActor {
 
     /// Start over with the log, and forget deleted git objects everyone knows are gone.
     pub(super) fn start_compacting(&mut self) {
-        self.compact_at = Some((ShortId(0), 0));
+        // A long log takes more than one round.
+        self.compact_at.get_or_insert((ShortId(0), 0));
         for gd in self.scanner.index().git_dirs().unwrap_or_default() {
             if let Err(e) = self.folder.replica.forget_deleted_objects(self.scanner.index_mut(), &gd) {
                 self.log.line(&format!("{}: forgetting objects deleted from {gd} failed: {e}", self.label));
@@ -76,7 +77,7 @@ impl FolderActor {
     }
 
     pub(super) fn expire_trash(&mut self) {
-        let cutoff = now_ns() - (self.opts.trash_days as i64) * 86_400 * 1_000_000_000;
+        let cutoff = wormdrive_sync::trash::cutoff_ns(now_ns(), self.opts.trash_days);
         let trash = self.ctx.trash.clone();
         match wormdrive_sync::trash::expire(self.scanner.index_mut(), &trash, cutoff) {
             Ok(e) if e.entries > 0 => self.log.line(&format!(

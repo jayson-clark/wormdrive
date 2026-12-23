@@ -4,9 +4,11 @@
 
 | On | It runs |
 | --- | --- |
-| Pull request | Formatting, clippy, shellcheck; the tests on Linux and macOS |
-| Push to `main` | The same, and builds the downloads |
+| Pull request | Formatting, clippy, shellcheck, `cargo check` of `fuzz/`, known vulnerabilities (`deny.toml`); the tests and `scripts/test-install.sh` on Linux and macOS; the macOS app is built |
+| Push to `main` | The same, and builds all downloads |
 | Tag `v*` | The same, then publishes the downloads as a release |
+
+Actions are pinned to commits. A release is built without caches, and has only the four downloads and `install.sh`.
 
 `main` is protected: changes go in through pull requests that pass the lint and test jobs. Version tags can't be moved or deleted.
 

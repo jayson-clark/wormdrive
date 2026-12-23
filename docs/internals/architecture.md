@@ -48,7 +48,7 @@ Changes travel transitively. If the laptop and remote box never meet, they still
 │  │ trash)   │                                                  │ Net (iroh) │◀──┼──▶ peers
 │  └──────────┘                                                  └────────────┘   │
 │                                                                                 │
-│  Control socket (Unix domain socket / named pipe) ◀──── `worm` CLI, tray app    │
+│  Control socket (Unix domain socket)              ◀──── `worm` CLI, tray app    │
 └─────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -58,7 +58,8 @@ A single long-running daemon (`wormdrived`) per user owns all folders. The `worm
 
 ```
 crates/
-  wormdrive-core/     # data model: paths, records, version vectors, folder config
+  wormdrive-core/     # data model (paths, records, version vectors), config, control socket,
+                      # update check, looking up paths on disk
   wormdrive-ignore/   # layered ignore engine (wraps the `ignore` crate)
   wormdrive-watch/    # platform watchers + debounce/settle pipeline
   wormdrive-index/    # SQLite-backed local index + log storage
@@ -95,7 +96,7 @@ Each crate should be testable on its own. In particular, `wormdrive-sync` must r
 ## Where state lives
 
 - **Inside the synced folder:** only things the user owns: their files, `.wormignore`, `.gitignore`. wormdrive puts **no** hidden metadata directory in the tree, apart from short-lived temp files during writes (see [the sync model](./sync-model.md#applying-remote-changes)).
-- **Per-device state:** `$XDG_DATA_HOME/wormdrive/` (Linux), `~/Library/Application Support/wormdrive/` (macOS), `%LOCALAPPDATA%\wormdrive\` (Windows):
+- **Per-device state:** `$XDG_DATA_HOME/wormdrive/` (Linux), `~/Library/Application Support/wormdrive/` (macOS):
   - `device.key`: device identity key (mode 0600; the OS keychain is planned, see [security](./security.md#keys))
   - `keys/<FolderId>`: the folder's keys, one per epoch (mode 0600)
   - `folders/<FolderId>/index.db`: index, logs and membership list

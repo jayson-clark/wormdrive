@@ -7,15 +7,17 @@
 //!   the watcher, touching only the index rows in scope.
 
 pub mod live;
+pub mod root;
 pub mod walk;
 
 use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use wormdrive_chunk::{ChunkKey, ChunkRef, FileDigest};
-use wormdrive_core::disk::Disk;
+use wormdrive_core::disk::{self, Disk};
 use wormdrive_core::{FileKind, RelPath};
 use wormdrive_ignore::{IgnoreEngine, Warning};
 use wormdrive_index::{FileRow, Index, LocalState};
@@ -41,6 +43,10 @@ const UNSTABLE_BACKOFF: &[Duration] =
 pub enum Error {
     #[error(transparent)]
     Index(#[from] wormdrive_index::Error),
+    /// The folder's root isn't there, or isn't the directory it was ([`root`]). Nothing
+    /// was committed.
+    #[error("{0}")]
+    Root(String),
 }
 
 #[derive(Debug, Default, Clone)]
@@ -85,6 +91,19 @@ pub enum ChangeKind {
     MetaOnly,
     Deleted,
     NewlyIgnored,
+}
+
+impl ChangeKind {
+    /// For logs and listings.
+    pub fn label(self) -> &'static str {
+        match self {
+            ChangeKind::Added => "added",
+            ChangeKind::Modified => "modified",
+            ChangeKind::MetaOnly => "metadata",
+            ChangeKind::Deleted => "deleted",
+            ChangeKind::NewlyIgnored => "now ignored",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -300,6 +319,22 @@ pub(crate) fn reconcile(
         }
     }
 
+    // Disks mounted inside the folder: what's on them isn't deleted when they're gone.
+    let known = index.mounts()?;
+    let here = std::fs::symlink_metadata(root).map(|m| m.dev()).ok();
+    let elsewhere = entries.iter().filter(|e| e.kind == FileKind::Dir && Some(e.stat.dev) != here);
+    let mut mounts = known.clone();
+    mounts.extend(elsewhere.filter(|e| disk::is_mount(&e.abs) == Some(true)).map(|e| e.rel.to_string()));
+    mounts.sort();
+    mounts.dedup();
+    let away: Vec<RelPath> =
+        mounts.iter().filter(|m| disk::unmounted(&root.join(m))).filter_map(|m| RelPath::new(m).ok()).collect();
+    // Something else is there now, or nothing.
+    mounts.retain(|m| disk::is_mount(&root.join(m)) == Some(true) || away.iter().any(|a| a.as_str() == m));
+    if mounts != known {
+        index.set_mounts(&mounts)?;
+    }
+
     // Index rows not seen on disk: deleted, or newly ignored.
     let ignored: HashSet<RelPath> = report.walk.ignored.iter().map(|i| i.rel.clone()).collect();
     let is_ignored =
@@ -315,8 +350,23 @@ pub(crate) fn reconcile(
         if report.walk.is_failed(&rel) || report.deferred.contains(&rel) {
             continue;
         }
+        if let Some(m) = away.iter().find(|m| rel != **m && rel.starts_with(m)) {
+            report.walk.failed.push((
+                m.clone(),
+                "the disk that was mounted here isn't connected. If its files are to be deleted on all devices, delete \
+                 this directory"
+                    .into(),
+            ));
+            continue;
+        }
         let syncable = |m: &std::fs::Metadata| m.is_file() || m.is_dir() || m.file_type().is_symlink();
-        let exists = on_disk.lstat(&rel).is_some_and(|m| syncable(&m));
+        let exists = match on_disk.lstat(&rel) {
+            Ok(m) => m.is_some_and(|m| syncable(&m)),
+            Err(e) => {
+                report.walk.failed.push((rel, e.to_string()));
+                continue;
+            }
+        };
         if p.local_state == LocalState::Ignored {
             if !exists {
                 // Was untracked anyway: forget it. Other devices' version comes back if
@@ -354,6 +404,8 @@ pub(crate) fn reconcile(
 
     let t = Instant::now();
     if !writes.is_empty() || !removals.is_empty() {
+        // After everything was looked at: the disk may have gone meanwhile.
+        root::check(root, index)?;
         index.write(|w| {
             for (r, chunks) in &writes {
                 w.upsert_file(r)?;
@@ -375,6 +427,9 @@ pub(crate) fn reconcile(
             }
             Ok(())
         })?;
+        if !removals.is_empty() {
+            root::settled(index)?;
+        }
     }
     report.timings.commit += t.elapsed();
     Ok(())

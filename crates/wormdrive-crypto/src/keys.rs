@@ -1,7 +1,7 @@
 //! Device keys, folder keys, and what's derived from them (docs/internals/security.md, "Keys" and
 //! "Constructions").
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -107,7 +107,22 @@ pub(crate) fn verify_classical_half(device: &DeviceId, msg: &[u8], sig: &[u8]) -
 
 /// A 256-bit folder key for one epoch.
 #[derive(Clone, Zeroize, ZeroizeOnDrop, serde::Serialize, serde::Deserialize)]
-pub struct FolderKey([u8; 32]);
+pub struct FolderKey {
+    key: [u8; 32],
+    /// Goes wherever the key goes: without it, there's no telling who may have the key.
+    #[zeroize(skip)]
+    pub made: Made,
+}
+
+/// How a key came about (docs/internals/security.md, "Revocation and key rotation"). Empty
+/// for a folder's first key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Made {
+    /// The members who made it or handed it on.
+    pub by: BTreeSet<DeviceId>,
+    /// Who had been removed when it was made: it wasn't given to them.
+    pub without: BTreeSet<DeviceId>,
+}
 
 impl std::fmt::Debug for FolderKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -117,36 +132,38 @@ impl std::fmt::Debug for FolderKey {
 
 impl PartialEq for FolderKey {
     fn eq(&self, other: &FolderKey) -> bool {
-        crate::ct_eq(&self.0, &other.0)
+        crate::ct_eq(&self.key, &other.key)
     }
 }
 
 impl Eq for FolderKey {}
 
 impl From<[u8; 32]> for FolderKey {
-    fn from(b: [u8; 32]) -> FolderKey {
-        FolderKey(b)
+    fn from(key: [u8; 32]) -> FolderKey {
+        FolderKey { key, made: Made::default() }
     }
 }
 
 impl FolderKey {
     pub fn generate() -> FolderKey {
-        let mut k = [0u8; 32];
-        random(&mut k);
-        FolderKey(k)
+        let mut k = FolderKey::from([0u8; 32]);
+        random(&mut k.key);
+        k
     }
 
-    pub fn from_bytes(b: [u8; 32]) -> FolderKey {
-        FolderKey(b)
+    pub fn from_bytes(mut b: [u8; 32]) -> FolderKey {
+        let k = b.into();
+        b.zeroize();
+        k
     }
 
     pub fn bytes(&self) -> &[u8; 32] {
-        &self.0
+        &self.key
     }
 
     /// HKDF-SHA256(FK, info) (docs/internals/security.md, "Keys").
     fn derive(&self, info: &str) -> Zeroizing<[u8; 32]> {
-        let hk = hkdf::Hkdf::<sha2::Sha256>::new(None, &self.0);
+        let hk = hkdf::Hkdf::<sha2::Sha256>::new(None, &self.key);
         let mut out = Zeroizing::new([0u8; 32]);
         hk.expand(info.as_bytes(), &mut *out).expect("32 bytes is a valid HKDF output length");
         out
@@ -168,8 +185,8 @@ struct EpochKeys {
 /// re-hashing every file and losing dedup across epochs.
 ///
 /// Two devices removing members at the same time may each make a key for the same
-/// new epoch. Both are kept: decryption tries each, and new records and chunks use
-/// the one with the smallest fingerprint, which every device holding both agrees on.
+/// new epoch. Both are kept, and decryption tries each. New records and chunks use the
+/// newest key that no removed device has ([`FolderKeys::write_with`]).
 #[derive(Clone)]
 pub struct FolderKeys {
     folder: FolderId,
@@ -177,15 +194,20 @@ pub struct FolderKeys {
     /// Per epoch, preferred first.
     epochs: BTreeMap<u32, Vec<EpochKeys>>,
     raw: BTreeMap<u32, Vec<FolderKey>>,
+    /// The key to write with: its epoch, and which one of that.
+    writer: (u32, usize),
 }
 
-/// Orders an epoch's keys (smallest first is used for writing).
-fn fingerprint(k: &FolderKey) -> [u8; 32] {
-    use sha2::Digest;
-    let mut h = sha2::Sha256::new();
-    h.update(b"wormdrive/v1/key-fingerprint");
-    h.update(k.bytes());
-    h.finalize().into()
+impl FolderKey {
+    /// Names the key without giving it away (it's 256 random bits). Also orders an
+    /// epoch's keys.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update(b"wormdrive/v1/key-fingerprint");
+        h.update(self.bytes());
+        h.finalize().into()
+    }
 }
 
 impl FolderKeys {
@@ -199,7 +221,7 @@ impl FolderKeys {
             }
         }
         for v in raw.values_mut() {
-            v.sort_by_key(fingerprint);
+            v.sort_by_key(FolderKey::fingerprint);
         }
         let (_, first) = raw.iter().next().ok_or(CryptoError::NoKey)?;
         let chunk_id = first[0].derive("wormdrive/v1/chunk-id");
@@ -216,7 +238,29 @@ impl FolderKeys {
                 (*e, derived)
             })
             .collect();
-        Ok(FolderKeys { folder, chunk_id, epochs, raw })
+        let last = *raw.keys().next_back().expect("not empty");
+        Ok(FolderKeys { folder, chunk_id, epochs, raw, writer: (last, 0) })
+    }
+
+    /// Write with the newest key that `fits`, the one with the
+    /// smallest fingerprint if its epoch has several: every device that has the same keys
+    /// picks the same. If none does, the newest of all. Returns whether one did.
+    pub fn write_with(&mut self, fits: impl Fn(&FolderKey) -> bool) -> bool {
+        let all = self.raw.iter().rev().flat_map(|(e, ks)| ks.iter().enumerate().map(|(i, k)| (*e, i, k)));
+        let found = all.into_iter().find(|(_, _, k)| fits(k)).map(|(e, i, _)| (e, i));
+        self.writer = found.unwrap_or((*self.raw.keys().next_back().expect("not empty"), 0));
+        found.is_some()
+    }
+
+    /// The key new records and chunks are sealed with.
+    pub fn writer(&self) -> (u32, &FolderKey) {
+        (self.writer.0, &self.raw[&self.writer.0][self.writer.1])
+    }
+
+    /// The epoch for a new key. (It doesn't have to be new itself: an epoch can have
+    /// several keys.)
+    pub fn next_epoch(&self) -> u32 {
+        self.raw.keys().next_back().expect("not empty").saturating_add(1)
     }
 
     /// These keys plus `key` for `epoch` (a rotation, or a key granted to us).
@@ -228,7 +272,12 @@ impl FolderKeys {
 
     /// Do we hold this key already?
     pub fn has_key(&self, epoch: u32, key: &FolderKey) -> bool {
-        self.raw.get(&epoch).is_some_and(|v| v.contains(key))
+        self.has(epoch, &key.fingerprint())
+    }
+
+    /// The same, by its fingerprint.
+    pub fn has(&self, epoch: u32, fingerprint: &[u8; 32]) -> bool {
+        self.raw.get(&epoch).is_some_and(|v| v.iter().any(|k| k.fingerprint() == *fingerprint))
     }
 
     /// A new folder: one random key at epoch 0.
@@ -242,7 +291,7 @@ impl FolderKeys {
 
     /// The epoch new records and chunks use.
     pub fn current_epoch(&self) -> u32 {
-        *self.epochs.keys().next_back().expect("at least one epoch")
+        self.writer.0
     }
 
     /// `(epoch, key)` for every key of every epoch, for storing or handing to a
@@ -262,8 +311,8 @@ impl FolderKeys {
 
     /// The key new records and chunks are sealed with.
     fn writing(&self) -> (u32, &EpochKeys) {
-        let e = self.current_epoch();
-        (e, &self.epochs[&e][0])
+        let (e, i) = self.writer;
+        (e, &self.epochs[&e][i])
     }
 
     /// Encrypt and sign a record of ours (docs/internals/security.md, "Record envelope").
@@ -442,6 +491,7 @@ mod tests {
             committed_ns: 6,
             batch: None,
             batch_end: None,
+            batch_logs: Vec::new(),
         }
     }
 

@@ -6,19 +6,20 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use notify::event::{AccessKind, AccessMode, EventKind, ModifyKind};
 use notify::{Config, FsEventWatcher, RecursiveMode, Watcher};
 use wormdrive_ignore::IgnoreTree;
 
+use crate::WatchConfig;
 use crate::event::{Msg, RawKind};
 
 pub struct Guard {
     _watcher: FsEventWatcher,
 }
 
-pub fn start(root: &Path, _tree: Arc<IgnoreTree>, tx: Sender<Msg>, latency: Duration) -> io::Result<Guard> {
+pub fn start(root: &Path, _tree: Arc<IgnoreTree>, tx: Sender<Msg>, cfg: &WatchConfig) -> io::Result<Guard> {
     let handler = move |res: notify::Result<notify::Event>| {
         let at = Instant::now();
         let ev = match res {
@@ -47,7 +48,7 @@ pub fn start(root: &Path, _tree: Arc<IgnoreTree>, tx: Sender<Msg>, latency: Dura
             let _ = tx.send(Msg::Event { path, kind, at });
         }
     };
-    let mut watcher = FsEventWatcher::new(handler, Config::default().with_fsevent_latency(latency))
+    let mut watcher = FsEventWatcher::new(handler, Config::default().with_fsevent_latency(cfg.fsevent_latency))
         .map_err(|e| io::Error::other(e.to_string()))?;
     watcher.watch(root, RecursiveMode::Recursive).map_err(|e| io::Error::other(e.to_string()))?;
     Ok(Guard { _watcher: watcher })

@@ -24,15 +24,15 @@ fn fixture() -> &'static Fixture {
     F.get_or_init(|| {
         let key = |n: u8| DeviceKey::from_secret(&[n; 32]);
         let (root, other, third) = (key(1), key(3), key(5));
-        let f = FolderId([1; 16]);
-        let mut members = Membership::new(f, root.root_id());
+        let mut members = Membership::new(FolderId([1; 16]), root.root_id());
+        let list = members.list();
         members.add([
-            sign_member(&root, f, &root.identity(), "root", Role::Trusted, 0),
-            sign_member(&root, f, &other.identity(), "other", Role::Trusted, 1),
+            sign_member(&root, list, &root.identity(), "root", Role::Trusted, 0),
+            sign_member(&root, list, &other.identity(), "other", Role::Trusted, 1),
         ]);
-        let entry = sign_member(&root, f, &third.identity(), "third", Role::Trusted, 2);
-        let removal = sign_removal(&root, f, other.id(), vec![], 3);
-        let grant = grant_key(&root, f, 1, &FolderKey::from([7; 32]), &other.identity(), 4).unwrap();
+        let entry = sign_member(&root, list, &third.identity(), "third", Role::Trusted, 2);
+        let removal = sign_removal(&root, list, other.id(), vec![], 3);
+        let grant = grant_key(&root, list, 1, &FolderKey::from([7; 32]), &other.identity(), 4).unwrap();
         Fixture { root, other, members, entry, removal, grant }
     })
 }

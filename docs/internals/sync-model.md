@@ -46,7 +46,7 @@ Blind peers can verify signatures (they know the devices' public keys) but can't
 
 ## Version vectors
 
-Logs and version vectors are keyed by **replica**: a random `u32` short id that a device picks when it creates its index for a folder, and keeps in that index. A device has one replica per folder, unless it loses its index (reinstall, corruption, `rm -rf` of the data dir). It then comes back as a **new replica** with the same `DeviceId`. Its old log stays valid history under the old id, and it never reuses a seq that peers have already seen. (Keying by `DeviceId` instead would make a reset device restart at seq 1, and peers would drop its new entries as duplicates.) A replica belongs to exactly one device: an entry whose replica is already known for a different device is rejected, and the signature proves which device wrote it. Names shown to the user come from the device, so `{laptop: 7, desktop: 3}` stands for two replica ids.
+Logs and version vectors are keyed by **replica**: a random `u32` short id that a device picks when it creates its index for a folder, and keeps in that index. A device has one replica per folder, unless it loses its index (reinstall, corruption, `rm -rf` of the data dir). It then comes back as a **new replica** with the same `DeviceId`. Its old log stays valid history under the old id, and it doesn't reuse a seq that peers have already seen (see [A restored index](#a-restored-index)). (Keying by `DeviceId` instead would make a reset device restart at seq 1, and peers would drop its new entries as duplicates.) A replica belongs to exactly one device: an entry whose replica is already known for a different device is rejected, and the signature proves which device wrote it. Names shown to the user come from the device, so `{laptop: 7, desktop: 3}` stands for two replica ids.
 
 - **Local change** to a path: `vv = current_vv(path)`, then `vv[my replica] = max(vv[my replica] + 1, seq)`, where `seq` is the new log entry's seq. The counter is the entry's seq (a *dot*), so it's unique per replica and always grows.
 - **Received record `R`** for a path whose current version is `L`:
@@ -55,6 +55,21 @@ Logs and version vectors are keyed by **replica**: a random `u32` short id that 
   - concurrent (neither dominates) → **conflict**, see below.
 
 With one person on several machines, true concurrency is rare. It happens mostly when two devices were edited while unable to reach each other.
+
+### A restored index
+
+If an index goes back to an earlier state after its entries went out, the device would give their seqs to other changes. Peers would drop those as duplicates, and the folders would stay different without a word. So:
+
+- **Power cuts.** The index runs with `synchronous=NORMAL`: a power cut can undo the last commits. A commit that adds entries to the device's own log is on the disk before they're sent (`Index::durable_tx`, about 3 ms on an Apple SSD, once per batch).
+- **A restored backup, or a copy of the data directory.** The index remembers which file it is (inode and creation time). If it's another one, its log ends there, and the device starts a new one before it writes anything. What peers have of the old log arrives like any other.
+- **A snapshot of the whole disk or virtual machine.** The file is the same one, so peers have to notice. With its frontier, each says which entries of the other's logs it holds (`yours`: the last one, with the start of its signature). If one is missing here or is another one, the device asks for everything since they last agreed. The first entry that differs, with this device's own signature, is proof: a peer can't make a device start over by lying. The device ends its log before that entry and goes on with a new one.
+  - What it wrote since is published again in the new log, because the peer has other entries in its place. So is what comes back of the lost part, because other peers may have the newer entries with those numbers.
+  - Until a peer has said what it holds, it gets nothing of the device's own log.
+  - A peer that gets an entry it already has with another signature, or from another device ([security](./security.md#revocation-and-key-rotation)), tells the device that wrote it (`yours` again), also after a restart.
+
+After a restore, a file changed on both sides of it can get a conflict copy: the index doesn't know that one version was made from the other.
+
+Not covered: several snapshots or backups restored one after the other, on one device or more, before they've all met again. In simulations with three or more devices, a few files or empty directories stayed different in about 1 of 200 such runs, until they were changed again.
 
 ## Log exchange
 
@@ -94,14 +109,22 @@ Once a newer version of a path is in place everywhere, the older records only ta
 For each record to apply (or each batch, atomically as far as possible):
 
 1. **Check the local file still matches the index.** `lstat` the target. If it differs from what the index says (an unscanned local edit), stop: scan it first, and the result is either "remote wins" or a conflict.
-2. **Assemble content** into a temp file in the **same directory**: `.~wd-<random>.tmp` (hard-excluded from sync, ignored by the watcher). Same directory means same filesystem, so the rename is atomic.
+2. **Assemble content** into a temp file in the **same directory**: `.~wd-<random>.tmp` (hard-excluded from sync, ignored by the watcher). Same directory means same filesystem, so the rename is atomic. Ones that a crash left are moved to trash, at the first scan or after a day: they can hold what was being replaced.
 3. Verify the full `content_hash`.
-4. Set mode (exec bit) and mtime.
-5. **Move the current file to trash** (`folders/<id>/trash/<timestamp>/<path>`), by hard link where possible so it's free.
-6. Record the expected stat in the index (echo suppression), then `rename(tmp, target)`.
-7. fsync the directory on Linux. On macOS use `F_FULLFSYNC` only for `.git` batches, where durability matters more than latency.
+4. Set mode (exec bit) and mtime. Where the filesystem doesn't keep the exec bit (exFAT; tried when the folder is opened), edits publish the one from the version before.
+5. **Get the content onto the disk** before the rename, or a power cut could leave an empty file, which would then look like a local edit. On Linux that's `fdatasync` for each file. On macOS it's `fsync` for each, then one `F_BARRIERFSYNC` for all files staged so far: the disk may write later, but not in another order.
+6. **Swap** the temp file with the current one in one step (`renameat2(RENAME_EXCHANGE)`, `renamex_np(RENAME_SWAP)`), then look at what came out. If it isn't what the index says, someone saved the file just now: it goes back, and step 1 starts over. If nothing was there, a rename that doesn't replace anything does the same.
+7. **Move what came out to trash** (`folders/<id>/trash/<timestamp>/<path>`), a rename where possible.
+8. Record the new file's stat in the index (echo suppression). If the file at the path isn't the one just put there, it was saved again, and the row is marked so that the next scan reads it.
+9. Sync the directories before the index says the files are there. A `.git` batch on macOS ends with `F_FULLFSYNC`, which waits for the disk itself.
 
-**Deletions** go through trash as well. **Directories** are created as needed and removed only when empty and tombstoned.
+Filesystems without a swap (exFAT, some network mounts) copy the current file to trash first and check it again right before the rename. A save in the few microseconds between those two is lost.
+
+A program that writes into a file it already had open, rather than saving a new one, can still be writing after the swap. What it writes then ends up in trash.
+
+Nothing is written below a **symlink**: that's outside the folder. If a parent directory of the target is one on this device, the file waits.
+
+**Deletions** go through trash as well. **Directories** are created as needed and removed only when empty and tombstoned. One that has another synced folder in it isn't removed: the device with that folder publishes the directory again.
 
 ### Batches
 
@@ -110,7 +133,7 @@ Records of one burst share a `BatchId`. Those of a `.git` update ([git](./git.md
 ### Trash and version history
 
 - Every overwrite or delete caused by sync keeps the old version in trash for **30 days** (`trash_days`). What's replaced inside a `.git` that's still there goes after a day: git keeps its own history, and each commit replaces files that would add up. There's no size cap: `worm status` shows how much it holds.
-- `worm restore <path> [--at <time>]` restores from trash.
+- `worm restore <path> [--at <time>]` restores from trash. A file that's in the way is swapped out and goes to trash, so that can be undone. Never inside a `.git`.
 - This is the main safety net against sync bugs and against "I deleted it on the other machine".
 
 ## Conflicts
@@ -119,15 +142,17 @@ When a received record is concurrent with the local version:
 
 1. **Pick a winner deterministically**, so every device computes the same result without coordinating: directories beat files and symlinks, which beat deletions (so an edit beats a delete, and a directory with content beats either). Within a kind, the later `mtime_ns` wins, then the larger author replica id, then the larger content hash.
 2. The winner keeps the original path.
-3. The loser's content is written to a **conflict copy**: `<name>.<ext>.conflict-<device-name>-<YYYYMMDD-HHMM>-<fingerprint>`, e.g. `main.rs.conflict-laptop-20261201-2204-3fa91c`. The extension is deliberately broken, so compilers, test runners and globs like `*.rs` don't pick the copy up and break the build. It's named after the loser's **author** (the device whose edit it is, which a record keeps when another device re-publishes it) and its mtime (UTC). The fingerprint is 6 hex digits of a hash of the loser's kind, exec bit and content: two different losing versions by the same device in the same minute get different copies instead of overwriting each other. Any device that resolves the conflict produces the **same path with the same content**, so duplicate resolutions converge rather than multiplying.
+3. The loser's content is written to a **conflict copy**: `<name>.<ext>.conflict-<device-name>-<YYYYMMDD-HHMM>-<fingerprint>`, e.g. `main.rs.conflict-laptop-20261201-2204-3fa91c`. The extension is deliberately broken, so compilers, test runners and globs like `*.rs` don't pick the copy up and break the build. It's named after the loser's **author** (the device whose edit it is, which a record keeps when another device re-publishes it) and its mtime (UTC). The fingerprint is 6 hex digits of a hash of the loser's kind, exec bit and content: two different losing versions by the same device in the same minute get different copies instead of overwriting each other. Any device that resolves the conflict produces the **same path with the same content**, so duplicate resolutions converge rather than multiplying. A name that would be longer than 255 bytes is cut, with a hash of the path in it.
 4. The resolving device writes a record with `vv = merge(L, R)` plus its own dot, keeping the winner's author, and a record for each new conflict-copy file. Deletions and directories lose without a copy.
 5. `worm status` lists outstanding conflict copies, and the user resolves them by deleting the copy.
 
 Edit-vs-delete conflicts: **the edit wins**, and the file comes back. Losing an edit is worse than having to delete a file again.
 
+That can also happen without an edit: if a device deletes a file while another is just publishing how an earlier conflict about it was settled, that counts as the newer edit. Delete it again.
+
 ### Case collisions
 
-If `README.md` and `readme.md` both exist remotely and this device's filesystem is case-insensitive, the second one gets marked `conflict` in the index and isn't written. A notification asks the user to rename one of them. The other devices are unaffected.
+If `README.md` and `readme.md` both exist remotely and this device's filesystem is case-insensitive, the second one gets marked `conflict` in the index and isn't written. The same goes for what's in `lib/` if this device has a `Lib/`. A notification asks the user to rename one of them. The other devices are unaffected.
 
 *M3:* the path goes into the index's `collisions` table (not `files`, so a scan never mistakes it for a deletion) and its records stay pending. The daemon re-checks every 10 s and applies them once the other name is gone. `worm status` lists them.
 
@@ -136,7 +161,7 @@ If `README.md` and `readme.md` both exist remotely and this device's filesystem 
 | Synced | Not synced |
 | --- | --- |
 | content, path, type (file/dir/symlink) | owner, group, ACLs |
-| executable bit | other permission bits (fixed per device: 0644/0755) |
+| executable bit | other permission bits (new files: 0644/0755; a changed file keeps the ones it has on that device) |
 | mtime | atime, ctime, birth time |
 | symlink target (as text; never followed) | extended attributes (v1), resource forks |
 | empty directories | hard-link relationships (each is a separate file) |

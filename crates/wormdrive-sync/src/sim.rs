@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use wormdrive_chunk::{ChunkKey, ChunkRef, digest_bytes};
 use wormdrive_core::wire::{FolderMsg, Role};
-use wormdrive_core::{DeviceId, FileKind, FolderId, MemberEntry, Record, ShortId};
-use wormdrive_crypto::{DeviceKey, FolderKeys, sign_member};
+use wormdrive_core::{DeviceId, FileKind, FolderId, KeyGrant, ListId, MemberEntry, Record, ShortId};
+use wormdrive_crypto::{DeviceKey, FolderKeys, sign_member, sign_removal};
 use wormdrive_index::{FileRow, Index, LocalState};
 
 use crate::replica::{Crypto, GitPlan, Job, Outcome, Replica, Written};
@@ -104,6 +104,24 @@ struct Dev {
     clock: i64,
     inflight: Vec<Job>,
     busy: HashSet<String>,
+    /// What was checked out in a repository each time this device published a change to
+    /// it: `.git` directory, and the state ([`checkout`]).
+    checkouts: BTreeSet<(String, String)>,
+    /// Its index and files at some earlier time.
+    backup: Option<(Index, BTreeMap<String, Node>)>,
+}
+
+/// Is `path` part of what's checked out in this `.git` directory, or of a merge or rebase?
+fn in_checkout(path: &str, git_dir: &str) -> bool {
+    let inner = path.strip_prefix(git_dir).and_then(|p| p.strip_prefix('/'));
+    let state = inner.and_then(wormdrive_git::checkout_state);
+    state.is_some_and(|(c, f)| c.is_empty() && !f.starts_with("refs/") && f != "packed-refs")
+}
+
+/// `HEAD`, the index, and a merge or rebase going on in a `.git` directory, as text.
+fn checkout(disk: &BTreeMap<String, Node>, git_dir: &str) -> String {
+    let files = disk.iter().filter(|(p, n)| n.kind != NodeKind::Dir && in_checkout(p, git_dir));
+    files.map(|(p, n)| format!("{p} {:?} {}\n", n.kind, n.exec)).collect()
 }
 
 #[derive(Default)]
@@ -122,16 +140,35 @@ pub struct SimConfig {
     /// Devices occasionally lose their index (and maybe their files) and rejoin
     /// with the same device id, as after a reinstall or a corrupt index.
     pub resets: bool,
+    /// Devices occasionally go back to an earlier state of their index, and maybe of their
+    /// files: a restored backup, or a snapshot of the whole disk.
+    pub rollbacks: bool,
     /// Directories may be named `.git` (and `refs`): what's below one is published
     /// a batch at a time and applied a repository at a time (docs/internals/git.md).
     pub git: bool,
+    /// What's checked out in a repository only changes as git changes it. Then it must end
+    /// up as some device had it, not as a mix.
+    pub like_git: bool,
     /// Writing to the index sometimes fails (a full disk).
     pub failures: bool,
+    /// Devices are removed from the folder, also at the same time, and the key changes
+    /// each time. A removed one goes on until those it meets have heard.
+    pub removals: bool,
 }
 
 impl Default for SimConfig {
     fn default() -> Self {
-        SimConfig { devices: 3, steps: 600, big_files: false, resets: false, git: false, failures: false }
+        SimConfig {
+            devices: 3,
+            steps: 600,
+            big_files: false,
+            resets: false,
+            rollbacks: false,
+            git: false,
+            like_git: false,
+            failures: false,
+            removals: false,
+        }
     }
 }
 
@@ -146,11 +183,24 @@ pub struct SimStats {
     pub conflict_copies: u64,
     pub settle_rounds: u64,
     pub final_paths: usize,
+    /// Repositories with something checked out at the end, and those where no device ever
+    /// had just that.
+    pub checkouts: u64,
+    /// Repositories at the end where a device went by versions alone
+    /// ([`Replica::goes_in_circles`]).
+    pub circles: u64,
+    pub mixed: Vec<String>,
     /// Log entries whose payload was dropped, and git tombstones forgotten.
     pub dropped: u64,
     pub forgotten: u64,
     /// Paths left waiting for content a reset destroyed.
     pub lost_paths: u64,
+    /// Restored indexes, and new logs started because a peer had more of the old one.
+    pub rollbacks: u64,
+    pub new_logs: u64,
+    /// Devices removed, and keys made because a removed device had all there were.
+    pub removed: u64,
+    pub new_keys: u64,
 }
 
 pub struct Sim {
@@ -163,6 +213,8 @@ pub struct Sim {
     trace: VecDeque<String>,
     pub stats: SimStats,
     cfg: SimConfig,
+    /// Removed devices.
+    gone: BTreeSet<usize>,
     /// Writes may fail now.
     failing: bool,
     /// Trace every event touching this path (`WD_SIM_PATH`).
@@ -170,7 +222,8 @@ pub struct Sim {
 }
 
 const DIRS: &[&str] = &["a", "b", "c"];
-const GIT_DIRS: &[&str] = &["a", ".git", "refs", "objects"];
+const GIT_DIRS: &[&str] = &["a", ".git", "refs", "objects", "heads", "rebase-merge"];
+const GIT_FILES: &[&str] = &["HEAD", "index", "MERGE_MSG", "x"];
 const FILES: &[&str] = &["x", "y", "z", "w"];
 const VOCAB: &[&[u8]] = &[b"alpha", b"beta", b"gamma", b""];
 
@@ -192,10 +245,11 @@ impl Sim {
             })
             .collect();
         // Device 0 created the folder and paired the others.
+        let list = ListId { folder, root: signers[0].root_id() };
         let members: Vec<MemberEntry> = signers
             .iter()
             .enumerate()
-            .map(|(i, s)| sign_member(&signers[0], folder, &s.identity(), &format!("d{i}"), Role::Trusted, i as i64))
+            .map(|(i, s)| sign_member(&signers[0], list, &s.identity(), &format!("d{i}"), Role::Trusted, i as i64))
             .collect();
         let mut devs = Vec::new();
         for (i, signer) in signers.into_iter().enumerate() {
@@ -217,6 +271,8 @@ impl Sim {
                 clock: 1_000_000_000_000 + rng.below(5) as i64,
                 inflight: Vec::new(),
                 busy: HashSet::new(),
+                checkouts: BTreeSet::new(),
+                backup: None,
             });
         }
         let mut links = BTreeMap::new();
@@ -235,6 +291,7 @@ impl Sim {
             links,
             trace: VecDeque::new(),
             stats: SimStats::default(),
+            gone: BTreeSet::new(),
             failing: cfg.failures,
             cfg,
             watch,
@@ -288,6 +345,22 @@ impl Sim {
     fn step(&mut self) -> Result<(), String> {
         let n = self.devs.len();
         let d = self.rng.below(n);
+        if self.cfg.removals {
+            if self.gone.len() + 2 < n && self.rng.chance(1) {
+                self.remove(d)?;
+            }
+            if self.rng.chance(2) {
+                self.tend_keys(d)?;
+            }
+        }
+        if self.cfg.rollbacks && self.rng.chance(3) {
+            if self.devs[d].backup.is_none() || self.rng.chance(50) {
+                let dev = &mut self.devs[d];
+                dev.backup = Some((dev.idx.copy().map_err(|e| e.to_string())?, dev.disk.clone()));
+            } else {
+                self.roll_back(d);
+            }
+        }
         match self.rng.below(100) {
             0..=24 => self.edit(d),
             25..=37 => self.scan(d)?,
@@ -329,17 +402,97 @@ impl Sim {
         Ok(())
     }
 
+    // ---- removals ----
+
+    /// `d` removes another device, like `worm device remove`. (Not device 0, which added
+    /// all the others.)
+    fn remove(&mut self, d: usize) -> Result<(), String> {
+        let t = 1 + self.rng.below(self.devs.len() - 1);
+        if t == d || self.gone.contains(&d) || self.gone.contains(&t) {
+            return Ok(());
+        }
+        let target = self.devs[t].id;
+        let dev = &mut self.devs[d];
+        let held = dev.idx.frontier().map_err(|e| e.to_string())?;
+        let logs = dev.idx.devices().map_err(|e| e.to_string())?.into_iter().filter(|(_, id, _)| *id == target);
+        let keep: Vec<(ShortId, u64)> = logs.filter_map(|(s, _, _)| held.get(&s).map(|q| (s, *q))).collect();
+        let note = format!("d{d} removes d{t}, keeping {keep:?}");
+        let r = sign_removal(&dev.signer, dev.folder.replica.members().list(), target, keep, 1);
+        let out = match dev.folder.add_removals(&mut dev.idx, vec![r], None) {
+            Ok((out, _)) => out,
+            Err(_) if self.failing => return Ok(()),
+            Err(e) => return Err(format!("removing d{t}: {e}")),
+        };
+        self.note(note);
+        self.gone.insert(t);
+        self.stats.removed += 1;
+        self.enqueue(d, out);
+        let grants = self.devs[d].folder.replica.new_key().map_err(|e| e.to_string())?;
+        self.grant(d, grants)?;
+        self.drop_strangers(d);
+        Ok(())
+    }
+
+    fn grant(&mut self, d: usize, grants: Vec<KeyGrant>) -> Result<(), String> {
+        let dev = &mut self.devs[d];
+        match dev.folder.add_grants(&mut dev.idx, grants, None) {
+            Ok((out, _)) => self.enqueue(d, out),
+            Err(_) if self.failing => {}
+            Err(e) => return Err(format!("granting keys on d{d}: {e}")),
+        }
+        Ok(())
+    }
+
+    /// Like the daemon's `grant_missing`. Returns whether there was something to do.
+    fn tend_keys(&mut self, d: usize) -> Result<bool, String> {
+        let r = &self.devs[d].folder.replica;
+        let grants = if r.needs_new_key() {
+            self.stats.new_keys += 1;
+            r.new_key()
+        } else {
+            r.missing_grants().iter().map(|g| r.grant(g)).collect()
+        };
+        let grants = grants.map_err(|e| e.to_string())?;
+        let any = !grants.is_empty();
+        if any {
+            self.note(format!("d{d} makes {} grants", grants.len()));
+            self.grant(d, grants)?;
+        }
+        Ok(any)
+    }
+
+    /// Do `a` and `b` both know each other as members (and themselves)?
+    fn both_members(&self, a: usize, b: usize) -> bool {
+        let (ia, ib) = (self.devs[a].id, self.devs[b].id);
+        [a, b].iter().all(|d| {
+            let m = self.devs[*d].folder.replica.members();
+            m.is_trusted(&ia) && m.is_trusted(&ib)
+        })
+    }
+
+    /// Hang up on devices that `d` now knows were removed.
+    fn drop_strangers(&mut self, d: usize) {
+        for other in 0..self.devs.len() {
+            let k = (d.min(other), d.max(other));
+            if self.links.get(&k).is_some_and(|l| l.up) && !self.both_members(d, other) {
+                self.link_down(k.0, k.1);
+            }
+        }
+    }
+
     // ---- network ----
 
     fn link_up(&mut self, a: usize, b: usize) {
-        if self.links[&(a, b)].up {
+        if self.links[&(a, b)].up || self.cfg.removals && !self.both_members(a, b) {
             return;
         }
         self.note(format!("link {a}-{b} up"));
         self.links.get_mut(&(a, b)).expect("link").up = true;
         let (ia, ib) = (self.devs[a].id, self.devs[b].id);
-        let out_a = self.devs[a].folder.connected(ib);
-        let out_b = self.devs[b].folder.connected(ia);
+        let dev = &mut self.devs[a];
+        let out_a = dev.folder.connected(&dev.idx, ib);
+        let dev = &mut self.devs[b];
+        let out_b = dev.folder.connected(&dev.idx, ia);
         self.enqueue(a, out_a);
         self.enqueue(b, out_b);
     }
@@ -357,12 +510,15 @@ impl Sim {
         let fresh = ShortId(self.rng.next() as u32);
         let dev = &mut self.devs[d];
         let mut idx = Index::open_in_memory().expect("in-memory index");
-        let crypto =
-            Crypto { keys: self.keys.clone(), signer: dev.signer.clone(), root: self.members[0].identity().root_id() };
+        // The keys aren't in the index.
+        let keys = dev.folder.replica.keys().clone();
+        let crypto = Crypto { keys, signer: dev.signer.clone(), root: self.members[0].identity().root_id() };
         let mut replica = Replica::open_seeded(&mut idx, crypto, &dev.name, fresh).expect("replica");
-        // The membership list is in the folder's config (pairing), not just the
-        // index: a reset device still has it.
+        // The membership list was in the index, so the device had to pair again: that gives
+        // it the members and removals along with the keys.
+        let removals: Vec<_> = dev.folder.replica.members().all_removals().cloned().collect();
         replica.add_members(&mut idx, self.members.clone()).expect("members");
+        replica.add_removals(&mut idx, removals).expect("removals");
         dev.idx = idx;
         dev.folder = Folder::new(replica);
         dev.inflight.clear();
@@ -370,6 +526,40 @@ impl Sim {
         if wipe {
             dev.disk.clear();
         }
+        for (a, b) in was_up {
+            self.link_up(a, b);
+        }
+    }
+
+    /// Device `d` goes back to its backup and restarts. What it sent since stays sent.
+    fn roll_back(&mut self, d: usize) {
+        let Some((idx, disk)) = self.devs[d].backup.take() else { return };
+        self.stats.rollbacks += 1;
+        // A restored index file is seen to be another one. One in a snapshot isn't: peers notice.
+        // (Several of those one after the other, on several devices, are too much.)
+        let first = self.stats.rollbacks == 1;
+        let (noticed, files) = (!first || self.rng.chance(20), self.rng.chance(50));
+        let what = if files { " and files" } else { "" };
+        self.note(format!("d{d}'s index{what} rolled back{}", if noticed { ", noticed" } else { "" }));
+        let was_up: Vec<(usize, usize)> =
+            self.links.iter().filter(|((a, b), l)| l.up && (*a == d || *b == d)).map(|(k, _)| *k).collect();
+        for &(a, b) in &was_up {
+            self.link_down(a, b);
+        }
+        let fresh = ShortId(self.rng.next() as u32);
+        let dev = &mut self.devs[d];
+        dev.idx = idx;
+        if noticed {
+            dev.idx.set_meta(wormdrive_index::REPLICA_META, &[]).expect("in-memory index");
+        }
+        if files {
+            dev.disk = disk;
+        }
+        let keys = dev.folder.replica.keys().clone();
+        let crypto = Crypto { keys, signer: dev.signer.clone(), root: self.members[0].identity().root_id() };
+        dev.folder = Folder::new(Replica::open_seeded(&mut dev.idx, crypto, &dev.name, fresh).expect("replica"));
+        dev.inflight.clear();
+        dev.busy.clear();
         for (a, b) in was_up {
             self.link_up(a, b);
         }
@@ -409,13 +599,16 @@ impl Sim {
         let msg = self.links.get_mut(&(a, b)).expect("link").q[dir].pop_front().expect("non-empty");
         let (from, to) = if dir == 0 { (a, b) } else { (b, a) };
         self.deliver(from, to, msg)?;
+        if self.cfg.removals {
+            self.drop_strangers(to);
+        }
         Ok(true)
     }
 
     fn deliver(&mut self, from: usize, to: usize, msg: FolderMsg) -> Result<(), String> {
         self.stats.messages += 1;
         let desc = match &msg {
-            FolderMsg::Frontier { held, seen } => format!("frontier {held:?} seen {seen}"),
+            FolderMsg::Frontier { held, seen, .. } => format!("frontier {held:?} seen {seen}"),
             FolderMsg::More => "more".into(),
             FolderMsg::Known(_) => "known".into(),
             FolderMsg::Entries { envs: e, .. } => format!(
@@ -459,7 +652,11 @@ impl Sim {
         self.trip(to);
         let dev = &mut self.devs[to];
         let res = dev.folder.on_msg(&mut dev.idx, from_id, msg);
-        if let Some((out, _new, _)) = self.tolerate(to, res)? {
+        if let Some((out, _new, stats)) = self.tolerate(to, res)? {
+            if stats.new_log {
+                self.stats.new_logs += 1;
+                self.note(format!("d{to} starts a new log: {}", self.devs[to].folder.replica.short()));
+            }
             self.enqueue(to, out);
         }
         Ok(())
@@ -527,6 +724,21 @@ impl Sim {
         if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
     }
 
+    fn file_in(&mut self, dir: &str) -> String {
+        let names = if dir.ends_with(".git") { GIT_FILES } else { FILES };
+        Self::join(dir, self.rng.pick(names).expect("names"))
+    }
+
+    /// Would git do this to `path`? (`write`: an ordinary file written there.)
+    fn git_would(&self, d: usize, path: &str, write: bool) -> bool {
+        let Some((repo, inner)) = wormdrive_git::split(path).filter(|_| self.cfg.like_git) else { return true };
+        let git_dir = wormdrive_git::git_dir(repo);
+        // Neither goes away on its own, and nothing is written in what was a repository.
+        let keeps = ["HEAD", "index"].contains(&inner);
+        let exists = self.devs[d].disk.contains_key(&format!("{git_dir}/HEAD"));
+        !in_checkout(path, &git_dir) || if write { exists } else { exists && !keeps }
+    }
+
     fn edit(&mut self, d: usize) {
         self.stats.edits += 1;
         let dirs = self.dirs_of(d);
@@ -541,12 +753,18 @@ impl Sim {
                 let path = if self.rng.chance(50) && !nondirs.is_empty() {
                     self.rng.pick(&nondirs).expect("some").clone()
                 } else {
-                    Self::join(&parent, self.rng.pick(FILES).expect("names"))
+                    self.file_in(&parent)
                 };
-                if self.devs[d].disk.get(&path).is_some_and(|n| n.kind == NodeKind::Dir) {
+                if self.devs[d].disk.get(&path).is_some_and(|n| n.kind == NodeKind::Dir)
+                    || !self.git_would(d, &path, true)
+                {
                     return;
                 }
-                let data = self.content();
+                let data = if path.ends_with(".git/HEAD") {
+                    format!("ref: refs/heads/{}\n", self.rng.pick(FILES).expect("names")).into_bytes()
+                } else {
+                    self.content()
+                };
                 let atomic = self.rng.chance(50);
                 let ino = match self.devs[d].disk.get(&path) {
                     Some(n) if !atomic => n.ino,
@@ -558,7 +776,7 @@ impl Sim {
             }
             // Delete a file or symlink.
             45..=59 => {
-                if let Some(p) = self.rng.pick(&nondirs).cloned() {
+                if let Some(p) = self.rng.pick(&nondirs).cloned().filter(|p| self.git_would(d, p, false)) {
                     self.note(format!("d{d} rm {p}"));
                     self.devs[d].disk.remove(&p);
                 }
@@ -576,7 +794,14 @@ impl Sim {
                 }
                 self.note(format!("d{d} mkdir {path}"));
                 let ino = self.ino(d);
+                let repo = path.ends_with(".git") && !wormdrive_git::is_git_path(&path);
+                let head = format!("{path}/HEAD");
                 self.devs[d].disk.insert(path, Node { kind: NodeKind::Dir, exec: true, mtime, ctime: ctime(), ino });
+                if repo {
+                    // As `git init` does.
+                    let (kind, ino) = (NodeKind::File(b"ref: refs/heads/x\n".to_vec()), self.ino(d));
+                    self.devs[d].disk.insert(head, Node { kind, exec: false, mtime, ctime: ctime(), ino });
+                }
             }
             // Remove a directory tree.
             72..=79 => {
@@ -589,10 +814,14 @@ impl Sim {
             }
             // Rename a file into some directory.
             80..=89 => {
-                let Some(src) = self.rng.pick(&nondirs).cloned() else { return };
+                let src = self.rng.pick(&nondirs).cloned();
+                let Some(src) = src else { return };
                 let parent = self.rng.pick(&dirs).expect("root").clone();
-                let dst = Self::join(&parent, self.rng.pick(FILES).expect("names"));
+                let dst = self.file_in(&parent);
                 if dst == src || self.devs[d].disk.get(&dst).is_some_and(|n| n.kind == NodeKind::Dir) {
+                    return;
+                }
+                if !self.git_would(d, &src, false) || !self.git_would(d, &dst, false) {
                     return;
                 }
                 self.note(format!("d{d} mv {src} {dst}"));
@@ -601,7 +830,7 @@ impl Sim {
             }
             // Flip the exec bit.
             90..=94 => {
-                if let Some(p) = self.rng.pick(&nondirs).cloned()
+                if let Some(p) = self.rng.pick(&nondirs).cloned().filter(|p| self.git_would(d, p, false))
                     && let Some(n) = self.devs[d].disk.get_mut(&p)
                     && matches!(n.kind, NodeKind::File(_))
                 {
@@ -613,8 +842,11 @@ impl Sim {
             // Make a symlink.
             _ => {
                 let parent = self.rng.pick(&dirs).expect("root").clone();
-                let path = Self::join(&parent, self.rng.pick(FILES).expect("names"));
+                let path = self.file_in(&parent);
                 if self.devs[d].disk.get(&path).is_some_and(|n| n.kind == NodeKind::Dir) {
+                    return;
+                }
+                if !self.git_would(d, &path, false) {
                     return;
                 }
                 let target = format!("../t{}", self.rng.below(3)).into_bytes();
@@ -740,7 +972,12 @@ impl Sim {
         let mut envs = dev.folder.replica.author_local(&mut dev.idx, false)?;
         let mut out = dev.folder.push(&dev.idx, &envs, None)?;
         for gd in dev.idx.git_dirs_local_newer()? {
-            envs = dev.folder.replica.author_git(&mut dev.idx, &gd)?.envs;
+            let published = dev.folder.replica.author_git(&mut dev.idx, &gd)?;
+            let changes_it = |r: &Record| r.kind != FileKind::Dir && in_checkout(&r.path, &gd);
+            if published.records.iter().any(changes_it) {
+                dev.checkouts.insert((gd.clone(), checkout(&dev.disk, &gd)));
+            }
+            envs = published.envs;
             out.extend(dev.folder.push(&dev.idx, &envs, None)?);
         }
         Ok(out)
@@ -763,15 +1000,28 @@ impl Sim {
                 dev.folder.replica.plan_git(&mut dev.idx, &gd, None).map_err(|e| e.to_string())?
             };
             let GitPlan::Ready(mut jobs) = plan else { continue };
+            // All or nothing, as the applier does it.
+            let dev = &self.devs[d];
+            if jobs.iter().any(|j| !Self::disk_matches(&dev.disk, &j.path, j.base.row.as_ref())) {
+                self.note(format!("d{d} has to look at {gd} again"));
+                self.scan(d)?;
+                progress = true;
+                continue;
+            }
+            let has = |r: &Record| r.kind != FileKind::File || self.fetch(d, r).is_some();
+            let ready = |j: &Job| (!j.write || has(&j.target)) && j.copies.iter().all(|c| has(&c.record));
+            jobs.retain(|j| !j.optional || ready(j));
+            if let Some(j) = jobs.iter().find(|j| !ready(j)) {
+                self.note(format!("d{d} waits with {gd} for what's in {}", j.path));
+                continue;
+            }
             self.note(format!("d{d} applies {gd}: {} job(s)", jobs.len()));
             let rank = |j: &Job| {
                 let inner = wormdrive_git::split(&j.path).map(|(_, i)| i).unwrap_or(&j.path);
                 wormdrive_git::apply_rank(inner, j.target.kind)
             };
             jobs.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.path.cmp(&b.path)));
-            for j in jobs {
-                progress |= self.finish(d, j)?;
-            }
+            progress |= self.finish(d, jobs)?;
         }
         Ok(progress)
     }
@@ -803,42 +1053,48 @@ impl Sim {
         let i = self.rng.below(self.devs[d].inflight.len());
         let job = self.devs[d].inflight.remove(i);
         self.devs[d].busy.remove(&job.path);
-        self.finish(d, job).map(|_| ())
+        self.finish(d, vec![job]).map(|_| ())
     }
 
-    /// Execute and commit a job. False if it couldn't make progress (unavailable).
-    fn finish(&mut self, d: usize, job: Job) -> Result<bool, String> {
-        self.stats.jobs += 1;
-        let outcome = self.execute(d, job);
-        let what = match &outcome {
-            Outcome::Done { job, .. } => {
-                self.stats.conflict_copies += job.copies.len() as u64;
-                format!(
-                    "done {} -> {:?}@{:?}{}{}",
-                    job.path,
-                    job.target.kind,
-                    job.target.version,
-                    if job.publish { " (resolved)" } else { "" },
-                    job.copies.iter().map(|c| format!(" +copy {}", c.record.path)).collect::<String>()
-                )
-            }
-            Outcome::Stale { job } => {
-                self.stats.stale += 1;
-                format!("stale {}", job.path)
-            }
-            Outcome::Unavailable { job } => {
-                self.stats.unavailable += 1;
-                format!("unavailable {}", job.path)
-            }
-            Outcome::Ignored { job } => format!("ignored {}", job.path),
-            Outcome::Collision { job } => format!("collision {}", job.path),
-        };
-        self.note(format!("d{d} {what}"));
-        let stale = matches!(outcome, Outcome::Stale { .. });
-        let moved = !matches!(outcome, Outcome::Unavailable { .. });
+    /// Execute jobs and commit them together. False if none could make progress
+    /// (unavailable).
+    fn finish(&mut self, d: usize, jobs: Vec<Job>) -> Result<bool, String> {
+        let (mut stale, mut moved) = (false, false);
+        let mut outcomes = Vec::new();
+        for job in jobs {
+            self.stats.jobs += 1;
+            let outcome = self.execute(d, job);
+            let what = match &outcome {
+                Outcome::Done { job, .. } => {
+                    self.stats.conflict_copies += job.copies.len() as u64;
+                    format!(
+                        "done {} -> {:?}@{:?}{}{}",
+                        job.path,
+                        job.target.kind,
+                        job.target.version,
+                        if job.publish { " (resolved)" } else { "" },
+                        job.copies.iter().map(|c| format!(" +copy {}", c.record.path)).collect::<String>()
+                    )
+                }
+                Outcome::Stale { job } => {
+                    self.stats.stale += 1;
+                    format!("stale {}", job.path)
+                }
+                Outcome::Unavailable { job } => {
+                    self.stats.unavailable += 1;
+                    format!("unavailable {}", job.path)
+                }
+                Outcome::Ignored { job } => format!("ignored {}", job.path),
+                Outcome::Collision { job } => format!("collision {}", job.path),
+            };
+            self.note(format!("d{d} {what}"));
+            stale |= matches!(outcome, Outcome::Stale { .. });
+            moved |= !matches!(outcome, Outcome::Unavailable { .. });
+            outcomes.push(outcome);
+        }
         self.trip(d);
         let dev = &mut self.devs[d];
-        let res = dev.folder.replica.commit(&mut dev.idx, vec![outcome]).and_then(|envs| {
+        let res = dev.folder.replica.commit(&mut dev.idx, outcomes).and_then(|envs| {
             let mut out = dev.folder.push(&dev.idx, &envs, None)?;
             // Parent directories created on the way are local changes.
             out.extend(Self::author_all(dev)?);
@@ -1055,7 +1311,7 @@ impl Sim {
                 // jobs stuck on missing content can't starve the rest.
                 for j in std::mem::take(&mut self.devs[d].inflight) {
                     self.devs[d].busy.remove(&j.path);
-                    progress |= self.finish(d, j)?;
+                    progress |= self.finish(d, vec![j])?;
                 }
                 let mut tried: HashSet<String> = HashSet::new();
                 loop {
@@ -1070,7 +1326,7 @@ impl Sim {
                     }
                     for j in jobs {
                         tried.insert(j.path.clone());
-                        progress |= self.finish(d, j)?;
+                        progress |= self.finish(d, vec![j])?;
                     }
                 }
                 if self.cfg.git {
@@ -1079,13 +1335,32 @@ impl Sim {
             }
             let quiet = self.links.values().all(|l| l.q[0].is_empty() && l.q[1].is_empty());
             if !progress && quiet {
+                // One at a time, as the daemons take turns.
+                let mut tended = false;
+                self.note_gone();
+                for d in (0..self.devs.len()).filter(|d| !self.gone.contains(d)).collect::<Vec<_>>() {
+                    tended = self.cfg.removals && self.tend_keys(d)?;
+                    if tended {
+                        break;
+                    }
+                }
+                if tended {
+                    continue;
+                }
                 if resynced {
                     return self.check();
+                }
+                // As the daemons do every hour: what a removed device compacted is signed again.
+                for d in
+                    (0..self.devs.len()).filter(|d| !self.gone.is_empty() && !self.gone.contains(d)).collect::<Vec<_>>()
+                {
+                    self.compact(d)?;
                 }
                 // The periodic consistency check: it must repair whatever failed.
                 resynced = true;
                 for d in 0..self.devs.len() {
-                    let out = self.devs[d].folder.resync();
+                    let dev = &mut self.devs[d];
+                    let out = dev.folder.compare(&dev.idx);
                     self.enqueue(d, out);
                 }
             }
@@ -1093,12 +1368,32 @@ impl Sim {
         Err(format!("didn't settle after 200 rounds\n{}", self.describe()))
     }
 
+    /// The devices that weren't removed.
+    fn here(&self) -> impl Iterator<Item = (usize, &Dev)> {
+        self.devs.iter().enumerate().filter(|(i, _)| !self.gone.contains(i))
+    }
+
+    /// Who's removed is what device 0 (which never is) thinks once all have settled: a
+    /// removal is forgotten if all who knew of it lose their index. A device that was told
+    /// that it's removed stays away all the same.
+    fn note_gone(&mut self) -> BTreeSet<usize> {
+        let m = self.devs[0].folder.replica.members();
+        let removed: BTreeSet<usize> = (0..self.devs.len()).filter(|d| !m.is_trusted(&self.devs[*d].id)).collect();
+        let away = (0..self.devs.len()).filter(|d| {
+            let dev = &self.devs[*d];
+            !dev.folder.replica.members().is_trusted(&dev.id)
+        });
+        self.gone = away.chain(removed.iter().copied()).collect();
+        removed
+    }
+
     fn check(&mut self) -> Result<(), String> {
+        let shut_out = self.note_gone();
         // Content that a reset wiped before anyone fetched it is gone for good:
         // records pointing at it stay pending (we never invent a deletion), and
         // those paths can differ. Everything else must converge.
         let mut on_disk: HashSet<wormdrive_chunk::ContentHash> = HashSet::new();
-        for dev in &self.devs {
+        for (_, dev) in self.here() {
             for n in dev.disk.values() {
                 if let NodeKind::File(data) = &n.kind {
                     on_disk.insert(digest_bytes(data, &self.key).content_hash);
@@ -1109,12 +1404,18 @@ impl Sim {
         // before anyone else held them). A `.git` record whose batch or whose
         // author's frontier needs one waits for it, and holds its repository.
         let mut best: BTreeMap<ShortId, u64> = BTreeMap::new();
-        for dev in &self.devs {
+        for (_, dev) in self.here() {
             for (o, &c) in dev.folder.replica.frontier() {
                 let e = best.entry(*o).or_default();
                 *e = (*e).max(c);
             }
         }
+        // What's missing of a removed device's log isn't waited for.
+        let removed: HashSet<ShortId> = (self.devs.iter())
+            .flat_map(|d| d.idx.devices().unwrap_or_default())
+            .filter(|(_, id, _)| self.gone.iter().any(|g| self.devs[*g].id == *id))
+            .map(|(s, _, _)| s)
+            .collect();
         let needs_lost_entry = |dev: &Dev, o: ShortId, seq: u64| -> bool {
             if best.get(&o).copied().unwrap_or(0) < seq {
                 return true;
@@ -1122,19 +1423,19 @@ impl Sim {
             let Some(first) = dev.idx.log_record(o, seq).ok().flatten() else { return true };
             let mut s = seq;
             loop {
-                let Some(r) = dev.idx.log_record(o, s).ok().flatten() else { return true };
+                let Some(r) = dev.idx.log_record(o, s).ok().flatten() else { return !removed.contains(&o) };
                 if first.batch.is_none() || r.batch != first.batch {
                     return false;
                 }
                 if let Some(deps) = &r.batch_end {
-                    return deps.iter().any(|(d, &c)| best.get(d).copied().unwrap_or(0) < c);
+                    return deps.iter().any(|(d, &c)| best.get(d).copied().unwrap_or(0) < c && !removed.contains(d));
                 }
                 s += 1;
             }
         };
         let mut lost: BTreeSet<String> = BTreeSet::new();
         let mut waiting: Vec<(usize, String)> = Vec::new();
-        for (i, dev) in self.devs.iter().enumerate() {
+        for (i, dev) in self.here() {
             let paths = dev.idx.pending_paths(None, usize::MAX).map_err(|e| e.to_string())?;
             for path in paths {
                 let mut is_lost = false;
@@ -1188,13 +1489,39 @@ impl Sim {
         let view = |dev: &Dev| -> BTreeMap<String, (NodeKind, bool)> {
             dev.disk.iter().filter(|(p, _)| !affected(p)).map(|(p, n)| (p.clone(), (n.kind.clone(), n.exec))).collect()
         };
+        // Device 0 is never removed.
         let first = view(&self.devs[0]);
-        for (i, dev) in self.devs.iter().enumerate().skip(1) {
+        let writer = self.devs[0].folder.replica.keys().writer();
+        if let Some(g) = shut_out.iter().find(|g| self.devs[**g].folder.replica.keys().has_key(writer.0, writer.1)) {
+            return Err(format!("d{g} was removed and has the key in use\n{}", self.describe()));
+        }
+        for (i, dev) in self.here().skip(1) {
+            if dev.folder.replica.keys().writer() != writer {
+                return Err(format!("d0 and d{i} write with different keys\n{}", self.describe()));
+            }
+            if dev.folder.replica.digest() != self.devs[0].folder.replica.digest() {
+                return Err(format!("d0 and d{i} have different members, removals or grants\n{}", self.describe()));
+            }
             if view(dev) != first {
                 return Err(format!("d0 and d{i} diverged\n{}", self.describe()));
             }
         }
         self.stats.final_paths = first.len();
+        let dirs: Vec<&String> = self.devs[0].disk.keys().filter(|p| p.ends_with(".git")).collect();
+        let circling = |dev: &Dev| dirs.iter().filter(|gd| dev.folder.replica.goes_in_circles(gd)).count() as u64;
+        self.stats.circles = self.here().map(|(_, dev)| circling(dev)).sum();
+        // What's checked out in each repository is what some device had, not a mix.
+        let disk = &self.devs[0].disk;
+        for (gd, _) in disk.iter().filter(|(p, n)| n.kind == NodeKind::Dir && p.rsplit('/').next() == Some(".git")) {
+            let state = checkout(disk, gd);
+            let had = |d: &Dev| d.checkouts.contains(&(gd.clone(), state.clone()));
+            if !state.is_empty() && !wormdrive_git::is_git_path(gd) && !in_lost_repo(&format!("{gd}/HEAD")) {
+                self.stats.checkouts += 1;
+                if !self.devs.iter().any(had) {
+                    self.stats.mixed.push(format!("{gd}: no device had what's checked out:\n{state}"));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1231,12 +1558,20 @@ impl Sim {
         s
     }
 
-    fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         let mut s = String::new();
         for (i, dev) in self.devs.iter().enumerate() {
             let _ = writeln!(s, "d{i} ({}, replica {:?}):", dev.name, dev.folder.replica.short());
             let _ = writeln!(s, "    frontier {:?}", dev.folder.replica.frontier());
             let _ = writeln!(s, "    log heads {:?}", dev.idx.log_heads().unwrap_or_default());
+            let name = |d: &DeviceId| self.devs.iter().find(|o| o.id == *d).map_or("?", |o| o.name.as_str());
+            let logs = dev.idx.devices().unwrap_or_default();
+            let logs: Vec<_> = logs.iter().map(|(r, d, _)| format!("{r:?} {}", name(d))).collect();
+            let _ = writeln!(s, "    logs of: {}", logs.join(", "));
+            let m = dev.folder.replica.members();
+            for r in m.removed_devices().filter_map(|d| m.removed(d)) {
+                let _ = writeln!(s, "    {} removed by {}, keeping {:?}", name(&r.device), name(&r.by), r.keep);
+            }
             for (p, n) in &dev.disk {
                 let k = match &n.kind {
                     NodeKind::File(data) => format!("file {:?}", String::from_utf8_lossy(&data[..data.len().min(12)])),

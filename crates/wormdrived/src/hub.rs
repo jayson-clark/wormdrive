@@ -46,12 +46,14 @@ pub struct Hub {
     state: Mutex<State>,
     changed: Condvar,
     requests: UnboundedSender<Request>,
+    started_ns: i64,
 }
 
 impl Hub {
     /// `requests` gets the `stop` and `reload` requests.
     pub fn new(requests: UnboundedSender<Request>) -> Arc<Hub> {
-        Arc::new(Hub { state: Mutex::default(), changed: Condvar::new(), requests })
+        let started_ns = wormdrive_core::now_ns();
+        Arc::new(Hub { state: Mutex::default(), changed: Condvar::new(), requests, started_ns })
     }
 
     fn update(&self, f: impl FnOnce(&mut State)) {
@@ -88,6 +90,11 @@ impl Hub {
         });
     }
 
+    /// Start over: read the config and open the folders again.
+    pub fn reload(&self) {
+        let _ = self.requests.send(Request::Reload);
+    }
+
     fn wait_loaded(&self) {
         let s = self.state.lock().expect("hub");
         let _ = self.changed.wait_timeout_while(s, Duration::from_secs(30), |s| !s.loaded).expect("hub");
@@ -119,6 +126,7 @@ impl Hub {
                 running: true,
                 ready: folders.iter().all(|f| f.state != FolderState::Starting),
                 version: env!("CARGO_PKG_VERSION").into(),
+                started_ns: self.started_ns,
                 pid: std::process::id(),
                 device: s.device.clone(),
                 device_id: s.device_id.clone(),
@@ -133,6 +141,9 @@ impl Hub {
             (st, s.net.clone())
         };
         if let Some((net, access, me)) = net {
+            st.other_port = net.other_port().map(|(want, port)| {
+                format!("UDP port {want} is taken, so this device listens on {port}. A firewall rule or an address with port {want} doesn't lead here")
+            });
             st.peers = peers(&net, &access, me, &st.folders);
         }
         st
@@ -192,7 +203,12 @@ pub fn serve(hub: Arc<Hub>) -> Result<()> {
     let l = UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     std::thread::Builder::new().name("control".into()).spawn(move || {
-        for s in l.incoming().flatten() {
+        for s in l.incoming() {
+            let Ok(s) = s else {
+                // Too many open files, say: that won't pass by asking again at once.
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            };
             let hub = hub.clone();
             let _ = std::thread::Builder::new().name("control-client".into()).spawn(move || client(&hub, s));
         }

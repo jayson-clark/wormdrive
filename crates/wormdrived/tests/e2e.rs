@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use wormdrive_core::FolderId;
 use wormdrive_core::wire::Role;
+use wormdrive_core::{FolderId, ListId};
 use wormdrive_crypto::{DeviceKey, sign_member};
 use wormdrive_index::{Held, Index, TransferStats};
 
@@ -61,7 +61,14 @@ impl Device {
         idx.write(|w| {
             for d in std::iter::once(self).chain(peers.iter().copied()).chain(std::iter::once(root)) {
                 let id = DeviceKey::from_secret(&d.secret).identity();
-                w.member_put(&sign_member(&root_key, *folder, &id, d.name, Role::Trusted, 1))?;
+                w.member_put(&sign_member(
+                    &root_key,
+                    ListId { folder: *folder, root: root_key.root_id() },
+                    &id,
+                    d.name,
+                    Role::Trusted,
+                    1,
+                ))?;
             }
             Ok(())
         })
@@ -338,7 +345,7 @@ fn efficient_transfer() {
 
     // 6. The rename's old side is in B's trash, restorable.
     let idx_b = Index::open_readonly(&b.index_path(&folder)).unwrap();
-    let trashed = wormdrive_sync::trash::latest(&idx_b, "big", i64::MAX).unwrap();
+    let trashed = wormdrive_sync::trash::versions(&idx_b, "big", None).unwrap();
     assert_eq!(trashed.len(), files, "{trashed:?}");
 }
 

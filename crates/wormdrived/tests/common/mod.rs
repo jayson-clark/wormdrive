@@ -1,6 +1,8 @@
 //! Helpers for tests that run the real `worm` and `wormdrived` binaries.
 #![allow(dead_code)]
 
+pub mod git;
+
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -10,17 +12,27 @@ use std::time::{Duration, Instant};
 
 /// The `worm` binary next to `wormdrived`, built if it isn't there yet.
 pub fn worm_bin() -> PathBuf {
-    let daemon = PathBuf::from(env!("CARGO_BIN_EXE_wormdrived"));
-    let worm = daemon.with_file_name("worm");
-    let release = daemon.parent().is_some_and(|d| d.ends_with("release"));
-    let mut cmd = Command::new(env!("CARGO"));
-    cmd.args(["build", "-q", "-p", "worm"]);
-    if release {
-        cmd.arg("--release");
-    }
-    assert!(cmd.status().unwrap().success(), "building worm");
-    assert!(worm.exists(), "{} missing", worm.display());
-    worm
+    // Built once per test program: not by several tests at a time, while others run it.
+    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let build = || {
+        let daemon = PathBuf::from(env!("CARGO_BIN_EXE_wormdrived"));
+        let worm = daemon.with_file_name("worm");
+        // cargo puts it in place anew each time: many runs side by side (torture, with
+        // other seeds) share the one that's there.
+        if std::env::var_os("WD_PREBUILT").is_some() {
+            return worm;
+        }
+        let release = daemon.parent().is_some_and(|d| d.ends_with("release"));
+        let mut cmd = Command::new(env!("CARGO"));
+        cmd.args(["build", "-q", "-p", "worm"]);
+        if release {
+            cmd.arg("--release");
+        }
+        assert!(cmd.status().unwrap().success(), "building worm");
+        assert!(worm.exists(), "{} missing", worm.display());
+        worm
+    };
+    BUILT.get_or_init(build).clone()
 }
 
 pub struct Dev {
@@ -67,8 +79,9 @@ impl Dev {
         let out = self.cmd(&worm_bin()).args(args).output().unwrap();
         if !out.status.success() {
             eprintln!(
-                "{}: worm {args:?} failed:\n{}{}",
+                "{}: worm {args:?} failed ({}):\n{}{}",
                 self.name,
+                out.status,
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
@@ -82,14 +95,27 @@ impl Dev {
 
     /// Start the daemon with extra arguments. Each start appends to the log.
     pub fn start_with(&mut self, args: &[&str]) {
+        self.start_limited(args, None);
+    }
+
+    /// The same, with limits on open files: what it starts with, and what it may raise
+    /// that to.
+    pub fn start_limited(&mut self, args: &[&str], files: Option<(u64, u64)>) {
         let log = OpenOptions::new().create(true).append(true).open(self.home.join("daemon.log")).unwrap();
-        let child = self
-            .cmd(Path::new(env!("CARGO_BIN_EXE_wormdrived")))
-            .args(args)
-            .stdout(Stdio::from(log.try_clone().unwrap()))
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap();
+        let mut cmd = self.cmd(Path::new(env!("CARGO_BIN_EXE_wormdrived")));
+        if let Some((soft, hard)) = files {
+            use std::os::unix::process::CommandExt;
+            let l = libc::rlimit { rlim_cur: soft, rlim_max: hard };
+            // SAFETY: setrlimit is async-signal-safe and only reads `l`.
+            unsafe {
+                cmd.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NOFILE, &l) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                })
+            };
+        }
+        let child =
+            cmd.args(args).stdout(Stdio::from(log.try_clone().unwrap())).stderr(Stdio::from(log)).spawn().unwrap();
         self.daemon = Some(child);
     }
 

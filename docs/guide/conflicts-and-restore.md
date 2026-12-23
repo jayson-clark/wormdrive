@@ -21,9 +21,15 @@ Whatever sync replaces or deletes goes to the trash on that device for 30 days:
 
 ```sh
 worm restore notes.md --list          # what's there
-worm restore notes.md                 # the newest version
+worm restore notes.md                 # bring back the version before this one
 worm restore notes.md --at 2h         # as it was two hours ago
-worm restore src --to /tmp/old        # a whole directory, somewhere else
+worm restore notes.md --to /tmp/old   # put it somewhere else
+worm restore src                      # what's missing from a directory
+worm restore src --at 2h              # the whole directory as it was two hours ago
 ```
+
+If the file is still there, it goes to the trash and the old version takes its place, on your other devices too. Run the same command again to undo it. With `--at` on a directory, files that are newer than that time stay. If the trash doesn't have what was there then, the file is left alone.
+
+Files inside `.git` are never replaced this way: use git, or `--to`.
 
 Your own edits and deletions on a device aren't in that device's trash, only the changes that came from others. If you delete a file here by mistake, look on another device.

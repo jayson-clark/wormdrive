@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use serde::{Deserialize, Serialize};
 use wormdrive_chunk::{ChunkId, ContentHash};
 
-use crate::{DeviceId, DeviceKeys, FileKind, FolderId, Identity, ShortId, VersionVector};
+use crate::{DeviceId, DeviceKeys, FileKind, FolderId, Identity, ListId, ShortId, VersionVector};
 
 /// One change to one path: its new content and metadata, or its deletion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +38,9 @@ pub struct Record {
     /// depend on. A `.git` batch is applied only once the receiver holds all of that
     /// too (docs/internals/git.md, "Applying changes").
     pub batch_end: Option<crate::wire::Frontier>,
+    /// The devices whose logs `batch_end` names. A receiver may never have heard of one
+    /// that was removed, and must know not to wait for its log.
+    pub batch_logs: Vec<(ShortId, DeviceId)>,
 }
 
 impl Record {
@@ -141,7 +144,7 @@ impl Envelope {
 /// entry is its creator adding itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberEntry {
-    pub folder: FolderId,
+    pub list: ListId,
     pub device: DeviceId,
     /// The device's post-quantum keys: how everyone in the folder learns them.
     pub keys: DeviceKeys,
@@ -172,13 +175,27 @@ impl MemberEntry {
 /// author and mtime (UTC) plus a short fingerprint of its content, so every device
 /// that resolves the same conflict writes the same copy, and two different losing
 /// contents never share a copy path (which would lose one of them). The extension
-/// is broken on purpose, so build tools and globs like `*.rs` skip it.
+/// is broken on purpose, so build tools and globs like `*.rs` skip it. A name that would
+/// get too long is cut.
 pub fn conflict_copy_path(path: &str, device_name: &str, loser: &Record) -> String {
     let name: String =
         device_name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
-    let name = if name.is_empty() { "device".to_string() } else { name };
-    format!("{path}.conflict-{name}-{}-{}", utc_minute(loser.mtime_ns), fingerprint(loser))
+    let name = if name.is_empty() { "device" } else { &name[..name.len().min(MAX_DEVICE)] };
+    let end = format!(".conflict-{name}-{}-{}", utc_minute(loser.mtime_ns), fingerprint(loser));
+    let file = path.rsplit('/').next().unwrap_or(path);
+    if file.len() + end.len() <= MAX_NAME {
+        return format!("{path}{end}");
+    }
+    // Two long names that start the same mustn't share a copy.
+    let which = format!("~{}", crate::ids::hex(&blake3::hash(path.as_bytes()).as_bytes()[..3]));
+    let keep = file.floor_char_boundary(MAX_NAME - end.len() - which.len());
+    format!("{}{}{which}{end}", &path[..path.len() - file.len()], &file[..keep])
 }
+
+/// Longest file name in bytes (ext4, btrfs, XFS; APFS takes at least that).
+const MAX_NAME: usize = 255;
+/// Longest part of a device's name in a conflict copy's.
+const MAX_DEVICE: usize = 40;
 
 /// Short, for the content of a record that lost a conflict.
 pub fn fingerprint(r: &Record) -> String {
@@ -241,6 +258,14 @@ mod tests {
         other.content_hash = r.content_hash;
         other.exec = !r.exec;
         assert_ne!(conflict_copy_path("src/main.rs", "laptop", &other), p);
+        // Names the filesystem would refuse are cut, each to one of its own.
+        let long = |end: &str| format!("d/{}{end}", "é".repeat(120));
+        let (a, b) =
+            (conflict_copy_path(&long("a.txt"), "laptop", &r), conflict_copy_path(&long("b.txt"), "laptop", &r));
+        for p in [&a, &b, &conflict_copy_path("x", &"n".repeat(300), &r)] {
+            assert!(p.rsplit('/').next().unwrap().len() <= 255 && is_conflict_copy(p), "{p}");
+        }
+        assert!(a != b && a.starts_with("d/éé"));
         r.mtime_ns = 0;
         assert!(conflict_copy_path("a", "my mac", &r).starts_with("a.conflict-my-mac-19700101-0000-"));
     }
@@ -260,6 +285,7 @@ mod tests {
             committed_ns: 6,
             batch: Some(9),
             batch_end: Some([(ShortId(1), 4)].into_iter().collect()),
+            batch_logs: vec![(ShortId(1), DeviceId([3; 32]))],
         }
     }
 
@@ -275,7 +301,7 @@ mod tests {
 /// replica, up to that seq) is still accepted, since it may keep the old keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Removal {
-    pub folder: FolderId,
+    pub list: ListId,
     pub device: DeviceId,
     pub by: DeviceId,
     pub at_ns: i64,
@@ -298,11 +324,15 @@ impl Removal {
 /// ML-KEM-1024 to its KEM key, then XChaCha20-Poly1305. Signed by `by`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyGrant {
-    pub folder: FolderId,
+    pub list: ListId,
     pub epoch: u32,
     pub to: DeviceId,
     pub by: DeviceId,
     pub at_ns: i64,
+    /// The key's fingerprint: which one it is of those an epoch may have.
+    pub key: [u8; 32],
+    /// Who had been removed when the key was made. It wasn't given to them.
+    pub without: Vec<DeviceId>,
     pub ephemeral: [u8; 32],
     /// ML-KEM-1024 ciphertext.
     pub kem: Vec<u8>,

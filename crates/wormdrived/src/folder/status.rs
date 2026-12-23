@@ -27,16 +27,6 @@ pub(super) fn rescued(idx: &Index) -> Vec<String> {
     lines.map(String::from).collect()
 }
 
-pub(super) fn change_label(k: ChangeKind) -> &'static str {
-    match k {
-        ChangeKind::Added => "added",
-        ChangeKind::Modified => "modified",
-        ChangeKind::MetaOnly => "metadata",
-        ChangeKind::Deleted => "deleted",
-        ChangeKind::NewlyIgnored => "ignored",
-    }
-}
-
 pub(super) fn apply_label(job: &Job) -> &'static str {
     match job.target.kind {
         FileKind::Tombstone => "deleted",
@@ -83,12 +73,7 @@ impl FolderActor {
         let lat = ms(done.saturating_duration_since(batch.first_event));
         if r.changes.len() <= 3 || self.verbose {
             for ch in &r.changes {
-                self.log.line(&format!(
-                    "{}: → {:<9} {}  (event → commit {lat})",
-                    self.label,
-                    change_label(ch.kind),
-                    ch.path
-                ));
+                self.log.line(&format!("{}: → {:<9} {}  (event → commit {lat})", self.label, ch.kind.label(), ch.path));
             }
         } else {
             self.log.line(&format!(
@@ -169,6 +154,16 @@ impl FolderActor {
         s.conflicts = idx.conflict_copies().unwrap_or_default();
         s.collisions = idx.collisions().unwrap_or_default();
         s.problems = self.problems.list();
+        let still = |(p, _): &(String, String)| idx.pending_for(p).is_ok_and(|w| !w.is_empty());
+        s.problems.extend(self.unwatched.clone());
+        s.problems.extend(
+            self.applier
+                .waiting()
+                .into_iter()
+                .filter(still)
+                .take(100)
+                .map(|(p, why)| format!("{p}: can't write it: {why}")),
+        );
         s.rescued = rescued(idx);
         if std::mem::take(&mut self.git.refs_changed) {
             s.diverged = wormdrive_sync::gitapply::kept_refs(idx, &self.ctx.root)

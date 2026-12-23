@@ -47,11 +47,14 @@ app="${WORMDRIVE_APPS:-/Applications}/Wormdrive.app"
 
 # What to install, into $tmp: built here in a checkout, otherwise downloaded.
 fetch() {
-    if [ -f "$0" ] && [ -f "$(dirname "$0")/build.sh" ]; then
-        say "Building…"
-        "$(dirname "$0")/build.sh" "$tmp"
-        return
-    fi
+    # (Through a pipe, $0 is `sh`, and what lies around in this directory isn't ours.)
+    case "$0" in install.sh | */install.sh)
+        if [ -f "$0" ] && [ -f "$(dirname "$0")/build.sh" ]; then
+            say "Building…"
+            "$(dirname "$0")/build.sh" "$tmp"
+            return
+        fi ;;
+    esac
     case "$(uname -m)" in
         arm64 | aarch64) arch=aarch64 ;;
         x86_64 | amd64) arch=x86_64 ;;
@@ -67,6 +70,16 @@ fetch() {
     curl -fsSL "$from/wormdrive-$os-$arch.tar.gz" -o "$tmp/wormdrive.tar.gz" || die "couldn't download $from/wormdrive-$os-$arch.tar.gz"
     tar -xzf "$tmp/wormdrive.tar.gz" -C "$tmp"
 }
+
+# Do the programs in directory $1 run here? Asked before anything is replaced.
+try() {
+    if ! "$1/worm" --help >/dev/null 2>&1 || ! "$1/wormdrived" --help >/dev/null 2>&1; then
+        die "the new version doesn't run on this system. Nothing was changed."
+    fi
+}
+
+# Is the daemon of the `worm` at $1 running?
+running() { "$1" status --json 2>/dev/null | grep -q '"running":true'; }
 
 quit_app() {
     # By path: a copy somewhere else isn't ours to stop.
@@ -103,8 +116,26 @@ main() {
     if ! $mac; then
         mkdir -p "$bin"
         [ ! -e "$bin/worm" ] || ours "$bin/worm" || die "$bin/worm is something else. Set WORMDRIVE_BIN to another directory."
-        install -m 755 "$tmp/worm" "$tmp/wormdrived" "$bin/"
-        "$bin/worm" restart || say "It isn't running in the background yet; see above."
+        try "$tmp"
+        was=false
+        for p in worm wormdrived; do
+            install -m 755 "$tmp/$p" "$bin/$p.new"
+            rm -f "$bin/$p.old"
+        done
+        if [ -e "$bin/worm" ]; then
+            if running "$bin/worm"; then was=true; fi
+            for p in worm wormdrived; do ln "$bin/$p" "$bin/$p.old" 2>/dev/null || cp -p "$bin/$p" "$bin/$p.old"; done
+        fi
+        for p in worm wormdrived; do mv -f "$bin/$p.new" "$bin/$p"; done
+        if ! "$bin/worm" restart; then
+            if $was; then
+                for p in worm wormdrived; do mv -f "$bin/$p.old" "$bin/$p"; done
+                "$bin/worm" restart || true
+                die "the new version didn't start, so the one from before is back."
+            fi
+            say "It isn't running in the background yet; see above."
+        fi
+        rm -f "$bin/worm.old" "$bin/wormdrived.old"
         say "Installed in $bin. Next: worm folder create <dir>, or worm join <code>."
         path_hint
         exit 0
@@ -114,10 +145,23 @@ main() {
     # An update that was cut off between the two moves below.
     [ -e "$app" ] || [ ! -e "$app.old" ] || mv "$app.old" "$app"
     rm -rf "$app.new" "$app.old"
+    try "$tmp/Wormdrive.app/Contents/MacOS"
     ditto "$tmp/Wormdrive.app" "$app.new"
+    was=false
+    if [ -e "$app" ] && running "$app/Contents/MacOS/worm"; then was=true; fi
     quit_app
     [ ! -e "$app" ] || mv "$app" "$app.old"
     mv "$app.new" "$app"
+    if ! "$app/Contents/MacOS/worm" restart; then
+        if $was; then
+            rm -rf "$app"
+            mv "$app.old" "$app"
+            "$app/Contents/MacOS/worm" restart || true
+            open "$app"
+            die "the new version didn't start, so the one from before is back."
+        fi
+        say "It isn't running in the background yet; see above."
+    fi
     rm -rf "$app.old"
     mkdir -p "$bin"
     if { [ -e "$bin/worm" ] || [ -L "$bin/worm" ]; } && ! ours "$bin/worm"; then
@@ -125,7 +169,6 @@ main() {
     else
         ln -sf "$app/Contents/MacOS/worm" "$bin/worm"
     fi
-    "$app/Contents/MacOS/worm" restart
     open "$app"
     say "Installed $app; look for the wormhole in the menu bar."
     path_hint

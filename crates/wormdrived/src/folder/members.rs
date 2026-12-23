@@ -41,10 +41,14 @@ impl FolderActor {
     }
 
     /// A device paired while another was rotating the key may have been left without the
-    /// new one. The members take turns, so usually one of them makes the grant.
+    /// new one. Or a removed device has every key there is, because another device rotated
+    /// before it heard of the removal. The members take turns, so usually one of them
+    /// makes the grant, or a new key.
     pub(super) fn grant_missing(&mut self) {
         let grants = self.folder.replica.missing_grants();
-        if grants.is_empty() {
+        // Not on our own: the others may have a new key for us.
+        let new_key = self.folder.replica.needs_new_key() && self.folder.peers().next().is_some();
+        if grants.is_empty() && !new_key {
             self.ungranted = None;
             return;
         }
@@ -55,9 +59,17 @@ impl FolderActor {
             return;
         }
         self.ungranted = None;
-        match grants.iter().map(|g| self.folder.replica.grant(g)).collect::<Result<Vec<_>, _>>() {
-            Ok(g) => match self.folder.add_grants(self.scanner.index_mut(), g.concat(), None) {
-                Ok((out, _)) => self.send(out),
+        let made = if new_key {
+            self.folder.replica.new_key()
+        } else {
+            grants.iter().map(|g| self.folder.replica.grant(g)).collect()
+        };
+        match made {
+            Ok(g) => match self.folder.add_grants(self.scanner.index_mut(), g, None) {
+                Ok((out, keys)) => {
+                    self.keys_changed(keys);
+                    self.send(out);
+                }
                 Err(e) => self.log.line(&format!("{}: granting keys failed: {e}", self.label)),
             },
             Err(e) => self.log.line(&format!("{}: granting keys failed: {e}", self.label)),
@@ -76,7 +88,8 @@ impl FolderActor {
             self.log.line(&format!("{}: saving the new folder key failed: {e}", self.label));
         }
         for epoch in epochs {
-            self.log.line(&format!("{}: got the folder key for epoch {epoch}; new changes use it", self.label));
+            let used = if epoch == k.current_epoch() { "; new changes use it" } else { "" };
+            self.log.line(&format!("{}: got the folder key for epoch {epoch}{used}", self.label));
         }
     }
 
@@ -85,6 +98,8 @@ impl FolderActor {
     pub(super) fn members_changed(&mut self) {
         let folder = self.folder.replica.folder();
         let me = self.folder.replica.me();
+        // Which key we write with can depend on who was removed.
+        *self.ctx.keys.write().expect("keys") = self.folder.replica.keys().clone();
         let m = self.folder.replica.members();
         if !m.is_trusted(&me) {
             let by = m.removed(&me).map(|r| r.by).and_then(|d| m.get(&d).map(|e| e.name.clone()));
@@ -129,5 +144,8 @@ impl FolderActor {
             }
         }
         self.book.refresh();
+        // What we have of a removed device that others refuse is ours to publish now.
+        self.publish(false);
+        self.git_housekeeping();
     }
 }

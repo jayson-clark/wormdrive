@@ -50,7 +50,13 @@ impl KeptStages {
         format!("{at_root}/{}\0{:?}{}{}", r.path, r.content_hash, r.mtime_ns, r.exec)
     }
 
-    pub(super) fn put(&mut self, r: &Record, at_root: bool, k: Kept) {
+    pub(super) fn put(&mut self, r: &Record, at_root: bool, mut k: Kept) {
+        if let Kept::Part(p) = &mut k {
+            if p.stats == TransferStats::default() && p.created.is_empty() {
+                return; // nothing to lose
+            }
+            p.st.close();
+        }
         self.0.insert(KeptStages::key(r, at_root), (Instant::now(), k));
     }
 

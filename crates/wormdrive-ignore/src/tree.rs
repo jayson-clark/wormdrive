@@ -103,6 +103,20 @@ impl IgnoreTree {
         }
     }
 
+    /// Why rules that apply to `rel`, an entry of a directory, couldn't be read, if so
+    /// ([`DirCtx::unreadable`]).
+    pub fn unreadable(&self, rel: &RelPath) -> Option<String> {
+        let parent = rel.parent()?;
+        let why = |l: Lookup| match l {
+            Lookup::Tracked { ctx: Some(ctx), .. } => ctx.unreadable().map(String::from),
+            _ => None,
+        };
+        why(self.dir(&parent))?;
+        // It may have changed since.
+        self.invalidate_subtree(&RelPath::root());
+        why(self.dir(&parent))
+    }
+
     /// Forget `rel` and everything cached below it.
     pub fn invalidate_subtree(&self, rel: &RelPath) {
         self.dirs.lock().unwrap().retain(|k, _| !k.starts_with(rel));

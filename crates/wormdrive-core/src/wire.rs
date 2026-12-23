@@ -16,8 +16,9 @@ pub const ALPN: &[u8] = b"wormdrive/1";
 /// 4 (M5): advertised addresses, blind peers (live sets, sealed chunks), removals
 /// and key rotation. 5 (M6): `Record::batch_end`, `.git` changes applied a
 /// repository at a time. 6: post-quantum keys in the membership list, hybrid
-/// signatures and key grants, `Control::Auth`. Peers must speak the same version until v1.0.
-pub const PROTOCOL: u16 = 8;
+/// signatures and key grants, `Control::Auth`. 9: `LiveSet::knows`.
+/// 10: `KeyGrant::key` and `without`, `Record::batch_logs`. Peers must speak the same version until v1.0.
+pub const PROTOCOL: u16 = 12;
 
 /// Files up to this size travel inline with the change that announces them
 /// (docs/internals/networking.md, "Small-change fast path").
@@ -90,6 +91,11 @@ pub enum FolderMsg {
         /// then, on this connection: later ones are still on their way, anything
         /// else missing from `held` was lost or refused.
         seen: u64,
+        /// Entries of the receiver's own logs that the sender has, with how their signatures
+        /// start: the last in `held` of each log, and those it got two versions of. If the
+        /// receiver has another one there, its index was rolled back
+        /// (docs/internals/sync-model.md, "A restored index").
+        yours: Vec<(ShortId, u64, [u8; 16])>,
     },
     /// Log entries: a push of new changes, or a reply to `Frontier`. Oldest first
     /// per origin. `more`: there's more to send; say [`FolderMsg::More`] to get it.
@@ -101,7 +107,7 @@ pub enum FolderMsg {
     Known([u8; 32]),
     /// Content of small files, sent just before the `Entries` that reference it, so
     /// the receiver needn't ask for it (trusted peers only).
-    Inline(Vec<(ChunkId, Vec<u8>)>),
+    Inline(#[serde(with = "chunk_list")] Vec<(ChunkId, Vec<u8>)>),
     /// The folder's membership list, or entries new to it (docs/internals/security.md, "Membership").
     /// Sent at connect, before `Frontier`, and whenever a member is added.
     Members(Vec<MemberEntry>),
@@ -122,13 +128,15 @@ pub enum FolderMsg {
 /// Part of a live set: every chunk id the sender's state still references (files,
 /// pending records, trash), sorted, split into parts that fit a frame. Signed by
 /// the sender's device key; a blind peer acts on a live set only once it has every
-/// part, and only on the newest one.
+/// part, and deletes by it only if the sender knew every entry the blind peer holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveSet {
     pub folder: FolderId,
     pub device: DeviceId,
-    /// Identifies the live set (and orders them): when it was made.
+    /// Identifies the live set: when it was made, by the sender's clock.
     pub at_ns: i64,
+    /// The log entries the sender held then. What only later ones need isn't in `ids`.
+    pub knows: Frontier,
     pub part: u32,
     pub last: bool,
     pub ids: Vec<ChunkId>,
@@ -148,6 +156,7 @@ pub enum ChunkReq {
     /// Trusted → blind: store these sealed chunks. Answered with `Stored`.
     Put {
         folder: FolderId,
+        #[serde(with = "chunk_list")]
         chunks: Vec<(ChunkId, Vec<u8>)>,
     },
 }
@@ -158,6 +167,7 @@ pub enum ChunkResp {
     /// Plaintext chunk (trusted ↔ trusted).
     Data {
         id: ChunkId,
+        #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
     },
     Missing {
@@ -166,6 +176,7 @@ pub enum ChunkResp {
     /// Sealed chunk (from a blind peer, or to one).
     Sealed {
         id: ChunkId,
+        #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
     },
     /// Reply to `Put`: how many were stored.
@@ -175,13 +186,52 @@ pub enum ChunkResp {
 }
 
 pub fn encode<T: Serialize>(msg: &T) -> Vec<u8> {
-    let body = postcard::to_stdvec(msg).expect("serializing a message can't fail");
-    let mut out = Vec::with_capacity(body.len() + 4);
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body);
+    // The length goes in front once it's known.
+    let mut out = postcard::to_extend(msg, vec![0u8; 4]).expect("serializing a message can't fail");
+    let len = (out.len() - 4) as u32;
+    out[..4].copy_from_slice(&len.to_le_bytes());
     out
+}
+
+/// Chunks with their ids, with each chunk's bytes copied as a whole. (Serde takes a `Vec<u8>`
+/// for a list of numbers.)
+mod chunk_list {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use serde_bytes::{ByteBuf, Bytes};
+    use wormdrive_chunk::ChunkId;
+
+    pub fn serialize<S: Serializer>(v: &[(ChunkId, Vec<u8>)], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(v.iter().map(|(id, b)| (id, Bytes::new(b))))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(ChunkId, Vec<u8>)>, D::Error> {
+        let v = Vec::<(ChunkId, ByteBuf)>::deserialize(d)?;
+        Ok(v.into_iter().map(|(id, b)| (id, b.into_vec())).collect())
+    }
 }
 
 pub fn decode<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, postcard::Error> {
     postcard::from_bytes(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_there_and_back() {
+        let list = vec![(ChunkId([1; 32]), vec![7; 300]), (ChunkId([2; 32]), Vec::new())];
+        let folder = FolderId([3; 16]);
+        let put = ChunkReq::Put { folder, chunks: list.clone() };
+        let data = ChunkResp::Data { id: ChunkId([1; 32]), bytes: vec![9; 70_000] };
+        let inline = FolderMsg::Inline(list);
+        let (p, d, i) = (encode(&put), encode(&data), encode(&inline));
+        for m in [&p, &d, &i] {
+            assert_eq!(u32::from_le_bytes(m[..4].try_into().unwrap()) as usize, m.len() - 4);
+        }
+        assert_eq!(decode::<ChunkReq>(&p[4..]).unwrap(), put);
+        assert_eq!(decode::<ChunkResp>(&d[4..]).unwrap(), data);
+        assert_eq!(decode::<FolderMsg>(&i[4..]).unwrap(), inline);
+        assert!(decode::<ChunkResp>(&d[4..d.len() - 1]).is_err());
+    }
 }

@@ -8,8 +8,8 @@
 //! ct, k    = ML-KEM-1024.Encaps(the recipient's KEM key K_to)
 //! wrap_key = HKDF-SHA256(x || k, salt = E || P_to || ct || K_to, info = "wormdrive/v2/key-wrap")
 //! sealed   = XChaCha20-Poly1305(wrap_key, nonce, folder key,
-//!                               aad = "wormdrive/v1/key-grant" || folder || epoch || to || by)
-//! signature = Ed25519+ML-DSA_sign(by, "wormdrive/v1/key-grant" || postcard(grant without signature))
+//!                               aad = "wormdrive/v2/key-grant" || folder || root || epoch || to || by)
+//! signature = Ed25519+ML-DSA_sign(by, "wormdrive/v2/key-grant" || postcard(grant without signature))
 //! ```
 //!
 //! The folder key stays secret unless both X25519 and ML-KEM are broken. That matters
@@ -21,14 +21,14 @@
 
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use ed25519_dalek::VerifyingKey;
-use wormdrive_core::wire::LiveSet;
-use wormdrive_core::{DeviceId, DeviceKeys, FolderId, Identity, KeyGrant};
+use wormdrive_core::wire::{LiveSet, Role};
+use wormdrive_core::{DeviceId, DeviceKeys, Identity, KeyGrant, ListId};
 use zeroize::Zeroizing;
 
 use crate::keys::{open, seal};
-use crate::{CryptoError, DeviceKey, FolderKey, pq, random, verify_hybrid};
+use crate::{CryptoError, DeviceKey, FolderKey, Made, Membership, pq, random, verify_hybrid};
 
-const GRANT_SIG: &[u8] = b"wormdrive/v1/key-grant";
+const GRANT_SIG: &[u8] = b"wormdrive/v2/key-grant";
 
 fn grant_bytes(g: &KeyGrant) -> Vec<u8> {
     let unsigned = KeyGrant { signature: Vec::new(), ..g.clone() };
@@ -37,9 +37,11 @@ fn grant_bytes(g: &KeyGrant) -> Vec<u8> {
     m
 }
 
-fn aad(folder: &FolderId, epoch: u32, to: &DeviceId, by: &DeviceId) -> Vec<u8> {
+fn aad(list: &ListId, epoch: u32, to: &DeviceId, by: &DeviceId) -> Vec<u8> {
     let mut a = GRANT_SIG.to_vec();
-    a.extend_from_slice(&folder.0);
+    a.extend_from_slice(&list.folder.0);
+    a.extend_from_slice(&list.root.device.0);
+    a.extend_from_slice(&list.root.keys);
     a.extend_from_slice(&epoch.to_be_bytes());
     a.extend_from_slice(&to.0);
     a.extend_from_slice(&by.0);
@@ -78,10 +80,28 @@ fn wrap_key(
     Ok(k)
 }
 
+/// A new folder key for the members there are now, granted to every trusted one (`by`
+/// included).
+pub fn new_key(
+    by: &DeviceKey,
+    members: &Membership,
+    epoch: u32,
+    at_ns: i64,
+) -> Result<(FolderKey, Vec<KeyGrant>), CryptoError> {
+    let mut key = FolderKey::generate();
+    key.made = Made { by: [by.id()].into(), without: members.removed_devices().copied().collect() };
+    let grants = members
+        .entries()
+        .filter(|m| m.role == Role::Trusted)
+        .map(|m| grant_key(by, members.list(), epoch, &key, &m.identity(), at_ns))
+        .collect::<Result<_, _>>()?;
+    Ok((key, grants))
+}
+
 /// `by` hands `to` the folder key of `epoch`.
 pub fn grant_key(
     by: &DeviceKey,
-    folder: FolderId,
+    list: ListId,
     epoch: u32,
     key: &FolderKey,
     to: &Identity,
@@ -95,8 +115,20 @@ pub fn grant_key(
     let (kem, kem_shared) = pq::encapsulate(&to.keys.kem)?;
     let k = wrap_key(&shared, &eph, &p_to, &kem_shared, &kem, &to.keys.kem)?;
     let to = to.device;
-    let sealed = seal(&k, key.bytes(), &aad(&folder, epoch, &to, &by.id()));
-    let mut g = KeyGrant { folder, epoch, to, by: by.id(), at_ns, ephemeral: eph, kem, sealed, signature: Vec::new() };
+    let sealed = seal(&k, key.bytes(), &aad(&list, epoch, &to, &by.id()));
+    let mut g = KeyGrant {
+        list,
+        epoch,
+        to,
+        by: by.id(),
+        at_ns,
+        key: key.fingerprint(),
+        without: key.made.without.iter().copied().collect(),
+        ephemeral: eph,
+        kem,
+        sealed,
+        signature: Vec::new(),
+    };
     g.signature = by.sign_hybrid(&grant_bytes(&g));
     Ok(g)
 }
@@ -119,8 +151,11 @@ pub fn open_grant(me: &DeviceKey, g: &KeyGrant, by: &DeviceKeys) -> Result<Folde
     let shared = MontgomeryPoint(g.ephemeral).mul_clamped(*me.x25519_secret());
     let kem_shared = me.decapsulate(&g.kem)?;
     let k = wrap_key(&shared, &g.ephemeral, &p_me, &kem_shared, &g.kem, &me.identity().keys.kem)?;
-    let plain = Zeroizing::new(open(&k, &g.sealed, &aad(&g.folder, g.epoch, &g.to, &g.by))?);
-    <[u8; 32]>::try_from(plain.as_slice()).map(FolderKey::from_bytes).map_err(|_| CryptoError::Malformed)
+    let plain = Zeroizing::new(open(&k, &g.sealed, &aad(&g.list, g.epoch, &g.to, &g.by))?);
+    let mut key =
+        <[u8; 32]>::try_from(plain.as_slice()).map(FolderKey::from_bytes).map_err(|_| CryptoError::Malformed)?;
+    key.made = Made { by: [g.by].into(), without: g.without.iter().copied().collect() };
+    if crate::ct_eq(&key.fingerprint(), &g.key) { Ok(key) } else { Err(CryptoError::Malformed) }
 }
 
 const LIVESET_SIG: &[u8] = b"wormdrive/v1/liveset";
@@ -148,8 +183,24 @@ pub fn verify_liveset(l: &LiveSet, keys: &DeviceKeys) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wormdrive_core::FolderId;
 
     const F: FolderId = FolderId([4; 16]);
+
+    fn list(root: &DeviceKey) -> ListId {
+        ListId { folder: F, root: root.root_id() }
+    }
+
+    /// A grant that says it's of another key than it is would make that one look shared.
+    #[test]
+    fn a_grant_names_its_key() {
+        let (a, b) = (DeviceKey::generate(), DeviceKey::generate());
+        let mut g = grant_key(&a, list(&a), 1, &[1; 32].into(), &b.identity(), 5).unwrap();
+        assert!(open_grant(&b, &g, &a.identity().keys).is_ok());
+        g.key = FolderKey::from_bytes([2; 32]).fingerprint();
+        g.signature = a.sign_hybrid(&grant_bytes(&g));
+        assert_eq!(open_grant(&b, &g, &a.identity().keys).unwrap_err(), CryptoError::Malformed);
+    }
 
     #[test]
     fn liveset_signatures() {
@@ -160,6 +211,7 @@ mod tests {
                 folder: F,
                 device: DeviceId([0; 32]),
                 at_ns: 5,
+                knows: Default::default(),
                 part: 0,
                 last: true,
                 ids: vec![wormdrive_chunk::ChunkId([1; 32])],
@@ -170,6 +222,9 @@ mod tests {
         let mut t = l.clone();
         t.ids.clear();
         assert!(!verify_liveset(&t, &a.identity().keys));
+        let mut t = l.clone();
+        t.knows.insert(wormdrive_core::ShortId(1), 9);
+        assert!(!verify_liveset(&t, &a.identity().keys));
         let mut t = l;
         t.at_ns += 1;
         assert!(!verify_liveset(&t, &a.identity().keys));
@@ -178,7 +233,7 @@ mod tests {
     #[test]
     fn grant_roundtrip() {
         let (a, b) = (DeviceKey::generate(), DeviceKey::generate());
-        let g = grant_key(&a, F, 3, &[7; 32].into(), &b.identity(), 1).unwrap();
+        let g = grant_key(&a, list(&a), 3, &[7; 32].into(), &b.identity(), 1).unwrap();
         assert!(verify_grant(&g, &a.identity().keys));
         assert_eq!(open_grant(&b, &g, &a.identity().keys).unwrap(), [7; 32].into());
         // Not for a: a can't open it, nor can anyone else.
@@ -191,7 +246,7 @@ mod tests {
     #[test]
     fn tampered_grants_are_rejected() {
         let (a, b, x) = (DeviceKey::generate(), DeviceKey::generate(), DeviceKey::generate());
-        let g = grant_key(&a, F, 3, &[7; 32].into(), &b.identity(), 1).unwrap();
+        let g = grant_key(&a, list(&a), 3, &[7; 32].into(), &b.identity(), 1).unwrap();
         let mut t = g.clone();
         t.epoch = 4;
         assert!(open_grant(&b, &t, &a.identity().keys).is_err(), "epoch");
@@ -218,7 +273,7 @@ mod tests {
         assert!(open_grant(&b, &t, &a.identity().keys).is_err(), "signature");
         // x's own grant of x's own key verifies, but names x: the caller refuses
         // grants from non-members.
-        let own = grant_key(&x, F, 3, &[9; 32].into(), &b.identity(), 1).unwrap();
+        let own = grant_key(&x, list(&a), 3, &[9; 32].into(), &b.identity(), 1).unwrap();
         assert_eq!(own.by, x.id());
         // A low-order ephemeral key.
         let mut t = g.clone();

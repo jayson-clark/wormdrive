@@ -35,13 +35,14 @@ All backends emit one internal event type: `{ path, kind: Created | Modified | R
 ### Overflow and lost events
 
 - inotify `IN_Q_OVERFLOW`, FSEvents `MustScanSubDirs`/`UserDropped`/`KernelDropped`, or an RDCW buffer overflow → schedule a **rescan of the affected subtree** (or the whole folder if unknown).
+- Linux: directories that couldn't be watched (unreadable, or over the limit on watches) are tried again every minute, and scanned once they can be. The status says when the limit is reached. A disk mounted or unmounted in the folder has its directories watched again and scanned (`/proc/self/mountinfo` tells).
 - **Periodic safety-net scan** every 60 min (configurable). Thanks to the stat-based index this is cheap: a `lstat` per tracked file and no hashing unless something changed.
 - **Startup scan:** a full stat walk against the index. A folder with 100k tracked files should finish in ~1 s on an SSD.
 
 ## Normalization
 
 - Paths are stored and sent as **relative, `/`-separated, NFC-normalized UTF-8**.
-- On macOS (APFS preserves normalization but compares insensitively; HFS+ stores NFD), the on-disk name is kept in the index so we can map NFC ⇄ on-disk exactly.
+- macOS finds a name in any form. Linux only finds the exact one: if there's nothing under the NFC name, wormdrive looks for the decomposed one, then for any name in that directory whose NFC form it is (`10 Ω` with the ohm sign).
 - **Case-insensitive filesystems** (default macOS and Windows) are detected per folder at startup by probing. If two remote paths differ only in case, the second one becomes a conflict on that device and isn't written (see [the sync model](./sync-model.md#case-collisions)).
 - Non-UTF-8 filenames (possible on Linux) aren't synced in v1. They're reported in `worm status`.
 
@@ -85,6 +86,25 @@ A file modified twice within the filesystem's timestamp resolution, with the sam
 
 mtime alone isn't enough, because it can be set: the applier sets each file's mtime to the author's, and tools like `touch -d` or `rsync -t` do the same. An edit that keeps the size and lands on the same mtime (e.g. clocks that happen to line up, or a coarse-timestamp filesystem) would look unchanged. So the index also records **ctime**, which only the kernel sets and which every write, chmod or rename moves, and a stat match requires it too (as git does by default). The cost: a chmod or an xattr change makes the next scan re-hash the file. The simulation found this case before it was added.
 
+### What counts as deleted
+
+A path is deleted only if looking for it says that nothing is there. Any other error (no permission, a disk that's failing) leaves the index as it is; the path is reported and looked at again later.
+
+### A root that isn't the folder
+
+An unmounted disk leaves its mount point behind, usually an empty directory. Scanned, it says that every file was deleted. So the index remembers which directory the root was: its inode, and when it was made (not the device number, which can change each time a disk is connected).
+
+- Before a scan's changes are committed, and every 2 s, the root has to be that directory. If not, nothing is committed or written, and the daemon starts over.
+- When a folder is opened and its root is another directory, most of the files in the index (up to 200 are looked for) have to be there, as in a restored backup. Even in the same directory, at least one has to be: a disk that was formatted again can have a root with the same inode, and not every filesystem says when that was made. If they aren't there, the folder isn't synced. It's looked at again every 15 s, and `worm allow <folder>` takes it as it is.
+
+Some network mounts give the root another inode number again and again. After three such changes within an hour, with the files there each time, the number doesn't count any more: at least one known file has to be there, and nothing is written unless the root is on the same device.
+
+### A disk mounted inside the folder
+
+Scans remember the directories where another disk is mounted. If one of those is only an empty mount point later, what was in it isn't deleted: it's reported as a path that can't be read, and nothing is written there. Everything goes on once the disk is back. Deleting the empty directory says that the files are meant to go. A directory with something else in it is an ordinary one again.
+
+This goes by the device number, so a second mount of the same disk isn't noticed.
+
 ## The local index
 
 SQLite, one database per folder, WAL mode, `synchronous=NORMAL`.
@@ -93,18 +113,20 @@ SQLite, one database per folder, WAL mode, `synchronous=NORMAL`.
 -- Current view of every known path (local and remote state, folded)
 CREATE TABLE files (
   path         TEXT PRIMARY KEY,   -- normalized relative path
-  disk_name    BLOB,               -- exact on-disk bytes, if different from path
   kind         INTEGER,            -- file / dir / symlink / tombstone
   size         INTEGER,
   mtime_ns     INTEGER,
   inode        INTEGER,
   mode         INTEGER,            -- only exec bit is synced
   content_hash BLOB,
+  symlink_target BLOB,
   version      BLOB,               -- version vector (postcard)
   origin_dev   INTEGER,            -- short id of the device that authored the winning record
   origin_seq   INTEGER,
-  local_state  INTEGER,            -- in_sync / local_newer / pending_apply / ignored / conflict
-  racy         INTEGER
+  local_state  INTEGER,            -- in_sync / local_newer / ignored
+  racy         INTEGER,            -- changed so recently that its mtime can't tell
+  ctime_ns     INTEGER,
+  author       INTEGER             -- short id of the device that made this version
 );
 
 -- Chunk layout of files we have on disk, so we can serve chunks and dedupe
@@ -122,9 +144,13 @@ CREATE TABLE log (
   origin_dev INTEGER,
   seq        INTEGER,
   envelope   BLOB,                 -- signed + encrypted record, exactly as received
+  record     BLOB,                 -- the same, decrypted
+  dropped    INTEGER,              -- when its payload was compacted away
   PRIMARY KEY (origin_dev, seq)
 );
 ```
+
+Changes that still have to be applied are in a table of their own (`pending`), and so are frontiers, members, grants, trash and git state: see `wormdrive-index/src/lib.rs`.
 
 **The working tree is the chunk store** on trusted devices. We don't keep a second copy of file content. To serve chunk `X` to a peer, look up `(path, offset, len)`, read it, and **re-verify its hash** before sending (the file may have changed since). On a mismatch, mark the path dirty and try another location or peer.
 

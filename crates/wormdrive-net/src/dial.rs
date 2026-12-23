@@ -124,7 +124,7 @@ pub(super) async fn dial_loop(net: Net, id: DeviceId) {
                         Err(_) => "timed out".into(),
                         Ok(Ok(_)) => unreachable!(),
                     };
-                    eprintln!("wormdrive-net: dialing {} failed: {why}", peer.name);
+                    wormdrive_core::report(&format!("wormdrive-net: dialing {} failed: {why}", peer.name));
                 }
                 backoff = wait(backoff, &notify).await;
             }

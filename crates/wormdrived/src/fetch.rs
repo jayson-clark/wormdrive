@@ -29,7 +29,7 @@ use tokio::sync::mpsc;
 use wormdrive_chunk::ChunkId;
 use wormdrive_core::wire::ChunkResp;
 use wormdrive_core::{DeviceId, FolderId};
-use wormdrive_net::Net;
+use wormdrive_net::{Net, NetError};
 
 use crate::SharedKeys;
 
@@ -110,6 +110,11 @@ impl Fetcher {
     /// Chunk bytes received from peers since start.
     pub fn received(&self) -> u64 {
         self.received.load(Ordering::Relaxed)
+    }
+
+    /// Is there anyone to ask?
+    pub fn has_peers(&self) -> bool {
+        !self.state.lock().expect("fetch state").peers.is_empty()
     }
 
     /// The peers that share this folder right now.
@@ -294,10 +299,10 @@ impl Fetcher {
                     // Opening checks the content against the id.
                     ChunkResp::Sealed { id, bytes } => (id, keys.open_chunk(&id, &bytes).ok()),
                     ChunkResp::Missing { id } => (id, None),
-                    ChunkResp::Stored { .. } => return,
+                    ChunkResp::Stored { .. } => return false,
                 };
                 if !ids.contains(&id) || !answered.insert(id) {
-                    return;
+                    return false;
                 }
                 let mut st = self.state.lock().expect("fetch state");
                 let ok = data.filter(|b| st.wants.get(&id).is_some_and(|w| w.len as usize == b.len()));
@@ -313,16 +318,11 @@ impl Fetcher {
                     }
                     None => requeue(&mut st, id, peer, true),
                 }
+                true
             })
             .await;
         let mut st = self.state.lock().expect("fetch state");
-        if res.is_err() {
-            for id in &ids {
-                if !answered.contains(id) {
-                    requeue(&mut st, *id, peer, false);
-                }
-            }
-        }
+        settle(&mut st, &ids, &answered, peer, &res);
         if let Some(n) = st.inflight.get_mut(&peer) {
             *n = n.saturating_sub(1);
         }
@@ -347,5 +347,51 @@ fn requeue(st: &mut State, id: ChunkId, peer: DeviceId, missing: bool) {
         w.inflight = false;
         let prio = w.prio;
         st.queue.push(Reverse((prio, id)));
+    }
+}
+
+/// A request ended: what it didn't answer goes to another peer. One that breaks the protocol
+/// isn't asked for these again.
+fn settle(st: &mut State, ids: &[ChunkId], answered: &HashSet<ChunkId>, peer: DeviceId, res: &Result<(), NetError>) {
+    let broken = matches!(res, Ok(()) | Err(NetError::Protocol(_)));
+    for id in ids.iter().filter(|id| !answered.contains(id)) {
+        requeue(st, *id, peer, broken);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chunk that a peer was asked for and didn't answer is asked for again, however the
+    /// request ended.
+    #[test]
+    fn nothing_stays_in_flight() {
+        let peer = DeviceId([1; 32]);
+        let ids = [ChunkId([1; 32]), ChunkId([2; 32])];
+        let ends = [
+            (Ok(()), true),
+            (Err(NetError::Protocol("a reply that wasn't asked for".into())), true),
+            (Err(NetError::Timeout), false),
+        ];
+        for (res, not_again) in ends {
+            let mut st = State::default();
+            let prio = Prio { size: 1, seq: 1 };
+            let want = || Want {
+                len: 1,
+                prio,
+                prefer: None,
+                waiters: Vec::new(),
+                tried: HashSet::new(),
+                errors: HashMap::new(),
+                inflight: true,
+            };
+            st.wants.insert(ids[1], want()); // the first one was delivered
+            settle(&mut st, &ids, &[ids[0]].into(), peer, &res);
+            let w = &st.wants[&ids[1]];
+            assert!(!w.inflight, "{res:?}");
+            assert_eq!(w.tried.contains(&peer), not_again, "{res:?}");
+            assert_eq!(st.queue.into_vec(), [Reverse((prio, ids[1]))]);
+        }
     }
 }

@@ -36,7 +36,9 @@ impl Replica {
         }
         let Some((_, SyncState { origin: Some(by), .. })) = idx.get_synced(&r.path)? else { return Ok(false) };
         let Some(newer) = idx.log_record(by.0, by.1)?.filter(|n| n.path == r.path) else { return Ok(false) };
+        // Others may never get the newer one, if its device was removed.
         Ok(by != key
+            && self.log.accepts(by)
             && r.version.compare(&newer.version) == Causal::Before
             && (newer.committed_ns < recent_ns || self.everyone(|f| f.get(&by.0).is_some_and(|s| *s >= by.1)))
             && !idx.pending_for(&r.path)?.contains(&key))

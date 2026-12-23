@@ -28,7 +28,7 @@ mod trash;
 pub use blind::SealedLoc;
 pub use trash::{Held, TrashEntry};
 
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 10;
 
 /// See [`Index::log_page`].
 const LOG_PAGE_BYTES: usize = 4 << 20;
@@ -319,9 +319,26 @@ pub struct Index {
     failing: std::cell::Cell<u32>,
 }
 
+/// The replica id of this index's own log.
+pub const REPLICA_META: &str = "replica_id";
+/// Which file the index is ([`wormdrive_core::disk::file_id`]). A restored backup or a copy is
+/// another one: this device may have written entries since that aren't in it, so its log ends
+/// there and it starts a new one.
+const FILE_META: &str = "index_file";
+
 impl Index {
     pub fn open(path: &Path) -> Result<Index> {
-        Self::init(Connection::open(path)?)
+        let idx = Self::init(Connection::open(path)?)?;
+        // Where the file can't be told apart, peers still notice.
+        if let Ok(id) = wormdrive_core::disk::file_id(path)
+            && idx.meta(FILE_META)?.as_deref() != Some(&id[..])
+        {
+            idx.conn.execute_batch("BEGIN IMMEDIATE")?;
+            let res = idx.set_meta(REPLICA_META, &[]).and_then(|_| idx.set_meta(FILE_META, &id));
+            idx.conn.execute_batch(if res.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+            res?;
+        }
+        Ok(idx)
     }
 
     /// A second, read-only connection to the same database (e.g. for serving chunks
@@ -355,6 +372,8 @@ impl Index {
     fn init(conn: Connection) -> Result<Index> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // On macOS, fsync alone leaves data in the drive's cache.
+        conn.pragma_update(None, "fullfsync", "ON")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let idx = Index { conn, failing: Default::default() };
@@ -368,6 +387,11 @@ impl Index {
 
     pub fn meta(&self, key: &str) -> Result<Option<Vec<u8>>> {
         Ok(self.conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn clear_meta(&self, key: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM meta WHERE key = ?1", [key])?;
+        Ok(())
     }
 
     pub fn set_meta(&self, key: &str, value: &[u8]) -> Result<()> {
@@ -500,13 +524,46 @@ impl Index {
         Ok(self.log_record(o, seq)?.filter(|r| r.path == path))
     }
 
-    /// Rows changed locally and not yet published, in path order.
-    pub fn local_newer(&self) -> Result<Vec<(FileRow, SyncState)>> {
-        let sql = format!("SELECT {FILE_COLUMNS}, {SYNC_COLUMNS} FROM files WHERE local_state = 1 ORDER BY path");
+    /// Rows changed locally and not yet published, in path order, without those at or below
+    /// `held`: that can be a hundred thousand, which aren't looked at.
+    pub fn local_newer(&self, held: &[String]) -> Result<Vec<(FileRow, SyncState)>> {
+        let sql = format!(
+            "SELECT {FILE_COLUMNS}, {SYNC_COLUMNS} FROM files \
+             WHERE local_state = 1 AND path >= ?1 AND path < ?2 ORDER BY path"
+        );
         let mut stmt = self.conn.prepare_cached(&sql)?;
-        Ok(stmt
-            .query_map([], |r| Ok((read_row(r)?, read_sync(r, FILE_COLUMN_COUNT)?)))?
-            .collect::<rusqlite::Result<_>>()?)
+        // What's below `d` is all from `d/` to `d0` ('0' comes after '/').
+        let mut below: Vec<(String, String)> = held.iter().map(|d| (format!("{d}/"), format!("{d}0"))).collect();
+        below.sort();
+        below.push((char::MAX.to_string(), String::new()));
+        let (mut rows, mut from) = (Vec::new(), String::new());
+        for (start, end) in below {
+            if start < from {
+                continue; // in the one before
+            }
+            for r in stmt.query_map([&from, &start], |r| Ok((read_row(r)?, read_sync(r, FILE_COLUMN_COUNT)?)))? {
+                rows.push(r?);
+            }
+            from = end;
+        }
+        rows.retain(|(r, _): &(FileRow, SyncState)| !held.contains(&r.path));
+        Ok(rows)
+    }
+
+    /// Directories in the folder where another disk is mounted, as far as scans have seen.
+    pub fn mounts(&self) -> Result<Vec<String>> {
+        let known = self.meta("mounts")?.unwrap_or_default();
+        Ok(String::from_utf8_lossy(&known).split('\0').filter(|m| !m.is_empty()).map(str::to_string).collect())
+    }
+
+    pub fn set_mounts(&self, dirs: &[String]) -> Result<()> {
+        self.set_meta("mounts", dirs.join("\0").as_bytes())
+    }
+
+    /// The mounted disk that `path` is on, if it isn't connected now.
+    pub fn away(&self, root: &std::path::Path, path: &str) -> Result<Option<String>> {
+        let on = |m: &String| path.strip_prefix(m.as_str()).is_some_and(|r| r.starts_with('/'));
+        Ok(self.mounts()?.into_iter().find(|m| on(m) && wormdrive_core::disk::unmounted(&root.join(m))))
     }
 
     /// Every row strictly below `dir` with its sync state (tombstones too).
@@ -521,6 +578,35 @@ impl Index {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// [`Index::synced_under`], but only what's deleted.
+    pub fn deleted_under(&self, dir: &str) -> Result<Vec<(FileRow, SyncState)>> {
+        let sql = format!(
+            "SELECT {FILE_COLUMNS}, {SYNC_COLUMNS} FROM files \
+             WHERE kind = 3 AND path >= ?1 || '/' AND path < ?1 || '0' ORDER BY path"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        Ok(stmt
+            .query_map([dir], |r| Ok((read_row(r)?, read_sync(r, FILE_COLUMN_COUNT)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// [`Index::synced_under`], without what's below `skip`, a directory right in `dir`.
+    pub fn synced_under_except(&self, dir: &str, skip: &str) -> Result<Vec<(FileRow, SyncState)>> {
+        let sql =
+            format!("SELECT {FILE_COLUMNS}, {SYNC_COLUMNS} FROM files WHERE path >= ?1 AND path < ?2 ORDER BY path");
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let mut rows = Vec::new();
+        // ('0' comes right after '/'.)
+        for (from, to) in [(format!("{dir}/"), format!("{dir}/{skip}/")), (format!("{dir}/{skip}0"), format!("{dir}0"))]
+        {
+            let part = stmt.query_map([from, to], |r| Ok((read_row(r)?, read_sync(r, FILE_COLUMN_COUNT)?)))?;
+            for row in part {
+                rows.push(row?);
+            }
+        }
+        Ok(rows)
+    }
+
     /// [`Index::local_newer`], for the rows strictly below `dir`.
     pub fn local_newer_under(&self, dir: &str) -> Result<Vec<(FileRow, SyncState)>> {
         let sql = format!(
@@ -531,6 +617,22 @@ impl Index {
         Ok(stmt
             .query_map([dir], |r| Ok((read_row(r)?, read_sync(r, FILE_COLUMN_COUNT)?)))?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Paths in sync with an entry of `replica`'s log, and that entry's seq.
+    pub fn synced_from(&self, replica: ShortId) -> Result<Vec<(String, u64)>> {
+        let sql = "SELECT path, origin_seq FROM files WHERE origin_dev = ?1 AND local_state = 0";
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let rows = stmt.query_map([replica.0 as i64], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Paths whose version came from log `replica`, past entry `after`, changed here since or
+    /// not.
+    pub fn from_log_after(&self, replica: ShortId, after: u64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached("SELECT path FROM files WHERE origin_dev = ?1 AND origin_seq > ?2")?;
+        let rows = stmt.query_map(params![replica.0 as i64, after as i64], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn has_local_newer_under(&self, dir: &str) -> Result<bool> {
@@ -569,6 +671,20 @@ impl Index {
 
     pub fn has_local_newer(&self) -> Result<bool> {
         Ok(self.conn.prepare_cached("SELECT 1 FROM files WHERE local_state = 1 LIMIT 1")?.exists([])?)
+    }
+
+    /// Up to `n` paths that are tracked and not deleted: the first ones, which is quick.
+    pub fn some_live(&self, n: usize) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT path FROM files WHERE kind != 3 AND local_state != 3 LIMIT ?1")?;
+        Ok(stmt.query_map([n as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Up to `n` paths that are tracked and not deleted, from anywhere in the folder.
+    pub fn sample_live(&self, n: usize) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM files WHERE kind != 3 AND local_state != 3 ORDER BY random() LIMIT ?1")?;
+        Ok(stmt.query_map([n as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Is any path strictly below `dir` tracked and not deleted?
@@ -628,7 +744,25 @@ impl Index {
     /// (through [`Tx::w`]). Rolled back unless committed.
     pub fn tx(&mut self) -> Result<Tx<'_>> {
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        Ok(Tx { idx: self, done: false })
+        Ok(Tx { idx: self, done: false, durable: false })
+    }
+
+    /// [`Index::tx`], on the disk once it's committed, along with everything before it. An
+    /// ordinary one can be undone by a power cut (`synchronous=NORMAL`). For what others
+    /// rely on from then on, such as the numbers of our log entries.
+    pub fn durable_tx(&mut self) -> Result<Tx<'_>> {
+        self.conn.pragma_update(None, "synchronous", "FULL")?;
+        let tx = Tx { idx: self, done: false, durable: true };
+        tx.idx.conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(tx)
+    }
+
+    /// A copy in memory (for tests).
+    #[doc(hidden)]
+    pub fn copy(&self) -> Result<Index> {
+        let mut conn = Connection::open_in_memory()?;
+        rusqlite::backup::Backup::new(&self.conn, &mut conn)?.step(-1)?;
+        Self::init(conn)
     }
 }
 
@@ -647,9 +781,15 @@ fn fail(failing: &std::cell::Cell<u32>) -> Result<()> {
 pub struct Tx<'a> {
     idx: &'a Index,
     done: bool,
+    durable: bool,
 }
 
 impl Tx<'_> {
+    /// Is it from [`Index::durable_tx`]?
+    pub fn is_durable(&self) -> bool {
+        self.durable
+    }
+
     pub fn w(&self) -> Writer<'_> {
         Writer { tx: &self.idx.conn }
     }
@@ -673,6 +813,9 @@ impl Drop for Tx<'_> {
     fn drop(&mut self) {
         if !self.done {
             let _ = self.idx.conn.execute_batch("ROLLBACK");
+        }
+        if self.durable {
+            let _ = self.idx.conn.pragma_update(None, "synchronous", "NORMAL");
         }
     }
 }
@@ -792,12 +935,6 @@ impl Writer<'_> {
         self.tx.prepare_cached("DELETE FROM files WHERE path = ?1 AND kind = 3")?.execute([path])?;
         Ok(())
     }
-
-    /// Clear just the racy flag.
-    pub fn set_racy(&mut self, path: &str, racy: bool) -> Result<()> {
-        self.tx.prepare_cached("UPDATE files SET racy = ?2 WHERE path = ?1")?.execute(params![path, racy as i64])?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -819,6 +956,37 @@ mod tests {
             local_state: LocalState::LocalNewer,
             racy: true,
         }
+    }
+
+    #[test]
+    fn unpublished_rows_without_the_held_ones() {
+        let mut idx = Index::open_in_memory().unwrap();
+        let all = ["a", "a-b", "a/x", "a/x/y", "a/z", "a0", "b/c", "b/c/d", "b/ca", "z"];
+        idx.write(|w| all.iter().try_for_each(|p| w.upsert_file(&row(p)))).unwrap();
+        let left = |held: &[&str]| -> Vec<String> {
+            let held: Vec<String> = held.iter().map(|h| h.to_string()).collect();
+            idx.local_newer(&held).unwrap().into_iter().map(|(r, _)| r.path).collect()
+        };
+        assert_eq!(left(&[]), all);
+        assert_eq!(left(&["b/c", "a", "a/x"]), ["a-b", "a0", "b/ca", "z"]);
+        assert_eq!(left(&["z", "a/x"]), ["a", "a-b", "a/z", "a0", "b/c", "b/c/d", "b/ca"]);
+    }
+
+    #[test]
+    fn rows_below_except_one_directory() {
+        let mut idx = Index::open_in_memory().unwrap();
+        let paths =
+            ["r/.git", "r/.git/HEAD", "r/.git/index", "r/.git/objects", "r/.git/objects-x", "r/.git/objects/ab/c"];
+        let more = ["r/.git/objects/pack", "r/.git/objects0", "r/.git/refs/heads/main", "r/.git0", "r/.gitignore"];
+        idx.write(|w| paths.iter().chain(&more).try_for_each(|p| w.upsert_file(&row(p)))).unwrap();
+        let mut got: Vec<String> =
+            idx.synced_under_except("r/.git", "objects").unwrap().into_iter().map(|(r, _)| r.path).collect();
+        got.sort();
+        let mut all: Vec<String> = idx.synced_under("r/.git").unwrap().into_iter().map(|(r, _)| r.path).collect();
+        // (`objects` itself is either.)
+        all.retain(|p| !p.starts_with("r/.git/objects/"));
+        assert_eq!(got, all);
+        assert!(got.contains(&"r/.git/objects0".to_string()) && got.contains(&"r/.git/refs/heads/main".to_string()));
     }
 
     #[test]
@@ -877,7 +1045,7 @@ mod tests {
             w.set_chunks("a", &[ChunkRef { id: ChunkId([3; 32]), offset: 0, len: 3 }])
         })
         .unwrap();
-        assert_eq!(idx.live_chunks().unwrap(), vec![ChunkId([3; 32])]);
+        assert_eq!(idx.live_chunks().unwrap().1, vec![ChunkId([3; 32])]);
         let dev = DeviceId([1; 32]);
         idx.write(|w| {
             w.liveset_part_put(5, &dev, 1, true, &[ChunkId([2; 32])])?;
@@ -892,12 +1060,16 @@ mod tests {
             w.sealed_put(&ChunkId([1; 32]), &loc)?;
             w.sealed_put(&ChunkId([9; 32]), &SealedLoc { offset: 10, ..loc })?;
             w.pack_put(1, 20)?;
-            w.liveset_replace(5, &[ChunkId([1; 32]), ChunkId([2; 32])])
+            w.liveset_replace(5, &[ChunkId([1; 32]), ChunkId([2; 32])])?;
+            w.liveset_parts_remove(&dev, Some(5))
         })
         .unwrap();
+        assert_eq!(idx.liveset_parts(5, &dev).unwrap().len(), 2);
+        idx.write(|w| w.liveset_parts_remove(&dev, None)).unwrap();
         assert!(idx.liveset_parts(5, &dev).unwrap().is_empty());
         assert_eq!(idx.liveset_at().unwrap(), Some(5));
         assert_eq!(idx.liveset_missing().unwrap(), vec![ChunkId([2; 32])]);
+        assert_eq!(idx.sealed_missing(&[ChunkId([9; 32]), ChunkId([4; 32])]).unwrap(), vec![ChunkId([4; 32])]);
         let garbage = idx.sealed_garbage(1).unwrap();
         assert_eq!(garbage.len(), 1);
         assert_eq!(garbage[0].0, ChunkId([9; 32]));
@@ -916,6 +1088,40 @@ mod tests {
             assert!(matches!(r, Err(Error::SchemaVersion { found: 6 })));
         }
         assert!(!old.table_exists(None, "files").unwrap());
+    }
+
+    /// A restored backup (or any copy) is another file: this index may be older than what
+    /// went out under its replica id.
+    #[test]
+    fn a_copied_index_has_no_replica_id() {
+        let t = tempfile::tempdir().unwrap();
+        let (p, copy) = (t.path().join("index.db"), t.path().join("copy.db"));
+        let id = |p: &Path| Index::open(p).unwrap().meta(REPLICA_META).unwrap().unwrap_or_default();
+        Index::open(&p).unwrap().set_meta(REPLICA_META, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(id(&p), [1, 2, 3, 4]);
+        std::fs::copy(&p, &copy).unwrap();
+        assert!(id(&copy).is_empty());
+        // Put back in place of the first one, too.
+        std::fs::remove_file(&p).unwrap();
+        std::fs::rename(&copy, &p).unwrap();
+        Index::open(&p).unwrap().set_meta(REPLICA_META, &[5; 4]).unwrap();
+        assert_eq!(id(&p), [5; 4]);
+    }
+
+    /// The numbers of our entries have to be on the disk before the entries go out.
+    #[test]
+    fn durable_transactions_sync() {
+        let t = tempfile::tempdir().unwrap();
+        let mut idx = Index::open(&t.path().join("index.db")).unwrap();
+        let level = |i: &Index| i.conn.pragma_query_value(None, "synchronous", |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(level(&idx), 1, "NORMAL");
+        let tx = idx.durable_tx().unwrap();
+        assert_eq!(level(&tx), 2, "FULL");
+        tx.commit().unwrap();
+        assert_eq!(level(&idx), 1);
+        drop(idx.durable_tx().unwrap());
+        assert_eq!(level(&idx), 1, "rolled back");
+        assert_eq!(idx.conn.pragma_query_value(None, "fullfsync", |r| r.get::<_, i64>(0)).unwrap(), 1);
     }
 
     #[test]
