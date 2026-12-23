@@ -14,9 +14,9 @@ use std::sync::Arc;
 use wormdrive_chunk::ChunkRef;
 use wormdrive_core::wire::Frontier;
 use wormdrive_core::{
-    Causal, Envelope, FileKind, KeyGrant, Record, RootId, ShortId, VersionVector, conflict_copy_path, now_ns,
+    Causal, DeviceId, Envelope, FileKind, KeyGrant, Record, RootId, ShortId, VersionVector, conflict_copy_path, now_ns,
 };
-use wormdrive_crypto::{CryptoError, DeviceKey, FolderKeys};
+use wormdrive_crypto::{CryptoError, DeviceKey, FolderKeys, Made};
 use wormdrive_index::{FileRow, Index, LocalState, SyncState, Tx};
 
 use crate::Error;
@@ -127,6 +127,11 @@ pub struct Replica {
     /// Our replica id: the key of our log and of our counter in version vectors.
     my_short: ShortId,
     next_batch: u64,
+    /// Is the key we write with out of reach of every removed device?
+    shut_out: bool,
+    /// We may hold changes of a removed device that the others refuse
+    /// ([`Replica::take_over`]).
+    take_over_due: bool,
 }
 
 const REPLICA_META: &str = "replica_id";
@@ -160,6 +165,8 @@ impl Log for Replica {
             }
             // Sealed with a key we haven't been granted yet.
             Err(CryptoError::UnknownEpoch(_)) => Err(Refused::Unknown),
+            // Its epoch may have another one. (The signature was fine.)
+            Err(CryptoError::Decrypt) if env.epoch > 0 => Err(Refused::Unknown),
             _ => Err(Refused::Invalid),
         };
         let (new, mut stats) = self.log.receive_with(idx, envs, open, |tx, env, r| {
@@ -180,6 +187,11 @@ impl Log for Replica {
         self.log.keep_grants(idx, &fresh)?;
         let keys = self.open_grants();
         Ok((fresh, keys))
+    }
+
+    fn members_changed(&mut self) {
+        self.choose_key();
+        self.take_over_due = true;
     }
 }
 
@@ -212,45 +224,98 @@ impl Replica {
             w.name_device(&me, name)
         })?;
         let log = SyncLog::open(idx, crypto.keys.folder(), crypto.root, me)?;
-        let mut r = Replica { log, keys: crypto.keys, signer: crypto.signer, my_short, next_batch: now_ns() as u64 };
+        let mut r = Replica {
+            log,
+            keys: crypto.keys,
+            signer: crypto.signer,
+            my_short,
+            next_batch: now_ns() as u64,
+            shut_out: false,
+            take_over_due: true,
+        };
         // A key granted to us may not have reached the keystore (a crash, a full disk).
         r.open_grants();
         Ok(r)
     }
 
-    /// Use every key granted to us that we don't have yet. Returns those.
+    /// Use every key granted to us that we don't have yet. Returns their epochs.
     fn open_grants(&mut self) -> NewKeys {
         let mut new = Vec::new();
-        for g in self.log.grants().iter().filter(|g| g.to == self.log.me()) {
-            if let Some(by) = self.log.members().get(&g.by)
+        for g in self.log.grants().iter().filter(|g| g.to == self.log.me() && g.epoch > 0) {
+            if !self.keys.has(g.epoch, &g.key)
+                && let Some(by) = self.log.members().get(&g.by)
                 && let Ok(k) = wormdrive_crypto::open_grant(&self.signer, g, &by.keys)
-                && !self.keys.has_key(g.epoch, &k)
             {
                 self.keys = Arc::new(self.keys.with_key(g.epoch, k));
                 new.push(g.epoch);
             }
         }
+        self.choose_key();
         new
     }
 
-    /// `(epoch, member)` for keys made in a rotation that no one granted to a trusted
-    /// member.
-    pub fn missing_grants(&self) -> Vec<(u32, wormdrive_core::DeviceId)> {
-        let epochs: std::collections::BTreeSet<u32> =
-            self.keys.export().into_iter().map(|(e, _)| e).filter(|e| *e > 0).collect();
-        let me = self.log.me();
-        let trusted =
-            || self.log.members().entries().filter(|m| m.role == wormdrive_core::wire::Role::Trusted && m.device != me);
-        let has = |e, d| self.log.grants().iter().any(|g| g.epoch == e && g.to == d);
-        epochs.iter().flat_map(|e| trusted().map(|m| (*e, m.device))).filter(|(e, d)| !has(*e, *d)).collect()
+    /// Write with the newest key that no removed device has. If there's none, with the newest
+    /// one that we can hand on, so that the others can read it.
+    fn choose_key(&mut self) {
+        let mut keys = FolderKeys::clone(&self.keys);
+        let m = self.log.members();
+        self.shut_out = keys.write_with(|k| {
+            let made = self.log.key_made(k);
+            self.can_hand_on(&made) && m.shuts_out(&made)
+        });
+        if !self.shut_out {
+            keys.write_with(|k| self.can_hand_on(&self.log.key_made(k)));
+        }
+        if keys.writer() != self.keys.writer() {
+            self.keys = Arc::new(keys);
+        }
     }
 
-    /// Our grants of an epoch's keys to a member.
-    pub fn grant(&self, (epoch, to): &(u32, wormdrive_core::DeviceId)) -> Result<Vec<KeyGrant>, CryptoError> {
+    /// Do we know everyone a key was made to shut out as removed? If not (our index was lost,
+    /// or the key came first), one may still look like a member to us.
+    fn can_hand_on(&self, made: &Made) -> bool {
+        made.without.iter().all(|d| self.log.members().removed(d).is_some())
+    }
+
+    /// Does a removed device have every key we do? Two devices that each removed another
+    /// at the same time gave their new keys to the one the other removed. Then someone
+    /// has to make a new one ([`Replica::new_key`]).
+    pub fn needs_new_key(&self) -> bool {
+        !self.shut_out && self.log.members().is_trusted(&self.log.me())
+    }
+
+    /// A new key, for the members there are now: grants to add.
+    pub fn new_key(&self) -> Result<Vec<KeyGrant>, CryptoError> {
+        let epoch = self.keys.next_epoch();
+        Ok(wormdrive_crypto::new_key(&self.signer, self.log.members(), epoch, now_ns())?.1)
+    }
+
+    /// Keys made in a rotation that a trusted member doesn't have, as far as we know:
+    /// `(epoch, fingerprint)` and the member.
+    pub fn missing_grants(&self) -> Vec<((u32, [u8; 32]), DeviceId)> {
+        let (me, m) = (self.log.me(), self.log.members());
+        let mut out = Vec::new();
+        for (epoch, k) in self.keys.export().into_iter().filter(|(e, _)| *e > 0) {
+            let key = k.fingerprint();
+            if !self.can_hand_on(&self.log.key_made(&k)) {
+                continue;
+            }
+            let have: HashSet<DeviceId> =
+                self.log.valid_grants().filter(|g| g.key == key).flat_map(|g| [g.to, g.by]).collect();
+            let trusted = m.entries().filter(|m| m.role == wormdrive_core::wire::Role::Trusted).map(|m| m.device);
+            out.extend(trusted.filter(|d| *d != me && !have.contains(d)).map(|d| ((epoch, key), d)));
+        }
+        out
+    }
+
+    /// Our grant of a key to a member.
+    pub fn grant(&self, ((epoch, key), to): &((u32, [u8; 32]), DeviceId)) -> Result<KeyGrant, CryptoError> {
         let to = self.log.members().get(to).ok_or(CryptoError::Malformed)?.identity();
-        let keys = self.keys.export().into_iter().filter(|(e, _)| e == epoch);
-        keys.map(|(_, k)| wormdrive_crypto::grant_key(&self.signer, self.log.folder(), *epoch, &k, &to, now_ns()))
-            .collect()
+        let all = self.keys.export();
+        let k = all.into_iter().find(|(e, k)| e == epoch && k.fingerprint() == *key).ok_or(CryptoError::NoKey)?;
+        let mut k = k.1;
+        k.made = self.log.key_made(&k);
+        wormdrive_crypto::grant_key(&self.signer, self.log.folder(), *epoch, &k, &to, now_ns())
     }
 
     pub fn keys(&self) -> &Arc<FolderKeys> {
@@ -260,6 +325,7 @@ impl Replica {
     /// Use these keys from now on (a rotation made by `worm device remove`).
     pub fn set_keys(&mut self, keys: Arc<FolderKeys>) {
         self.keys = keys;
+        self.choose_key();
     }
 
     pub fn short(&self) -> ShortId {
@@ -280,12 +346,34 @@ impl Replica {
         burst: bool,
         hold: &dyn Fn(&str) -> bool,
     ) -> Result<Published, Error> {
+        self.take_over(idx)?;
         let mut rows = idx.local_newer()?;
         // `.git` changes are published by [`Replica::author_git`], once the
         // repository is quiet.
         rows.retain(|(r, _)| !hold(&r.path) && !wormdrive_git::is_git_path(&r.path));
         let batch = burst.then(|| self.now_batch());
         self.author_rows(idx, rows, batch, None)
+    }
+
+    /// Of a removed device's log, only what its remover held is accepted from now on. If we
+    /// had more, no one else can get it any more: those changes become ours, to publish
+    /// again. Otherwise the devices would stay different.
+    fn take_over(&mut self, idx: &mut Index) -> Result<(), Error> {
+        if !self.take_over_due {
+            return Ok(());
+        }
+        let mut paths = Vec::new();
+        for (replica, device, _) in idx.devices()? {
+            if replica != self.my_short && !self.log.members().is_trusted(&device) {
+                let from = idx.synced_from(replica)?;
+                paths.extend(from.into_iter().filter(|(_, seq)| !self.log.accepts((replica, *seq))).map(|(p, _)| p));
+            }
+        }
+        if !paths.is_empty() {
+            idx.write(|w| paths.iter().try_for_each(|p| w.set_local_state(p, LocalState::LocalNewer)))?;
+        }
+        self.take_over_due = false;
+        Ok(())
     }
 
     /// Publish the local changes inside one repository's `.git` directory (a folder
@@ -334,7 +422,9 @@ impl Replica {
         if batch.is_some()
             && let Some(last) = records.last_mut()
         {
-            last.batch_end = Some(deps.unwrap_or_default());
+            let deps = deps.unwrap_or_default();
+            last.batch_logs = self.logs_of(&deps);
+            last.batch_end = Some(deps);
         }
         let mut frontier = self.frontier().clone();
         let tx = idx.tx()?;
@@ -399,6 +489,7 @@ impl Replica {
                 }
             }
         }
+        self.take_over_due |= merges.iter().any(|(_, s)| s.origin.is_some_and(|k| !self.log.accepts(k)));
         settle(idx, drop, merges, ignored)?;
         Ok(jobs)
     }
@@ -510,9 +601,15 @@ impl Replica {
         }
 
         if set.iter().all(|r| r.same_content(&winner)) {
-            // Not a conflict: everyone agrees on the content.
+            // Not a conflict: everyone agrees on the content. It's from any one of them, but
+            // of a log that the others can still get, if there is one ([`Replica::take_over`]).
+            let mut from: Vec<LogKey> = maximal.iter().map(|(k, _)| *k).collect();
+            if cur_in_set {
+                from.splice(0..0, sync.origin);
+            }
+            let from = from.iter().find(|k| self.log.accepts(**k)).or(from.first()).copied();
             if cur.same_content(&winner) && !(base.is_absent() && winner.kind != FileKind::Tombstone) {
-                let s = SyncState { version: merged, author: Some(winner.author), origin: sync.origin };
+                let s = SyncState { version: merged, author: Some(winner.author), origin: from };
                 return Ok(Plan::Merge(s));
             }
             let mut target = winner;
@@ -523,7 +620,7 @@ impl Replica {
                 write: true,
                 publish: false,
                 copies: Vec::new(),
-                from: None,
+                from,
                 target,
                 losers: Vec::new(),
                 optional: false,
@@ -683,6 +780,7 @@ impl Replica {
         for o in outcomes {
             match o {
                 Outcome::Done { job, written } => {
+                    self.take_over_due |= job.from.is_some_and(|k| !self.log.accepts(k));
                     let by_path: BTreeMap<&str, &Written> = written.iter().map(|w| (w.row.path.as_str(), w)).collect();
                     // The path itself.
                     if let Some(w) = by_path.get(job.path.as_str()) {
@@ -759,15 +857,21 @@ impl Replica {
         self.next_batch
     }
 
+    fn logs_of(&self, f: &Frontier) -> Vec<(ShortId, DeviceId)> {
+        f.keys().filter_map(|r| Some((*r, self.device_of(*r)?))).collect()
+    }
+
     /// A record we publish on our own (a conflict resolution): no batch, unless
     /// it's inside `.git`, where it's a batch of one that depends on everything we
     /// hold (it may point at objects we got from anyone).
     fn stamp_batch(&mut self, frontier: &Frontier, r: &mut Record) {
         if wormdrive_git::is_git_path(&r.path) {
             r.batch = Some(self.now_batch());
+            r.batch_logs = self.logs_of(frontier);
             r.batch_end = Some(frontier.clone());
         } else {
             r.batch = None;
+            r.batch_logs = Vec::new();
             r.batch_end = None;
         }
     }
@@ -913,6 +1017,7 @@ pub fn record_of(row: &FileRow, sync: &SyncState, chunks: Vec<ChunkRef>, me: Sho
         committed_ns: 0,
         batch: None,
         batch_end: None,
+        batch_logs: Vec::new(),
     }
 }
 
@@ -931,5 +1036,6 @@ fn absent(path: &str, sync: &SyncState) -> Record {
         committed_ns: 0,
         batch: None,
         batch_end: None,
+        batch_logs: Vec::new(),
     }
 }

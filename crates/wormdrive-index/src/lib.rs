@@ -28,7 +28,7 @@ mod trash;
 pub use blind::SealedLoc;
 pub use trash::{Held, TrashEntry};
 
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 /// See [`Index::log_page`].
 const LOG_PAGE_BYTES: usize = 4 << 20;
@@ -531,6 +531,14 @@ impl Index {
         Ok(stmt
             .query_map([dir], |r| Ok((read_row(r)?, read_sync(r, FILE_COLUMN_COUNT)?)))?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Paths in sync with an entry of `replica`'s log, and that entry's seq.
+    pub fn synced_from(&self, replica: ShortId) -> Result<Vec<(String, u64)>> {
+        let sql = "SELECT path, origin_seq FROM files WHERE origin_dev = ?1 AND local_state = 0";
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let rows = stmt.query_map([replica.0 as i64], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn has_local_newer_under(&self, dir: &str) -> Result<bool> {

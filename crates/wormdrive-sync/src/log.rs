@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rayon::prelude::*;
 use wormdrive_core::wire::{Frontier, Role};
 use wormdrive_core::{DeviceId, Envelope, FolderId, KeyGrant, MemberEntry, Removal, RootId, ShortId};
-use wormdrive_crypto::{Membership, verify_grant};
+use wormdrive_crypto::{FolderKey, Made, Membership, verify_grant};
 use wormdrive_index::{Index, Tx};
 
 use crate::Error;
@@ -108,6 +108,28 @@ impl SyncLog {
         &self.grants
     }
 
+    /// The grants that count: by and to members. Those of a device since removed say
+    /// nothing about who has a key, because no one takes them any more.
+    pub fn valid_grants(&self) -> impl Iterator<Item = &KeyGrant> {
+        self.grants.iter().filter(|g| self.members.is_trusted(&g.by) && self.members.is_trusted(&g.to))
+    }
+
+    /// How a key was made: what came with it, and what its grants say.
+    pub(crate) fn key_made(&self, key: &FolderKey) -> Made {
+        let mut made = key.made.clone();
+        let id = key.fingerprint();
+        for g in self.valid_grants().filter(|g| g.key == id) {
+            made.without.extend(&g.without);
+            made.by.insert(g.by);
+        }
+        made
+    }
+
+    /// May entry `seq` of a log be accepted, going by whose log it is?
+    pub(crate) fn accepts(&self, (replica, seq): LogKey) -> bool {
+        self.device_of(replica).is_none_or(|d| self.members.accepts_entry(&d, replica, seq))
+    }
+
     pub fn frontier(&self) -> &Frontier {
         &self.frontier
     }
@@ -134,7 +156,7 @@ impl SyncLog {
         let m = &self.members;
         let sigs: BTreeSet<&[u8]> = (m.all().map(|e| &e.signature[..]))
             .chain(m.all_removals().map(|r| &r.signature[..]))
-            .chain(self.grants.iter().map(|g| &g.signature[..]))
+            .chain(self.valid_grants().map(|g| &g.signature[..]))
             .collect();
         *blake3::hash(&sigs.into_iter().flatten().copied().collect::<Vec<u8>>()).as_bytes()
     }
@@ -175,11 +197,13 @@ impl SyncLog {
     }
 
     /// Those of `grants` not known yet, for this folder, correctly signed by a
-    /// trusted member.
+    /// trusted member. None for the first key: chunk ids depend on it, and whoever joins
+    /// gets it when pairing.
     pub(crate) fn fresh_grants(&self, grants: Vec<KeyGrant>) -> Vec<KeyGrant> {
         let mut fresh: Vec<KeyGrant> = Vec::new();
         for g in grants {
             if g.folder == self.folder
+                && g.epoch > 0
                 && !self.grants.iter().chain(&fresh).any(|k| k.signature == g.signature)
                 && self.members.role(&g.to) == Some(Role::Trusted)
                 && self.members.is_trusted(&g.by)

@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use wormdrive_chunk::{ChunkKey, ChunkRef, digest_bytes};
 use wormdrive_core::wire::{FolderMsg, Role};
-use wormdrive_core::{DeviceId, FileKind, FolderId, MemberEntry, Record, ShortId};
-use wormdrive_crypto::{DeviceKey, FolderKeys, sign_member};
+use wormdrive_core::{DeviceId, FileKind, FolderId, KeyGrant, MemberEntry, Record, ShortId};
+use wormdrive_crypto::{DeviceKey, FolderKeys, sign_member, sign_removal};
 use wormdrive_index::{FileRow, Index, LocalState};
 
 use crate::replica::{Crypto, GitPlan, Job, Outcome, Replica, Written};
@@ -127,11 +127,22 @@ pub struct SimConfig {
     pub git: bool,
     /// Writing to the index sometimes fails (a full disk).
     pub failures: bool,
+    /// Devices are removed from the folder, also at the same time, and the key changes
+    /// each time. A removed one goes on until those it meets have heard.
+    pub removals: bool,
 }
 
 impl Default for SimConfig {
     fn default() -> Self {
-        SimConfig { devices: 3, steps: 600, big_files: false, resets: false, git: false, failures: false }
+        SimConfig {
+            devices: 3,
+            steps: 600,
+            big_files: false,
+            resets: false,
+            git: false,
+            failures: false,
+            removals: false,
+        }
     }
 }
 
@@ -151,6 +162,9 @@ pub struct SimStats {
     pub forgotten: u64,
     /// Paths left waiting for content a reset destroyed.
     pub lost_paths: u64,
+    /// Devices removed, and keys made because a removed device had all there were.
+    pub removed: u64,
+    pub new_keys: u64,
 }
 
 pub struct Sim {
@@ -163,6 +177,8 @@ pub struct Sim {
     trace: VecDeque<String>,
     pub stats: SimStats,
     cfg: SimConfig,
+    /// Removed devices.
+    gone: BTreeSet<usize>,
     /// Writes may fail now.
     failing: bool,
     /// Trace every event touching this path (`WD_SIM_PATH`).
@@ -235,6 +251,7 @@ impl Sim {
             links,
             trace: VecDeque::new(),
             stats: SimStats::default(),
+            gone: BTreeSet::new(),
             failing: cfg.failures,
             cfg,
             watch,
@@ -288,6 +305,14 @@ impl Sim {
     fn step(&mut self) -> Result<(), String> {
         let n = self.devs.len();
         let d = self.rng.below(n);
+        if self.cfg.removals {
+            if self.gone.len() + 2 < n && self.rng.chance(1) {
+                self.remove(d)?;
+            }
+            if self.rng.chance(2) {
+                self.tend_keys(d)?;
+            }
+        }
         match self.rng.below(100) {
             0..=24 => self.edit(d),
             25..=37 => self.scan(d)?,
@@ -329,10 +354,88 @@ impl Sim {
         Ok(())
     }
 
+    // ---- removals ----
+
+    /// `d` removes another device, like `worm device remove`. (Not device 0, which added
+    /// all the others.)
+    fn remove(&mut self, d: usize) -> Result<(), String> {
+        let t = 1 + self.rng.below(self.devs.len() - 1);
+        if t == d || self.gone.contains(&d) || self.gone.contains(&t) {
+            return Ok(());
+        }
+        let target = self.devs[t].id;
+        let dev = &mut self.devs[d];
+        let held = dev.idx.frontier().map_err(|e| e.to_string())?;
+        let logs = dev.idx.devices().map_err(|e| e.to_string())?.into_iter().filter(|(_, id, _)| *id == target);
+        let keep: Vec<(ShortId, u64)> = logs.filter_map(|(s, _, _)| held.get(&s).map(|q| (s, *q))).collect();
+        let note = format!("d{d} removes d{t}, keeping {keep:?}");
+        let r = sign_removal(&dev.signer, FolderId([7; 16]), target, keep, 1);
+        let out = match dev.folder.add_removals(&mut dev.idx, vec![r], None) {
+            Ok((out, _)) => out,
+            Err(_) if self.failing => return Ok(()),
+            Err(e) => return Err(format!("removing d{t}: {e}")),
+        };
+        self.note(note);
+        self.gone.insert(t);
+        self.stats.removed += 1;
+        self.enqueue(d, out);
+        let grants = self.devs[d].folder.replica.new_key().map_err(|e| e.to_string())?;
+        self.grant(d, grants)?;
+        self.drop_strangers(d);
+        Ok(())
+    }
+
+    fn grant(&mut self, d: usize, grants: Vec<KeyGrant>) -> Result<(), String> {
+        let dev = &mut self.devs[d];
+        match dev.folder.add_grants(&mut dev.idx, grants, None) {
+            Ok((out, _)) => self.enqueue(d, out),
+            Err(_) if self.failing => {}
+            Err(e) => return Err(format!("granting keys on d{d}: {e}")),
+        }
+        Ok(())
+    }
+
+    /// Like the daemon's `grant_missing`. Returns whether there was something to do.
+    fn tend_keys(&mut self, d: usize) -> Result<bool, String> {
+        let r = &self.devs[d].folder.replica;
+        let grants = if r.needs_new_key() {
+            self.stats.new_keys += 1;
+            r.new_key()
+        } else {
+            r.missing_grants().iter().map(|g| r.grant(g)).collect()
+        };
+        let grants = grants.map_err(|e| e.to_string())?;
+        let any = !grants.is_empty();
+        if any {
+            self.note(format!("d{d} makes {} grants", grants.len()));
+            self.grant(d, grants)?;
+        }
+        Ok(any)
+    }
+
+    /// Do `a` and `b` both know each other as members (and themselves)?
+    fn both_members(&self, a: usize, b: usize) -> bool {
+        let (ia, ib) = (self.devs[a].id, self.devs[b].id);
+        [a, b].iter().all(|d| {
+            let m = self.devs[*d].folder.replica.members();
+            m.is_trusted(&ia) && m.is_trusted(&ib)
+        })
+    }
+
+    /// Hang up on devices that `d` now knows were removed.
+    fn drop_strangers(&mut self, d: usize) {
+        for other in 0..self.devs.len() {
+            let k = (d.min(other), d.max(other));
+            if self.links.get(&k).is_some_and(|l| l.up) && !self.both_members(d, other) {
+                self.link_down(k.0, k.1);
+            }
+        }
+    }
+
     // ---- network ----
 
     fn link_up(&mut self, a: usize, b: usize) {
-        if self.links[&(a, b)].up {
+        if self.links[&(a, b)].up || self.cfg.removals && !self.both_members(a, b) {
             return;
         }
         self.note(format!("link {a}-{b} up"));
@@ -357,12 +460,15 @@ impl Sim {
         let fresh = ShortId(self.rng.next() as u32);
         let dev = &mut self.devs[d];
         let mut idx = Index::open_in_memory().expect("in-memory index");
-        let crypto =
-            Crypto { keys: self.keys.clone(), signer: dev.signer.clone(), root: self.members[0].identity().root_id() };
+        // The keys aren't in the index.
+        let keys = dev.folder.replica.keys().clone();
+        let crypto = Crypto { keys, signer: dev.signer.clone(), root: self.members[0].identity().root_id() };
         let mut replica = Replica::open_seeded(&mut idx, crypto, &dev.name, fresh).expect("replica");
-        // The membership list is in the folder's config (pairing), not just the
-        // index: a reset device still has it.
+        // The membership list was in the index, so the device had to pair again: that gives
+        // it the members and removals along with the keys.
+        let removals: Vec<_> = dev.folder.replica.members().all_removals().cloned().collect();
         replica.add_members(&mut idx, self.members.clone()).expect("members");
+        replica.add_removals(&mut idx, removals).expect("removals");
         dev.idx = idx;
         dev.folder = Folder::new(replica);
         dev.inflight.clear();
@@ -409,6 +515,9 @@ impl Sim {
         let msg = self.links.get_mut(&(a, b)).expect("link").q[dir].pop_front().expect("non-empty");
         let (from, to) = if dir == 0 { (a, b) } else { (b, a) };
         self.deliver(from, to, msg)?;
+        if self.cfg.removals {
+            self.drop_strangers(to);
+        }
         Ok(true)
     }
 
@@ -1079,13 +1188,25 @@ impl Sim {
             }
             let quiet = self.links.values().all(|l| l.q[0].is_empty() && l.q[1].is_empty());
             if !progress && quiet {
+                // One at a time, as the daemons take turns.
+                let mut tended = false;
+                self.note_gone();
+                for d in (0..self.devs.len()).filter(|d| !self.gone.contains(d)).collect::<Vec<_>>() {
+                    tended = self.cfg.removals && self.tend_keys(d)?;
+                    if tended {
+                        break;
+                    }
+                }
+                if tended {
+                    continue;
+                }
                 if resynced {
                     return self.check();
                 }
                 // The periodic consistency check: it must repair whatever failed.
                 resynced = true;
                 for d in 0..self.devs.len() {
-                    let out = self.devs[d].folder.resync();
+                    let out = self.devs[d].folder.compare();
                     self.enqueue(d, out);
                 }
             }
@@ -1093,12 +1214,32 @@ impl Sim {
         Err(format!("didn't settle after 200 rounds\n{}", self.describe()))
     }
 
+    /// The devices that weren't removed.
+    fn here(&self) -> impl Iterator<Item = (usize, &Dev)> {
+        self.devs.iter().enumerate().filter(|(i, _)| !self.gone.contains(i))
+    }
+
+    /// Who's removed is what device 0 (which never is) thinks once all have settled: a
+    /// removal is forgotten if all who knew of it lose their index. A device that was told
+    /// that it's removed stays away all the same.
+    fn note_gone(&mut self) -> BTreeSet<usize> {
+        let m = self.devs[0].folder.replica.members();
+        let removed: BTreeSet<usize> = (0..self.devs.len()).filter(|d| !m.is_trusted(&self.devs[*d].id)).collect();
+        let away = (0..self.devs.len()).filter(|d| {
+            let dev = &self.devs[*d];
+            !dev.folder.replica.members().is_trusted(&dev.id)
+        });
+        self.gone = away.chain(removed.iter().copied()).collect();
+        removed
+    }
+
     fn check(&mut self) -> Result<(), String> {
+        let shut_out = self.note_gone();
         // Content that a reset wiped before anyone fetched it is gone for good:
         // records pointing at it stay pending (we never invent a deletion), and
         // those paths can differ. Everything else must converge.
         let mut on_disk: HashSet<wormdrive_chunk::ContentHash> = HashSet::new();
-        for dev in &self.devs {
+        for (_, dev) in self.here() {
             for n in dev.disk.values() {
                 if let NodeKind::File(data) = &n.kind {
                     on_disk.insert(digest_bytes(data, &self.key).content_hash);
@@ -1109,12 +1250,18 @@ impl Sim {
         // before anyone else held them). A `.git` record whose batch or whose
         // author's frontier needs one waits for it, and holds its repository.
         let mut best: BTreeMap<ShortId, u64> = BTreeMap::new();
-        for dev in &self.devs {
+        for (_, dev) in self.here() {
             for (o, &c) in dev.folder.replica.frontier() {
                 let e = best.entry(*o).or_default();
                 *e = (*e).max(c);
             }
         }
+        // What's missing of a removed device's log isn't waited for.
+        let removed: HashSet<ShortId> = (self.devs.iter())
+            .flat_map(|d| d.idx.devices().unwrap_or_default())
+            .filter(|(_, id, _)| self.gone.iter().any(|g| self.devs[*g].id == *id))
+            .map(|(s, _, _)| s)
+            .collect();
         let needs_lost_entry = |dev: &Dev, o: ShortId, seq: u64| -> bool {
             if best.get(&o).copied().unwrap_or(0) < seq {
                 return true;
@@ -1122,19 +1269,19 @@ impl Sim {
             let Some(first) = dev.idx.log_record(o, seq).ok().flatten() else { return true };
             let mut s = seq;
             loop {
-                let Some(r) = dev.idx.log_record(o, s).ok().flatten() else { return true };
+                let Some(r) = dev.idx.log_record(o, s).ok().flatten() else { return !removed.contains(&o) };
                 if first.batch.is_none() || r.batch != first.batch {
                     return false;
                 }
                 if let Some(deps) = &r.batch_end {
-                    return deps.iter().any(|(d, &c)| best.get(d).copied().unwrap_or(0) < c);
+                    return deps.iter().any(|(d, &c)| best.get(d).copied().unwrap_or(0) < c && !removed.contains(d));
                 }
                 s += 1;
             }
         };
         let mut lost: BTreeSet<String> = BTreeSet::new();
         let mut waiting: Vec<(usize, String)> = Vec::new();
-        for (i, dev) in self.devs.iter().enumerate() {
+        for (i, dev) in self.here() {
             let paths = dev.idx.pending_paths(None, usize::MAX).map_err(|e| e.to_string())?;
             for path in paths {
                 let mut is_lost = false;
@@ -1188,8 +1335,19 @@ impl Sim {
         let view = |dev: &Dev| -> BTreeMap<String, (NodeKind, bool)> {
             dev.disk.iter().filter(|(p, _)| !affected(p)).map(|(p, n)| (p.clone(), (n.kind.clone(), n.exec))).collect()
         };
+        // Device 0 is never removed.
         let first = view(&self.devs[0]);
-        for (i, dev) in self.devs.iter().enumerate().skip(1) {
+        let writer = self.devs[0].folder.replica.keys().writer();
+        if let Some(g) = shut_out.iter().find(|g| self.devs[**g].folder.replica.keys().has_key(writer.0, writer.1)) {
+            return Err(format!("d{g} was removed and has the key in use\n{}", self.describe()));
+        }
+        for (i, dev) in self.here().skip(1) {
+            if dev.folder.replica.keys().writer() != writer {
+                return Err(format!("d0 and d{i} write with different keys\n{}", self.describe()));
+            }
+            if dev.folder.replica.digest() != self.devs[0].folder.replica.digest() {
+                return Err(format!("d0 and d{i} have different members, removals or grants\n{}", self.describe()));
+            }
             if view(dev) != first {
                 return Err(format!("d0 and d{i} diverged\n{}", self.describe()));
             }
@@ -1237,6 +1395,14 @@ impl Sim {
             let _ = writeln!(s, "d{i} ({}, replica {:?}):", dev.name, dev.folder.replica.short());
             let _ = writeln!(s, "    frontier {:?}", dev.folder.replica.frontier());
             let _ = writeln!(s, "    log heads {:?}", dev.idx.log_heads().unwrap_or_default());
+            let name = |d: &DeviceId| self.devs.iter().find(|o| o.id == *d).map_or("?", |o| o.name.as_str());
+            let logs = dev.idx.devices().unwrap_or_default();
+            let logs: Vec<_> = logs.iter().map(|(r, d, _)| format!("{r:?} {}", name(d))).collect();
+            let _ = writeln!(s, "    logs of: {}", logs.join(", "));
+            let m = dev.folder.replica.members();
+            for r in m.removed_devices().filter_map(|d| m.removed(d)) {
+                let _ = writeln!(s, "    {} removed by {}, keeping {:?}", name(&r.device), name(&r.by), r.keep);
+            }
             for (p, n) in &dev.disk {
                 let k = match &n.kind {
                     NodeKind::File(data) => format!("file {:?}", String::from_utf8_lossy(&data[..data.len().min(12)])),

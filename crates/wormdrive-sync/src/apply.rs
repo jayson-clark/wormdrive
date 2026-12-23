@@ -948,6 +948,7 @@ mod tests {
             committed_ns: 0,
             batch: None,
             batch_end: None,
+            batch_logs: Vec::new(),
         }
     }
 

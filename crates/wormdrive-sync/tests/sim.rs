@@ -46,7 +46,8 @@ fn one_seed() {
     let resets = std::env::var("WD_SIM_RESETS").is_ok();
     let git = std::env::var("WD_SIM_GIT").is_ok();
     let failures = std::env::var("WD_SIM_FAILURES").is_ok();
-    let mut sim = Sim::new(seed, SimConfig { devices, steps, big_files, resets, git, failures });
+    let removals = std::env::var("WD_SIM_REMOVALS").is_ok();
+    let mut sim = Sim::new(seed, SimConfig { devices, steps, big_files, resets, git, failures, removals });
     let res = sim.run();
     if let Ok(path) = std::env::var("WD_SIM_PATH") {
         println!("{}", sim.explain(&path));
@@ -88,6 +89,24 @@ fn failed_writes_are_repaired() {
             SimConfig { failures: true, git: seed % 3 == 0, devices: 2 + (seed % 3) as usize, ..Default::default() };
         run(5_000_000 + seed, cfg);
     }
+}
+
+/// Devices are removed, also several at the same time: what reached one of the others
+/// reaches all of them, and no removed device has the key that's used afterwards.
+#[test]
+fn devices_can_be_removed() {
+    let (mut removed, mut new_keys) = (0, 0);
+    for seed in 0..seeds(120) {
+        let devices = 3 + (seed % 3) as usize;
+        let git = seed % 2 == 0;
+        let s = run(
+            6_000_000 + seed,
+            SimConfig { devices, git, resets: seed % 4 == 1, removals: true, ..SimConfig::default() },
+        );
+        removed += s.removed;
+        new_keys += s.new_keys;
+    }
+    assert!(removed > 0 && new_keys > 0, "{removed} removed, {new_keys} new keys");
 }
 
 #[test]

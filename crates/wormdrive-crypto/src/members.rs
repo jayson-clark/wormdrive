@@ -30,7 +30,7 @@ use wormdrive_core::wire::Role;
 use wormdrive_core::{DeviceId, DeviceKeys, FolderId, Identity, MemberEntry, Removal, RootId, ShortId};
 
 use crate::keys::verify_classical_half;
-use crate::{DeviceKey, pq, verify_hybrid};
+use crate::{DeviceKey, Made, pq, verify_hybrid};
 
 const MEMBER_SIG: &[u8] = b"wormdrive/v1/member";
 const REMOVAL_SIG: &[u8] = b"wormdrive/v1/removal";
@@ -240,13 +240,27 @@ impl Membership {
                 removed.entry(r.device).or_default().push(r.clone());
             }
         }
-        let out: HashSet<DeviceId> = removed.keys().copied().collect();
-        let roots = match removed.get(&self.root.device) {
-            None => vec![self.root.device],
-            Some(by) => self.new_roots(by, &out),
-        };
-        self.members = tree(&roots, self.known.values(), &out);
         self.removed = removed;
+        self.members = self.without(&self.removed.keys().copied().collect());
+    }
+
+    /// The members if, of the removed devices, only `out` had been.
+    fn without(&self, out: &HashSet<DeviceId>) -> BTreeMap<DeviceId, MemberEntry> {
+        let roots = match self.removed.get(&self.root.device).filter(|_| out.contains(&self.root.device)) {
+            None => vec![self.root.device],
+            Some(by) => self.new_roots(by, out),
+        };
+        tree(&roots, self.known.values(), out)
+    }
+
+    /// Is a key out of reach of every removed device? It went at most to who was a trusted
+    /// member when it was made: if a device removed since was one, it may have the key. What
+    /// only removed devices say about a key doesn't count.
+    pub fn shuts_out(&self, key: &Made) -> bool {
+        let out: HashSet<DeviceId> = key.without.iter().filter(|d| self.removed.contains_key(d)).copied().collect();
+        let then = self.without(&out);
+        let trusted = |d: &DeviceId| then.get(d).is_some_and(|m| m.role == Role::Trusted);
+        (out.is_empty() || key.by.iter().any(|d| self.is_trusted(d) && trusted(d))) && !self.removed.keys().any(trusted)
     }
 
     /// The root was removed: those who did it take its place, if they still stand

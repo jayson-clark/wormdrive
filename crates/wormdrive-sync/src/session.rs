@@ -36,6 +36,8 @@ pub trait Log: DerefMut<Target = SyncLog> {
     fn receive(&mut self, idx: &mut Index, envs: Vec<Envelope>) -> Result<(Vec<Envelope>, Received), Error>;
     /// Add key grants. Returns the new ones, and the keys among them made out to us.
     fn add_grants(&mut self, idx: &mut Index, grants: Vec<KeyGrant>) -> Result<(Vec<KeyGrant>, NewKeys), Error>;
+    /// The membership list changed.
+    fn members_changed(&mut self) {}
 }
 
 /// About how much an `Entries` message holds. (One entry can be bigger.)
@@ -125,6 +127,9 @@ impl<L: Log> Folder<L> {
         from: Option<DeviceId>,
     ) -> Result<(Outbox, Vec<MemberEntry>), Error> {
         let changed = self.replica.add_members(idx, entries)?;
+        if !changed.is_empty() {
+            self.replica.members_changed();
+        }
         let mut out = self.forward(from, || FolderMsg::Members(changed.clone()), !changed.is_empty());
         if !changed.is_empty() {
             out.extend(self.resync());
@@ -141,6 +146,9 @@ impl<L: Log> Folder<L> {
         from: Option<DeviceId>,
     ) -> Result<(Outbox, Vec<Removal>), Error> {
         let changed = self.replica.add_removals(idx, removals)?;
+        if !changed.is_empty() {
+            self.replica.members_changed();
+        }
         let out = self.forward(from, || FolderMsg::Removals(changed.clone()), !changed.is_empty());
         Ok((out, changed))
     }
@@ -173,7 +181,14 @@ impl<L: Log> Folder<L> {
         self.peers.remove(peer);
     }
 
-    /// Ask every peer for anything we're missing (periodic consistency check).
+    /// The periodic consistency check: compare what we know and hold with every peer. It
+    /// repairs whatever couldn't be stored when it came (a full disk).
+    pub fn compare(&self) -> Outbox {
+        let known = self.replica.digest();
+        self.peers.keys().map(|p| (*p, FolderMsg::Known(known))).chain(self.resync()).collect()
+    }
+
+    /// Ask every peer for entries we're missing.
     pub fn resync(&self) -> Outbox {
         self.peers.keys().map(|p| (*p, self.frontier_for(p))).collect()
     }
@@ -205,7 +220,7 @@ impl<L: Log> Folder<L> {
                 nothing_new(vec![
                     (peer, FolderMsg::Members(m.all().cloned().collect())),
                     (peer, FolderMsg::Removals(m.all_removals().cloned().collect())),
-                    (peer, FolderMsg::Keys(r.grants().to_vec())),
+                    (peer, FolderMsg::Keys(r.valid_grants().cloned().collect())),
                 ])
             }
             FolderMsg::Frontier { held, seen } => {
@@ -344,7 +359,7 @@ mod tests {
     use wormdrive_crypto::{DeviceKey, FolderKey, FolderKeys, grant_key, sign_member, sign_removal};
 
     use crate::blind::BlindLog;
-    use crate::replica::Crypto;
+    use crate::replica::{Crypto, Outcome, Written};
     use wormdrive_index::{FileRow, LocalState};
 
     const FOLDER: FolderId = FolderId([1; 16]);
@@ -384,6 +399,7 @@ mod tests {
             committed_ns: 0,
             batch: None,
             batch_end: None,
+            batch_logs: Vec::new(),
         }
     }
 
@@ -708,7 +724,7 @@ mod tests {
         let grants: Vec<_> = [dev(1), dev(2)]
             .iter()
             .map(|d| d.identity())
-            .map(|to| grant_key(&dev(1), FOLDER, 1, &k1, &to, 50).unwrap())
+            .map(|to| grant_key(&dev(1), FOLDER, 1, &without(&k1, &[3]), &to, 50).unwrap())
             .collect();
         let new_keys = keys().with_key(1, k1.clone());
         // An entry under the new key before the key: waits.
@@ -743,12 +759,238 @@ mod tests {
         let mine = grant_key(&dev(1), FOLDER, 1, &k1, &dev(1).identity(), 50).unwrap();
         a.0.add_grants(&mut a.1, vec![mine], None).unwrap();
         let all = a.0.replica.missing_grants();
-        assert!(all.contains(&(1, dev(2).id())) && !all.contains(&(1, dev(1).id())));
-        let g = all.iter().flat_map(|m| a.0.replica.grant(m).unwrap()).collect();
+        let key = (1, k1.fingerprint());
+        assert!(all.contains(&(key, dev(2).id())) && !all.contains(&(key, dev(1).id())));
+        let g = all.iter().map(|m| a.0.replica.grant(m).unwrap()).collect();
         let (out, _) = a.0.add_grants(&mut a.1, g, None).unwrap();
         assert!(a.0.replica.missing_grants().is_empty());
         exchange(&mut a, &mut b, out, Vec::new());
         assert!(b.0.replica.keys().has_key(1, &k1));
+    }
+
+    /// `f` gets a message from device 4.
+    fn hear(f: &mut (Folder, Index), m: FolderMsg) -> Received {
+        f.0.connected(dev(4).id());
+        f.0.on_msg(&mut f.1, dev(4).id(), m).unwrap().2
+    }
+
+    fn grants(by: u8, epoch: u32, k: &FolderKey, without: &[u8], to: &[u8]) -> Vec<KeyGrant> {
+        let k = self::without(k, without);
+        to.iter().map(|t| grant_key(&dev(by), FOLDER, epoch, &k, &dev(*t).identity(), 50).unwrap()).collect()
+    }
+
+    /// `k`, made to shut out these.
+    fn without(k: &FolderKey, out: &[u8]) -> FolderKey {
+        let mut k = k.clone();
+        k.made.without = out.iter().map(|d| dev(*d).id()).collect();
+        k
+    }
+
+    fn removal(by: u8, of: u8) -> Removal {
+        sign_removal(&dev(by), FOLDER, dev(of).id(), vec![], 50)
+    }
+
+    /// 1 removes 3 while 2 removes 4, so each of the new keys went to a removed device.
+    /// One of the others makes another.
+    #[test]
+    fn removals_at_the_same_time() {
+        let (ka, kb): (FolderKey, FolderKey) = ([42; 32].into(), [43; 32].into());
+        let mut f = folder(5, 5);
+        hear(&mut f, FolderMsg::Removals(vec![removal(1, 3)]));
+        hear(&mut f, FolderMsg::Keys(grants(1, 1, &ka, &[3], &[5])));
+        assert!(!f.0.replica.needs_new_key() && *f.0.replica.keys().writer().1 == ka);
+        hear(&mut f, FolderMsg::Removals(vec![removal(2, 4)]));
+        hear(&mut f, FolderMsg::Keys(grants(2, 1, &kb, &[4], &[5])));
+        assert!(f.0.replica.needs_new_key());
+        let new = f.0.replica.new_key().unwrap();
+        let to: Vec<DeviceId> = new.iter().map(|g| g.to).collect();
+        assert!(to.contains(&dev(1).id()) && !to.contains(&dev(3).id()) && !to.contains(&dev(4).id()));
+        f.0.add_grants(&mut f.1, new, None).unwrap();
+        assert!(!f.0.replica.needs_new_key());
+        let k = f.0.replica.keys().writer().1.clone();
+        assert!(k != ka && k != kb && f.0.replica.keys().writer().0 == 2);
+    }
+
+    /// A key a removed device gave out isn't written with, whatever its epoch. Not even if it
+    /// says that it had shut itself out.
+    #[test]
+    fn a_far_epoch_from_a_removed_device() {
+        let (kt, k1): (FolderKey, FolderKey) = ([66; 32].into(), [42; 32].into());
+        let mut f = folder(2, 2);
+        hear(&mut f, FolderMsg::Keys(grants(3, u32::MAX, &kt, &[], &[2])));
+        assert_eq!(f.0.replica.keys().current_epoch(), u32::MAX);
+        let liar: FolderKey = [67; 32].into();
+        hear(&mut f, FolderMsg::Keys(grants(3, u32::MAX, &liar, &[3], &[2])));
+        hear(&mut f, FolderMsg::Removals(vec![removal(1, 3)]));
+        assert!(f.0.replica.needs_new_key());
+        hear(&mut f, FolderMsg::Keys(grants(1, 1, &k1, &[3], &[2])));
+        assert!(!f.0.replica.needs_new_key() && f.0.replica.keys().current_epoch() == 1);
+        // The next one doesn't wrap around to 0.
+        hear(&mut f, FolderMsg::Removals(vec![removal(1, 5)]));
+        assert!(f.0.replica.needs_new_key());
+        let new = f.0.replica.new_key().unwrap();
+        assert_eq!(new[0].epoch, u32::MAX);
+        f.0.add_grants(&mut f.1, new, None).unwrap();
+        assert!(!f.0.replica.needs_new_key());
+        assert!(![&kt, &liar, &k1].contains(&f.0.replica.keys().writer().1));
+    }
+
+    #[test]
+    fn the_first_key_stays() {
+        let mut f = folder(2, 2);
+        let id = f.0.replica.keys().chunk_key().id(b"x");
+        for i in 0..8 {
+            assert!(hear(&mut f, FolderMsg::Keys(grants(3, 0, &[100 + i; 32].into(), &[], &[2]))).new_keys.is_empty());
+        }
+        assert_eq!(f.0.replica.keys().chunk_key().id(b"x"), id);
+        assert!(f.0.replica.grants().is_empty(), "nor kept or passed on");
+    }
+
+    /// 2 was away while 3 made a key, wasn't there to take it, and then 3 was removed.
+    /// The others see that it lacks that key.
+    #[test]
+    fn a_key_from_a_device_since_removed() {
+        let (k1, k2): (FolderKey, FolderKey) = ([42; 32].into(), [43; 32].into());
+        let all = [1, 2, 4, 5, 6, 7, 8];
+        let (mut a, mut b) = pair();
+        for m in [FolderMsg::Removals(vec![removal(3, 9)]), FolderMsg::Keys(grants(3, 1, &k1, &[9], &all))] {
+            hear(&mut a, m);
+        }
+        assert_eq!(author(&mut a, 0, 1)[0].epoch, 1);
+        a.0.add_removals(&mut a.1, vec![removal(1, 3)], None).unwrap();
+        a.0.add_grants(&mut a.1, grants(1, 2, &k2, &[3, 9], &all), None).unwrap();
+        let (oa, ob) = (a.0.connected(dev(2).id()), b.0.connected(dev(1).id()));
+        exchange(&mut a, &mut b, oa, ob);
+        assert!(b.0.replica.keys().has_key(2, &k2) && !b.0.replica.keys().has_key(1, &k1));
+        assert_eq!(a.0.replica.digest(), b.0.replica.digest(), "nothing to send again at each connect");
+        let missing = a.0.replica.missing_grants();
+        assert!(missing.contains(&((1, k1.fingerprint()), dev(2).id())));
+        let g = missing.iter().map(|m| a.0.replica.grant(m).unwrap()).collect();
+        let (out, _) = a.0.add_grants(&mut a.1, g, None).unwrap();
+        exchange(&mut a, &mut b, out, Vec::new());
+        assert_eq!(b.0.replica.frontier().get(&ShortId(1)), Some(&1), "the entry arrives");
+        assert_eq!(b.0.replica.keys().current_epoch(), 2);
+        assert!(a.0.replica.missing_grants().is_empty());
+    }
+
+    /// Two keys for one epoch: a member that got only one is given the other.
+    #[test]
+    fn half_an_epoch_is_noticed() {
+        let (ka, kb): (FolderKey, FolderKey) = ([42; 32].into(), [43; 32].into());
+        let mut a = folder(1, 1);
+        let g = [grants(1, 1, &ka, &[], &[1, 2]), grants(2, 1, &kb, &[], &[1, 3])].concat();
+        a.0.add_grants(&mut a.1, g, None).unwrap();
+        let missing = a.0.replica.missing_grants();
+        let lacks = |k: &FolderKey, d: u8| missing.contains(&((1, k.fingerprint()), dev(d).id()));
+        assert!(lacks(&ka, 3) && !lacks(&ka, 2) && lacks(&kb, 4));
+        assert!(!lacks(&kb, 2) && !lacks(&kb, 3), "2 made it");
+        // What's sealed with the one it lacks is waited for.
+        let mut b = folder(3, 3);
+        hear(&mut b, FolderMsg::Keys(grants(2, 1, &kb, &[], &[3])));
+        let e = keys().with_key(1, ka).seal_record(&dev(1), ShortId(1), 1, &rec(ShortId(1), 1));
+        let st = hear(&mut b, entries(vec![e]));
+        assert_eq!((st.unknown, st.invalid), (1, 0));
+    }
+
+    /// The new key arrives before the removal that it was made for. The removed device
+    /// still looks like a member, but isn't given it.
+    #[test]
+    fn the_new_key_isnt_handed_to_the_removed_device() {
+        let k1: FolderKey = [42; 32].into();
+        let mut f = folder(2, 2);
+        hear(&mut f, FolderMsg::Keys(grants(1, 1, &k1, &[3], &[2])));
+        assert!(f.0.replica.members().is_trusted(&dev(3).id()));
+        assert!(f.0.replica.missing_grants().is_empty());
+        hear(&mut f, FolderMsg::Removals(vec![removal(1, 3)]));
+        let missing = f.0.replica.missing_grants();
+        assert!(!missing.is_empty() && missing.iter().all(|(_, d)| *d != dev(3).id()));
+        // Nor if the one who made it was removed since.
+        let mut f = folder(2, 2);
+        hear(&mut f, FolderMsg::Keys(grants(4, 1, &k1, &[3], &[2])));
+        hear(&mut f, FolderMsg::Removals(vec![removal(1, 4)]));
+        assert!(f.0.replica.missing_grants().is_empty());
+        // Nor after our index was lost: then it isn't written with either, until we know of
+        // the removal again.
+        let mut f = folder(2, 2);
+        f.0.replica.set_keys(Arc::new(keys().with_key(1, without(&k1, &[3]))));
+        assert!(f.0.replica.missing_grants().is_empty() && f.0.replica.keys().current_epoch() == 0);
+        hear(&mut f, FolderMsg::Removals(vec![removal(1, 3)]));
+        assert!(!f.0.replica.missing_grants().is_empty() && f.0.replica.keys().current_epoch() == 1);
+    }
+
+    /// What 2 had of 3's changes beyond what 3's removal keeps becomes 2's own.
+    #[test]
+    fn changes_past_a_removal_are_taken_over() {
+        let mut f = folder(2, 2);
+        let env = |log: u32, seq: u64, path: &str| {
+            let mut r = rec(ShortId(log), seq);
+            r.path = path.into();
+            keys().seal_record(&dev(3), ShortId(log), seq, &r)
+        };
+        // Two logs of the same device (its index was lost in between) agree on `f3`.
+        let both = vec![env(30, 1, "f1"), env(30, 3, "f3"), env(31, 1, "f3")];
+        assert_eq!(hear(&mut f, entries(both)).new, 3);
+        // `f2` is another device's, changed by this one.
+        let mut r = rec(ShortId(40), 1);
+        r.path = "f2".into();
+        let first = keys().seal_record(&dev(4), ShortId(40), 1, &r);
+        r.version = [(ShortId(40), 1), (ShortId(30), 2)].into_iter().collect();
+        let second = keys().seal_record(&dev(3), ShortId(30), 2, &r);
+        assert_eq!(hear(&mut f, entries(vec![first, second])).new, 2);
+        let jobs = f.0.replica.plan(&mut f.1, &HashSet::new(), 10).unwrap();
+        assert_eq!(jobs.len(), 3);
+        let done = jobs.into_iter().map(|job| {
+            let row = FileRow {
+                path: job.path.clone(),
+                kind: job.target.kind,
+                size: job.target.size,
+                mtime_ns: job.target.mtime_ns,
+                ctime_ns: 0,
+                inode: 1,
+                mode: 0o100644,
+                content_hash: job.target.content_hash,
+                symlink_target: None,
+                local_state: LocalState::InSync,
+                racy: false,
+            };
+            Outcome::Done { job, written: vec![Written { row, chunks: Vec::new() }] }
+        });
+        let done = done.collect();
+        f.0.replica.commit(&mut f.1, done).unwrap();
+        assert!(f.0.replica.author_local(&mut f.1, false).unwrap().is_empty());
+        let r = sign_removal(&dev(1), FOLDER, dev(3).id(), vec![(ShortId(30), 1)], 50);
+        hear(&mut f, FolderMsg::Removals(vec![r]));
+        f.0.replica.compact(&mut f.1, (ShortId(0), 0), 99, i64::MAX).unwrap();
+        assert!(f.1.log_dropped(0, 99).unwrap().is_empty(), "the others only have the first `f2`");
+        let ours = f.0.replica.author_local(&mut f.1, false).unwrap();
+        assert!(ours.iter().all(|e| e.replica == ShortId(2)));
+        let paths: Vec<_> = ours.iter().map(|e| f.0.replica.keys().open_record(e).unwrap().path).collect();
+        assert_eq!(paths, ["f2", "f3"]);
+        assert!(f.0.replica.author_local(&mut f.1, false).unwrap().is_empty(), "once");
+    }
+
+    /// A repository waits for the rest of a batch, unless a removal cut it off there. And
+    /// for what its author had, unless that's from a removed device (here, one never heard
+    /// of before).
+    #[test]
+    fn a_batch_cut_short_by_a_removal() {
+        let mut f = folder(2, 2);
+        let env = |by: u8, log: u32, path: &str, batch: u64, end: Option<(u32, u8)>| {
+            let mut r = rec(ShortId(log), 1);
+            (r.path, r.batch) = (path.into(), Some(batch));
+            r.batch_end = end.map(|(l, _)| [(ShortId(l), 5)].into_iter().collect());
+            r.batch_logs = end.map(|(l, d)| (ShortId(l), dev(d).id())).into_iter().collect();
+            keys().seal_record(&dev(by), ShortId(log), 1, &r)
+        };
+        let sent = vec![env(3, 30, "a/.git/x", 7, None), env(4, 40, "b/.git/x", 8, Some((31, 3)))];
+        assert_eq!(hear(&mut f, entries(sent)).new, 2);
+        let waits = |f: &mut (Folder, Index), dir| {
+            matches!(f.0.replica.plan_git(&mut f.1, dir, None).unwrap(), crate::GitPlan::Wait(_))
+        };
+        assert!(waits(&mut f, "a/.git") && waits(&mut f, "b/.git"));
+        let r = sign_removal(&dev(1), FOLDER, dev(3).id(), vec![(ShortId(30), 1)], 50);
+        hear(&mut f, FolderMsg::Removals(vec![r]));
+        assert!(!waits(&mut f, "a/.git") && !waits(&mut f, "b/.git"));
     }
 
     /// Superseded entries lose their payload once everyone has what replaced them, a

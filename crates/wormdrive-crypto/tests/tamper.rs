@@ -86,6 +86,7 @@ fn record(path: &str, size: u64) -> Record {
         committed_ns: 6,
         batch: None,
         batch_end: None,
+        batch_logs: Vec::new(),
     }
 }
 

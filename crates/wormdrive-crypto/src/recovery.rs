@@ -4,12 +4,12 @@
 //! the kit file anywhere; neither is any use without the other.
 
 use serde::{Deserialize, Serialize};
-use wormdrive_core::{FolderId, MemberEntry, RootId};
+use wormdrive_core::{FolderId, MemberEntry, Removal, RootId};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{CryptoError, FolderKey, keys, random};
 
-const MAGIC: &str = "wormdrive recovery kit v2";
+const MAGIC: &str = "wormdrive recovery kit v3";
 const AAD: &[u8] = b"wormdrive/v1/recovery-kit";
 
 /// Argon2id cost. The phrase already has 256 bits, so this guards against a
@@ -37,8 +37,12 @@ pub struct KitFolder {
     #[zeroize(skip)]
     pub path: String,
     pub keys: Vec<(u32, FolderKey)>,
+    /// All entries and removals, as in pairing: without the removals, a removed device
+    /// would be a member again.
     #[zeroize(skip)]
     pub members: Vec<MemberEntry>,
+    #[zeroize(skip)]
+    pub removals: Vec<Removal>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +148,7 @@ mod tests {
                 path: "~/code".into(),
                 keys: vec![(0, [3; 32].into()), (1, [4; 32].into())],
                 members: Vec::new(),
+                removals: Vec::new(),
             }],
         }
     }

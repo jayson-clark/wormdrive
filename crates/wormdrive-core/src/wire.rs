@@ -16,8 +16,9 @@ pub const ALPN: &[u8] = b"wormdrive/1";
 /// 4 (M5): advertised addresses, blind peers (live sets, sealed chunks), removals
 /// and key rotation. 5 (M6): `Record::batch_end`, `.git` changes applied a
 /// repository at a time. 6: post-quantum keys in the membership list, hybrid
-/// signatures and key grants, `Control::Auth`. 9: `LiveSet::knows`. Peers must speak the same version until v1.0.
-pub const PROTOCOL: u16 = 9;
+/// signatures and key grants, `Control::Auth`. 9: `LiveSet::knows`.
+/// 10: `KeyGrant::key` and `without`, `Record::batch_logs`. Peers must speak the same version until v1.0.
+pub const PROTOCOL: u16 = 10;
 
 /// Files up to this size travel inline with the change that announces them
 /// (docs/internals/networking.md, "Small-change fast path").

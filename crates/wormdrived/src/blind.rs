@@ -106,7 +106,7 @@ impl BlindActor {
             let now = Instant::now();
             if now >= self.next_resync {
                 self.next_resync = now + RESYNC_EVERY;
-                let out = self.folder.resync();
+                let out = self.folder.compare();
                 self.send(out);
             }
         }

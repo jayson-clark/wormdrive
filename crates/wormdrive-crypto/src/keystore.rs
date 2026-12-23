@@ -7,7 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use wormdrive_core::config::{ConfigError, data_dir};
-use wormdrive_core::{FolderId, ids};
+use wormdrive_core::{DeviceId, FolderId, ids};
 use zeroize::Zeroizing;
 
 use crate::{FolderKey, random};
@@ -39,15 +39,28 @@ pub fn folders_with_keys() -> Result<Vec<String>> {
     }
 }
 
-/// Read a folder's keys: `(epoch, key)`, oldest epoch first.
+/// Read a folder's keys: `(epoch, key)`, oldest epoch first. After each key come the
+/// devices that made or handed it on (`+id`) and those it shuts out (`-id`).
 pub fn load_folder_keys(id: &FolderId) -> Result<Vec<(u32, FolderKey)>> {
     let path = folder_keys_path(id)?;
     let s = Zeroizing::new(std::fs::read_to_string(&path).map_err(io(&path))?);
     let mut out = Vec::new();
     for line in s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let (e, k) = line.split_once(' ').ok_or_else(|| invalid(&path))?;
-        let e: u32 = e.parse().map_err(|_| invalid(&path))?;
-        out.push((e, FolderKey::from_bytes(ids::parse_hex::<32>(k).map_err(|_| invalid(&path))?)));
+        let bad = || invalid(&path);
+        let mut words = line.split_whitespace();
+        let e: u32 = words.next().and_then(|e| e.parse().ok()).ok_or_else(bad)?;
+        let k = words.next().and_then(|k| ids::parse_hex::<32>(k).ok()).ok_or_else(bad)?;
+        let mut k = FolderKey::from_bytes(k);
+        for w in words {
+            let (which, id) = w.split_at_checked(1).ok_or_else(bad)?;
+            let id = DeviceId(ids::parse_hex::<32>(id).map_err(|_| bad())?);
+            match which {
+                "+" => k.made.by.insert(id),
+                "-" => k.made.without.insert(id),
+                _ => return Err(bad()),
+            };
+        }
+        out.push((e, k));
     }
     out.sort_by_key(|(e, _)| *e);
     if out.is_empty() { Err(invalid(&path)) } else { Ok(out) }
@@ -59,9 +72,12 @@ pub fn save_folder_keys(id: &FolderId, keys: &[(u32, FolderKey)]) -> Result<()> 
         "# wormdrive folder keys: <epoch> <key>. Secret: anyone with these can read the folder.\n",
     ));
     // No growing: that would leave copies behind.
-    body.reserve(keys.len() * 80);
+    body.reserve(keys.iter().map(|(_, k)| 80 + 66 * (k.made.by.len() + k.made.without.len())).sum());
     for (e, k) in keys {
-        body.push_str(&format!("{e} {}\n", *Zeroizing::new(ids::hex(k.bytes()))));
+        body.push_str(&format!("{e} {}", *Zeroizing::new(ids::hex(k.bytes()))));
+        let by = k.made.by.iter().map(|d| format!(" +{}", d.to_hex()));
+        body.extend(by.chain(k.made.without.iter().map(|d| format!(" -{}", d.to_hex()))));
+        body.push('\n');
     }
     write_private(&folder_keys_path(id)?, body.as_bytes())
 }

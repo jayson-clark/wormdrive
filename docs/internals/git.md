@@ -66,7 +66,7 @@ A long operation (an interactive rebase sitting at an editor, a `git bisect` ses
 
 All of a repo's pending records are applied together, and only when:
 
-1. **Every batch involved is complete** here (its log is held up to the record that ends it), **and everything its author held is held here too** (the frontier the batch carries). Records from different devices, and a conflict resolution pointing at another device's commit, are covered the same way. **and**
+1. **Every batch involved is complete** here (its log is held up to the record that ends it), **and everything its author held is held here too** (the frontier the batch carries). Records from different devices, and a conflict resolution pointing at another device's commit, are covered the same way. If its author was [removed](./security.md#membership) and the batch goes past what is still accepted of its log, it ends there. The frontier also names the device behind each log, so logs of a removed device aren't waited for, even if this device never saw them. **and**
 2. **All chunks are local** (staged into temp files first, in the folder's root, so no directory inside `.git` appears early), **and**
 3. **The local repo is quiescent** (no lock files), **and**
 4. **The local repo has no unpublished changes.** If it does, they're published first, and the two sides are then concurrent → see conflicts below.

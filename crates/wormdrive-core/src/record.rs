@@ -38,6 +38,9 @@ pub struct Record {
     /// depend on. A `.git` batch is applied only once the receiver holds all of that
     /// too (docs/internals/git.md, "Applying changes").
     pub batch_end: Option<crate::wire::Frontier>,
+    /// The devices whose logs `batch_end` names. A receiver may never have heard of one
+    /// that was removed, and must know not to wait for its log.
+    pub batch_logs: Vec<(ShortId, DeviceId)>,
 }
 
 impl Record {
@@ -260,6 +263,7 @@ mod tests {
             committed_ns: 6,
             batch: Some(9),
             batch_end: Some([(ShortId(1), 4)].into_iter().collect()),
+            batch_logs: vec![(ShortId(1), DeviceId([3; 32]))],
         }
     }
 
@@ -303,6 +307,10 @@ pub struct KeyGrant {
     pub to: DeviceId,
     pub by: DeviceId,
     pub at_ns: i64,
+    /// The key's fingerprint: which one it is of those an epoch may have.
+    pub key: [u8; 32],
+    /// Who had been removed when the key was made. It wasn't given to them.
+    pub without: Vec<DeviceId>,
     pub ephemeral: [u8; 32],
     /// ML-KEM-1024 ciphertext.
     pub kem: Vec<u8>,

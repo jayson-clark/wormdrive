@@ -21,7 +21,7 @@ use wormdrive_core::wire::Role;
 use wormdrive_core::{DeviceId, FolderId, MemberEntry, Removal, now_ns};
 use wormdrive_crypto::pair::{self, Code, FolderGrant, Grant, Joiner, Offer, PairError, PeerInfo};
 use wormdrive_crypto::recovery::{self, KdfParams, KitContents, KitFolder};
-use wormdrive_crypto::{DeviceKey, FolderKeys, Membership, keystore, sign_member};
+use wormdrive_crypto::{DeviceKey, FolderKey, FolderKeys, Membership, keystore, new_key, sign_member};
 use wormdrive_index::Index;
 
 use crate::fmt::tilde;
@@ -599,12 +599,14 @@ pub fn recovery_kit(out: Option<&Path>) -> Result<()> {
     for f in cfg.folders.iter().filter(|f| !f.blind) {
         let Ok(root) = f.root_id() else { continue };
         let id = f.folder_id()?;
+        let m = membership(f)?;
         folders.push(KitFolder {
             id,
             root,
             path: home_relative(&f.path),
             keys: keystore::load_folder_keys(&id)?,
-            members: membership(f)?.entries().cloned().collect(),
+            members: m.all().cloned().collect(),
+            removals: m.all_removals().cloned().collect(),
         });
     }
     if folders.is_empty() {
@@ -635,6 +637,18 @@ pub fn recovery_kit(out: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+/// `old` and a new key, which is the one to write with.
+fn new_writer(me: &DeviceKey, members: &Membership, old: &FolderKeys) -> Result<Vec<(u32, FolderKey)>> {
+    loop {
+        let (key, _) = new_key(me, members, old.next_epoch(), now_ns())?;
+        let keys = old.with_key(old.next_epoch(), key.clone());
+        // Only at the last epoch there is can an old key come before it.
+        if *keys.writer().1 == key {
+            return Ok(keys.export());
+        }
+    }
+}
+
 /// `worm recover`: set up the folders in a kit on this device.
 pub fn recover(kit: &Path) -> Result<()> {
     let text = std::fs::read_to_string(kit).with_context(|| format!("reading {}", kit.display()))?;
@@ -657,20 +671,26 @@ pub fn recover(kit: &Path) -> Result<()> {
         }
         let mut m = Membership::new(f.id, f.root);
         m.add(f.members.clone());
+        m.add_removals(f.removals.clone());
         // A new device starts a new membership list with itself as the root: the
         // devices in the kit's list are presumed lost. Any that survive must pair
-        // with this device again.
-        let (root, entries, note) = if m.is_trusted(&me.id()) {
-            (f.root, m.entries().cloned().collect::<Vec<_>>(), "")
+        // with this device again, and get the new key then. What the old keys say about
+        // who had been removed is about the old list.
+        let (root, keys, note) = if m.is_trusted(&me.id()) {
+            (f.root, f.keys.clone(), "")
         } else {
             let g = sign_member(&me, f.id, &me.identity(), &cfg.device.name, Role::Trusted, now_ns());
-            (me.root_id(), vec![g], " (new membership list: devices that still have it must pair again)")
+            m = Membership::new(f.id, me.root_id());
+            m.add([g]);
+            let old: Vec<_> = f.keys.iter().map(|(e, k)| (*e, FolderKey::from_bytes(*k.bytes()))).collect();
+            let keys = new_writer(&me, &m, &FolderKeys::new(f.id, &old)?)?;
+            (me.root_id(), keys, " (new membership list and key: devices that still have it must pair again)")
         };
         let path = expand_home(&f.path);
         std::fs::create_dir_all(&path).with_context(|| format!("creating {}", path.display()))?;
         let path = crate::canonical_dir(&path)?;
-        keystore::save_folder_keys(&f.id, &f.keys)?;
-        put_members(&f.id, &entries)?;
+        keystore::save_folder_keys(&f.id, &keys)?;
+        put_roster(&f.id, &m.all().cloned().collect::<Vec<_>>(), &m.all_removals().cloned().collect::<Vec<_>>())?;
         cfg.folders.push(FolderConfig {
             id: f.id.to_hex(),
             root: root.to_string(),

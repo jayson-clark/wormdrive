@@ -19,7 +19,7 @@
 | `worm join <code>` | Join with that code. `--to <dir>` picks the place, `--from <host>` says where the other device is, `--blind` joins as a [blind peer](../guide/blind-peers.md) |
 | `worm peers` | Other devices: connected or not, over what path, and how fast |
 | `worm device list` | Members of each folder, and removed devices |
-| `worm device remove <name>` | Remove a [lost or retired device](../guide/lost-devices.md) |
+| `worm device remove <name or id>` | Remove a [lost or retired device](../guide/lost-devices.md) |
 | `worm device reset` | On a removed device: a new identity, to pair it again |
 | `worm peer add <name> <id> --addr <host:port>` | Add an address to try for a paired device |
 | `worm id` | This device's id |

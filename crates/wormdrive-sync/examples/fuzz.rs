@@ -21,6 +21,8 @@ fn main() {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64
     });
 
+    let only_removals = args.iter().any(|a| a == "--removals");
+
     let start = Instant::now();
     let deadline = seconds.map(|s| start + Duration::from_secs(s));
     let runs = Arc::new(AtomicU64::new(0));
@@ -49,6 +51,7 @@ fn main() {
                     resets: rng.chance(30),
                     git: rng.chance(40),
                     failures: rng.chance(40),
+                    removals: only_removals || rng.chance(30),
                 };
                 let mut sim = Sim::new(seed, cfg.clone());
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sim.run()));
@@ -70,14 +73,15 @@ fn main() {
                 failures.fetch_add(1, Ordering::Relaxed);
                 let head: String = err.lines().next().unwrap_or("").to_string();
                 println!(
-                    "FAIL seed {seed} {cfg:?}: {head}\n  replay: WD_SIM_SEED={seed} WD_SIM_DEVICES={} WD_SIM_STEPS={}{}{}{}{} \
+                    "FAIL seed {seed} {cfg:?}: {head}\n  replay: WD_SIM_SEED={seed} WD_SIM_DEVICES={} WD_SIM_STEPS={}{}{}{}{}{} \
                      cargo test --release -p wormdrive-sync --test sim one_seed -- --nocapture",
                     cfg.devices,
                     cfg.steps,
                     if cfg.big_files { " WD_SIM_BIG=1" } else { "" },
                     if cfg.resets { " WD_SIM_RESETS=1" } else { "" },
                     if cfg.git { " WD_SIM_GIT=1" } else { "" },
-                    if cfg.failures { " WD_SIM_FAILURES=1" } else { "" }
+                    if cfg.failures { " WD_SIM_FAILURES=1" } else { "" },
+                    if cfg.removals { " WD_SIM_REMOVALS=1" } else { "" }
                 );
             }
         }));

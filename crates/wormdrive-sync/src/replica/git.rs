@@ -50,6 +50,7 @@ impl Replica {
                 Plan::Job(j) => jobs.push(*j),
             }
         }
+        self.take_over_due |= merges.iter().any(|(_, s)| s.origin.is_some_and(|k| !self.log.accepts(k)));
         settle(idx, drop, merges, ignored)?;
         if jobs.is_empty() {
             return Ok(GitPlan::Nothing);
@@ -323,7 +324,7 @@ impl Replica {
         let Some(first) = idx.log_record(origin, seq)? else { return Ok(false) };
         let Some(batch) = first.batch else {
             // Not part of a batch: on its own.
-            return Ok(first.batch_end.as_ref().is_none_or(|d| self.holds(d)));
+            return Ok(first.batch_end.as_ref().is_none_or(|d| self.holds(d, &first.batch_logs)));
         };
         let mut s = seq;
         let mut walked = Vec::new();
@@ -338,11 +339,13 @@ impl Replica {
                 break true; // ended without a marker
             }
             if let Some(deps) = &r.batch_end {
-                break self.holds(deps);
+                break self.holds(deps, &r.batch_logs);
             }
             s += 1;
             if s > held {
-                break false;
+                // The rest never comes if its device was removed in the middle of it. A
+                // batch is in the order it's applied in, so a part is fine.
+                break !self.log.accepts((origin, s));
             }
         };
         for w in walked {
@@ -351,13 +354,14 @@ impl Replica {
         Ok(answer)
     }
 
-    /// Do we hold everything in `deps` (a frontier)? Logs of devices that were
-    /// removed don't count: we may never get the rest of them.
-    pub(super) fn holds(&self, deps: &Frontier) -> bool {
+    /// Do we hold everything in `deps` (a frontier; `logs`: whose logs those are)? Logs of
+    /// devices that were removed don't count: we may never get the rest of them.
+    pub(super) fn holds(&self, deps: &Frontier, logs: &[(ShortId, DeviceId)]) -> bool {
+        let owner = |r: ShortId| self.device_of(r).or_else(|| logs.iter().find(|(l, _)| *l == r).map(|(_, d)| *d));
         deps.iter().all(|(o, &c)| {
             *o == self.my_short
                 || self.frontier().get(o).copied().unwrap_or(0) >= c
-                || self.device_of(*o).is_some_and(|d| self.members().removed(&d).is_some())
+                || owner(*o).is_some_and(|d| self.members().removed(&d).is_some())
         })
     }
 }
