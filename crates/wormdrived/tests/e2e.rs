@@ -338,7 +338,7 @@ fn efficient_transfer() {
 
     // 6. The rename's old side is in B's trash, restorable.
     let idx_b = Index::open_readonly(&b.index_path(&folder)).unwrap();
-    let trashed = wormdrive_sync::trash::latest(&idx_b, "big", i64::MAX).unwrap();
+    let trashed = wormdrive_sync::trash::versions(&idx_b, "big", None).unwrap();
     assert_eq!(trashed.len(), files, "{trashed:?}");
 }
 

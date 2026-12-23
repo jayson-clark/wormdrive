@@ -181,6 +181,9 @@ pub struct FolderActor {
     next_release: Instant,
     /// This device was removed from the folder: stop.
     removed: bool,
+    /// The folder's root is gone or another directory (a disk was disconnected): nothing
+    /// is synced any more, and the daemon is starting over.
+    root_lost: bool,
     peer_names: HashMap<DeviceId, String>,
     /// Applies since the last progress line (bulk sync).
     progress: Progress,
@@ -296,6 +299,7 @@ impl FolderActor {
             next_liveset: now + LIVESET_EVERY,
             next_release: now + TRASH_EVERY,
             removed: false,
+            root_lost: false,
             peer_names: HashMap::new(),
             progress: Progress::default(),
             scanned: false,
@@ -366,6 +370,9 @@ impl FolderActor {
             }
             if now >= self.next_housekeeping {
                 self.next_housekeeping = now + HOUSEKEEPING_EVERY;
+                if let Err(e) = wormdrive_scan::root::check(&self.ctx.root, self.scanner.index()) {
+                    self.scan_failed(&e);
+                }
                 self.reload_held();
                 self.save_stats();
                 self.git_housekeeping();
@@ -399,13 +406,13 @@ impl FolderActor {
                 self.hub.set_folder(self.status.clone());
                 return self.save_stats();
             }
-            if self.scanned {
+            if self.scanned && !self.root_lost {
                 self.git_tick();
                 self.pump();
                 self.git_pump();
             }
             self.flush_progress(false);
-            if self.scanned && self.status_due && now >= self.next_status {
+            if self.scanned && !self.root_lost && self.status_due && now >= self.next_status {
                 self.update_status();
             }
         }
@@ -446,12 +453,12 @@ impl FolderActor {
                 self.publish(batch.burst);
             }
             Err(e) => {
-                self.log.line(&format!("{}: scan failed: {e}", self.label));
+                self.scan_failed(&e);
                 let all = batch.paths.iter().map(|d| &d.path).chain(&batch.subtrees);
                 self.problems.add(all.map(|p| (p.clone(), None)));
             }
         }
-        if !self.scanned {
+        if !self.scanned && !self.root_lost {
             self.scanned = true;
             // Local state is known: safe to apply remote changes now.
             let out = self.folder.resync();
@@ -511,9 +518,25 @@ impl FolderActor {
                 self.git_note(r.changes.iter().map(|c| c.path.as_str()), Instant::now());
                 self.publish(false);
             }
-            Err(e) => self.log.line(&format!("{}: scan failed: {e}", self.label)),
+            Err(e) => self.scan_failed(&e),
         }
         self.status_due = true;
+    }
+
+    /// Without its root (a disk was disconnected), the folder can't go on: its files
+    /// aren't watched any more either. The daemon starts over, and waits for it.
+    fn scan_failed(&mut self, e: &wormdrive_scan::Error) {
+        if self.root_lost {
+            return;
+        }
+        self.log.line(&format!("{}: scan failed: {e}", self.label));
+        if matches!(e, wormdrive_scan::Error::Root(_)) {
+            self.root_lost = true;
+            self.status.state = FolderState::Error;
+            self.status.error = Some(e.to_string());
+            self.hub.set_folder(self.status.clone());
+            self.hub.reload();
+        }
     }
 
     /// Publish local changes (rows the scanner marked) and push them, with the

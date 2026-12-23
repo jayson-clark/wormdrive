@@ -571,6 +571,20 @@ impl Index {
         Ok(self.conn.prepare_cached("SELECT 1 FROM files WHERE local_state = 1 LIMIT 1")?.exists([])?)
     }
 
+    /// Up to `n` paths that are tracked and not deleted: the first ones, which is quick.
+    pub fn some_live(&self, n: usize) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT path FROM files WHERE kind != 3 AND local_state != 3 LIMIT ?1")?;
+        Ok(stmt.query_map([n as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Up to `n` paths that are tracked and not deleted, from anywhere in the folder.
+    pub fn sample_live(&self, n: usize) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM files WHERE kind != 3 AND local_state != 3 ORDER BY random() LIMIT ?1")?;
+        Ok(stmt.query_map([n as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Is any path strictly below `dir` tracked and not deleted?
     pub fn has_live_children(&self, dir: &str) -> Result<bool> {
         let mut stmt = self.conn.prepare_cached(
@@ -877,7 +891,7 @@ mod tests {
             w.set_chunks("a", &[ChunkRef { id: ChunkId([3; 32]), offset: 0, len: 3 }])
         })
         .unwrap();
-        assert_eq!(idx.live_chunks().unwrap(), vec![ChunkId([3; 32])]);
+        assert_eq!(idx.live_chunks().unwrap().1, vec![ChunkId([3; 32])]);
         let dev = DeviceId([1; 32]);
         idx.write(|w| {
             w.liveset_part_put(5, &dev, 1, true, &[ChunkId([2; 32])])?;
@@ -892,12 +906,16 @@ mod tests {
             w.sealed_put(&ChunkId([1; 32]), &loc)?;
             w.sealed_put(&ChunkId([9; 32]), &SealedLoc { offset: 10, ..loc })?;
             w.pack_put(1, 20)?;
-            w.liveset_replace(5, &[ChunkId([1; 32]), ChunkId([2; 32])])
+            w.liveset_replace(5, &[ChunkId([1; 32]), ChunkId([2; 32])])?;
+            w.liveset_parts_remove(&dev, Some(5))
         })
         .unwrap();
+        assert_eq!(idx.liveset_parts(5, &dev).unwrap().len(), 2);
+        idx.write(|w| w.liveset_parts_remove(&dev, None)).unwrap();
         assert!(idx.liveset_parts(5, &dev).unwrap().is_empty());
         assert_eq!(idx.liveset_at().unwrap(), Some(5));
         assert_eq!(idx.liveset_missing().unwrap(), vec![ChunkId([2; 32])]);
+        assert_eq!(idx.sealed_missing(&[ChunkId([9; 32]), ChunkId([4; 32])]).unwrap(), vec![ChunkId([4; 32])]);
         let garbage = idx.sealed_garbage(1).unwrap();
         assert_eq!(garbage.len(), 1);
         assert_eq!(garbage[0].0, ChunkId([9; 32]));

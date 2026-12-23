@@ -89,7 +89,7 @@ In `tailnet-only` mode, nothing about the device (not even its `NodeId`) is publ
 
 ## Wire protocol
 
-ALPN: `wormdrive/1`, protocol version 6. All messages are `postcard`-encoded, with a length prefix.
+ALPN: `wormdrive/1`, protocol version 9. All messages are `postcard`-encoded, with a length prefix.
 
 ### Streams
 
@@ -165,7 +165,11 @@ As built (M5): `worm join <code> --blind` sets a device up as a blind member of 
 
 ### Garbage collection on blind peers
 
-A blind peer can't tell which chunks are still referenced. A trusted device periodically sends a signed **live set**: the list of `ChunkId`s referenced by the current folder state plus the trash window (and records still being applied). The blind peer takes only live sets signed by a trusted member, sent by that member, and newer than the one it has. The blind peer deletes chunks that aren't in the latest live set and are older than a grace period (7 days). This reveals the number of live chunks, which is roughly the size of the folder. That leak is accepted; see [security](./security.md#threat-model).
+A blind peer can't tell which chunks are still referenced. A trusted device periodically sends a signed **live set**: the list of `ChunkId`s referenced by the current folder state plus the trash window (and records still being applied). It includes the synced version of files that are ignored on that device, or changed there and not published yet: the others still need it. The blind peer takes only live sets signed by a trusted member and sent by that member. It answers each with the chunks it lacks, and then deletes chunks that aren't in it and were last sent more than 7 days ago.
+
+It deletes only by a live set whose sender knew every log entry the blind peer holds: the live set says which entries that was. A device that just joined, or comes back after a week, doesn't know yet what the others need, and would have their latest changes deleted before it could get them. (Entries of a removed device that its removal didn't keep don't count; nobody takes those.) It deletes only when a live set comes in, never later by an old one. Clocks don't matter, except the blind peer's own for the 7 days.
+
+ This reveals the number of live chunks, which is roughly the size of the folder. That leak is accepted; see [security](./security.md#threat-model).
 
 ### Storage format
 

@@ -11,7 +11,7 @@
 //!
 //! Everything here is ciphertext: the store never sees a key.
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::FileExt;
@@ -54,11 +54,18 @@ impl Added {
     }
 }
 
+/// Packs kept open for reading.
+const READERS: usize = 32;
+
+/// How far a chunk's stored time may lag behind when it's sent again.
+const TOUCH_NS: i64 = 86_400 * 1_000_000_000;
+
 pub struct PackStore {
     dir: PathBuf,
     /// The pack being appended to, and its size.
     current: Option<(u64, File, u64)>,
-    readers: HashMap<u64, File>,
+    /// Packs open for reading, the last used at the end; at most [`READERS`].
+    readers: VecDeque<(u64, File)>,
 }
 
 fn io(e: std::io::Error) -> Error {
@@ -68,7 +75,7 @@ fn io(e: std::io::Error) -> Error {
 impl PackStore {
     pub fn open(dir: &Path) -> Result<PackStore, Error> {
         std::fs::create_dir_all(dir).map_err(io)?;
-        Ok(PackStore { dir: dir.to_path_buf(), current: None, readers: HashMap::new() })
+        Ok(PackStore { dir: dir.to_path_buf(), current: None, readers: VecDeque::new() })
     }
 
     fn path(&self, pack: u64) -> PathBuf {
@@ -101,17 +108,25 @@ impl PackStore {
     pub fn put(&mut self, idx: &mut Index, chunks: Vec<(ChunkId, Vec<u8>)>, now_ns: i64) -> Result<u32, Error> {
         let mut stored = 0u32;
         let mut new: Vec<(ChunkId, Vec<u8>, i64)> = Vec::new();
+        let mut again = Vec::new();
         for (id, bytes) in chunks {
             if !(SEALED_MIN..=SEALED_MAX).contains(&bytes.len()) {
                 continue;
             }
             stored += 1;
-            if idx.sealed_get(&id)?.is_none() && !new.iter().any(|(n, ..)| *n == id) {
-                new.push((id, bytes, now_ns));
+            match idx.sealed_get(&id)? {
+                // Needed again: it must not go before a live set can say so.
+                Some(loc) if now_ns - loc.stored_ns > TOUCH_NS => again.push(id),
+                Some(_) => {}
+                None if new.iter().any(|(n, ..)| *n == id) => {}
+                None => new.push((id, bytes, now_ns)),
             }
         }
         let added = self.append(idx, &new)?;
-        idx.write(|w| added.record(w))?;
+        idx.write(|w| {
+            again.iter().try_for_each(|id| w.sealed_touch(id, now_ns))?;
+            added.record(w)
+        })?;
         Ok(stored)
     }
 
@@ -160,18 +175,32 @@ impl PackStore {
     /// A stored sealed chunk.
     pub fn get(&mut self, idx: &Index, id: &ChunkId) -> Option<Vec<u8>> {
         let loc = idx.sealed_get(id).ok()??;
-        self.read(id, &loc)
+        self.read(id, &loc).ok()?
     }
 
-    fn read(&mut self, id: &ChunkId, loc: &SealedLoc) -> Option<Vec<u8>> {
-        if !self.readers.contains_key(&loc.pack) {
-            let f = File::open(self.path(loc.pack)).ok()?;
-            self.readers.insert(loc.pack, f);
-        }
-        let f = self.readers.get(&loc.pack)?;
+    /// `None` if it's not there: its pack is gone, cut off, or has something else there.
+    /// Any other trouble (too many open files, a failing disk) is an error.
+    fn read(&mut self, id: &ChunkId, loc: &SealedLoc) -> std::io::Result<Option<Vec<u8>>> {
+        use std::io::ErrorKind::{NotFound, UnexpectedEof};
+        let reader = match self.readers.iter().position(|(p, _)| *p == loc.pack) {
+            Some(i) => self.readers.remove(i).expect("just found"),
+            None => match File::open(self.path(loc.pack)) {
+                Ok(f) => (loc.pack, f),
+                Err(e) if e.kind() == NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            },
+        };
         let mut b = vec![0u8; ENTRY_HEADER as usize + loc.len as usize];
-        f.read_exact_at(&mut b, loc.offset - ENTRY_HEADER).ok()?;
-        (b[..32] == id.0).then(|| b.split_off(ENTRY_HEADER as usize))
+        let res = reader.1.read_exact_at(&mut b, loc.offset - ENTRY_HEADER);
+        self.readers.push_back(reader);
+        if self.readers.len() > READERS {
+            self.readers.pop_front();
+        }
+        match res {
+            Ok(()) => Ok((b[..32] == id.0).then(|| b.split_off(ENTRY_HEADER as usize))),
+            Err(e) if e.kind() == UnexpectedEof => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Drop chunks outside the live set stored before `before_ns`, then rewrite
@@ -192,7 +221,7 @@ impl PackStore {
                 st.packs_removed += 1;
             } else if live * 2 < bytes && Some(pack) != last {
                 // Copy first, then point the index at the copies, then drop the pack: a
-                // crash at any point loses nothing. Chunks that can't be read are
+                // crash at any point loses nothing. Chunks that aren't there are
                 // forgotten, so they're reported missing and sent again.
                 let mut left = idx.sealed_in_pack(pack)?.into_iter().peekable();
                 while left.peek().is_some() {
@@ -203,7 +232,7 @@ impl PackStore {
                         && let Some((id, loc)) = left.next()
                     {
                         size += loc.len as usize;
-                        match self.read(&id, &loc) {
+                        match self.read(&id, &loc).map_err(io)? {
                             Some(b) => moved.push((id, b, loc.stored_ns)),
                             None => lost.push(id),
                         }
@@ -222,7 +251,7 @@ impl PackStore {
     }
 
     fn drop_pack(&mut self, idx: &mut Index, pack: u64) -> Result<(), Error> {
-        self.readers.remove(&pack);
+        self.readers.retain(|(p, _)| *p != pack);
         if self.current.as_ref().is_some_and(|c| c.0 == pack) {
             self.current = None;
         }
@@ -282,6 +311,57 @@ mod tests {
         assert_eq!(ps.get(&idx, &ids[0]).unwrap(), sealed(0, 100));
         assert_eq!(ps.get(&idx, &ChunkId([7; 32])).unwrap(), sealed(7, 50));
         assert_eq!(idx.sealed_get(&ids[0]).unwrap().unwrap().stored_ns, 10, "keeps its stored time");
+    }
+
+    /// More packs than may be open at once, and a pack that can't be opened: that's no
+    /// reason to give up what's in it.
+    #[test]
+    fn many_packs_and_unreadable_ones() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = Index::open_in_memory().unwrap();
+        let mut ps = PackStore::open(dir.path()).unwrap();
+        let n = READERS as u8 * 2;
+        let id = |p: u8, small: u8| ChunkId([p, small].repeat(16).try_into().unwrap());
+        for p in 1..=n {
+            ps.put(&mut idx, vec![(id(p, 1), sealed(p, 100)), (id(p, 0), sealed(p, 3000))], 10).unwrap();
+            idx.write(|w| w.pack_put(p.into(), PACK_MAX)).unwrap();
+            ps.current = None;
+        }
+        ps.put(&mut idx, vec![(id(n + 1, 1), sealed(1, 100))], 10).unwrap();
+        for _ in 0..2 {
+            assert!((1..=n).all(|p| ps.get(&idx, &id(p, 1)) == Some(sealed(p, 100))));
+            assert_eq!(ps.readers.len(), READERS);
+        }
+        // The big ones are garbage, so every pack is to be rewritten. One can't be read.
+        ps.readers.clear();
+        let bad = ps.path(5);
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o0)).unwrap();
+        if File::open(&bad).is_ok() {
+            return; // root
+        }
+        let live: Vec<ChunkId> = (1..=n + 1).map(|p| id(p, 1)).collect();
+        idx.write(|w| w.liveset_replace(20, &live)).unwrap();
+        assert!(ps.gc(&mut idx, 100).is_err());
+        assert!(bad.exists() && idx.liveset_missing().unwrap().is_empty());
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o644)).unwrap();
+        ps.gc(&mut idx, 100).unwrap();
+        assert!(!bad.exists());
+        assert!((1..=n).all(|p| ps.get(&idx, &id(p, 1)) == Some(sealed(p, 100))));
+    }
+
+    /// Content that's needed again (a file changed back) was stored long ago.
+    #[test]
+    fn sent_again_counts_as_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = Index::open_in_memory().unwrap();
+        let mut ps = PackStore::open(dir.path()).unwrap();
+        let (a, b) = (ChunkId([1; 32]), ChunkId([2; 32]));
+        ps.put(&mut idx, vec![(a, sealed(1, 100)), (b, sealed(2, 100))], 0).unwrap();
+        ps.put(&mut idx, vec![(a, sealed(1, 100))], 10 * TOUCH_NS).unwrap();
+        idx.write(|w| w.liveset_replace(0, &[])).unwrap();
+        assert_eq!(ps.gc(&mut idx, 5 * TOUCH_NS).unwrap().chunks, 1);
+        assert!(ps.get(&idx, &a).is_some() && ps.get(&idx, &b).is_none());
     }
 
     /// A chunk that can't be read must not count as stored once its pack is gone,

@@ -85,6 +85,19 @@ A file modified twice within the filesystem's timestamp resolution, with the sam
 
 mtime alone isn't enough, because it can be set: the applier sets each file's mtime to the author's, and tools like `touch -d` or `rsync -t` do the same. An edit that keeps the size and lands on the same mtime (e.g. clocks that happen to line up, or a coarse-timestamp filesystem) would look unchanged. So the index also records **ctime**, which only the kernel sets and which every write, chmod or rename moves, and a stat match requires it too (as git does by default). The cost: a chmod or an xattr change makes the next scan re-hash the file. The simulation found this case before it was added.
 
+### What counts as deleted
+
+A path is deleted only if looking for it says that nothing is there. Any other error (no permission, a disk that's failing) leaves the index as it is; the path is reported and looked at again later.
+
+### A root that isn't the folder
+
+An unmounted disk leaves its mount point behind, usually an empty directory. Scanned, it says that every file was deleted. So the index remembers which directory the root was: its inode, and when it was made (not the device number, which can change each time a disk is connected).
+
+- Before a scan's changes are committed, and every 2 s, the root has to be that directory. If not, nothing is committed or written, and the daemon starts over.
+- When a folder is opened and its root is another directory, most of the files in the index (up to 200 are looked for) have to be there, as in a restored backup. Even in the same directory, at least one has to be: a disk that was formatted again can have a root with the same inode, and not every filesystem says when that was made. If they aren't there, the folder isn't synced. It's looked at again every 15 s, and `worm allow <folder>` takes it as it is.
+
+A disk mounted *inside* the folder isn't covered: if it's missing, its files count as deleted.
+
 ## The local index
 
 SQLite, one database per folder, WAL mode, `synchronous=NORMAL`.

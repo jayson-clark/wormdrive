@@ -25,6 +25,13 @@ pub struct Expired {
 /// history is in the repository.
 const GIT_KEEP_NS: i64 = 86_400 * 1_000_000_000;
 
+/// What's older than this goes, when `days` are kept. Any number is fine: a huge one
+/// keeps everything.
+pub fn cutoff_ns(now_ns: i64, days: u64) -> i64 {
+    let keep = i64::try_from(days).unwrap_or(i64::MAX).saturating_mul(86_400 * 1_000_000_000);
+    now_ns.saturating_sub(keep).max(0)
+}
+
 /// Delete trash entries older than `cutoff_ns`, plus stamp directories older than
 /// that which the index doesn't know about, and empty ones.
 pub fn expire(idx: &mut Index, trash: &Path, cutoff_ns: i64) -> Result<Expired, crate::Error> {
@@ -102,12 +109,17 @@ fn remove_any(p: &Path) -> io::Result<()> {
     }
 }
 
-/// For each path at or below `path`, the newest trash entry at or before `at_ns`.
-pub fn latest(idx: &Index, path: &str, at_ns: i64) -> Result<Vec<TrashEntry>, crate::Error> {
+/// For each path at or below `path`, its newest trash entry, or with `at_ns` the version
+/// that was in place then. An entry's time is when it was *replaced*, so that's the first
+/// one replaced after `at_ns`. A path with none hasn't changed since.
+pub fn versions(idx: &Index, path: &str, at_ns: Option<i64>) -> Result<Vec<TrashEntry>, crate::Error> {
     let mut by_path: std::collections::BTreeMap<String, TrashEntry> = Default::default();
+    // Oldest first.
     for e in idx.trash_under(path)? {
-        if e.at_ns <= at_ns {
-            by_path.insert(e.path.clone(), e); // oldest first, so the last one wins
+        match at_ns {
+            None => _ = by_path.insert(e.path.clone(), e),
+            Some(at) if e.at_ns > at => _ = by_path.entry(e.path.clone()).or_insert(e),
+            Some(_) => {}
         }
     }
     Ok(by_path.into_values().collect())
@@ -217,12 +229,16 @@ mod tests {
             w.trash_add(&entry("20261201T1000/a/x", new_ns), false)
         })
         .unwrap();
-        // Newest at or before a time.
-        assert_eq!(latest(&idx, "a", cutoff).unwrap()[0].trash_path, "20261101T1000/a/x");
-        assert_eq!(latest(&idx, "", i64::MAX).unwrap()[0].trash_path, "20261201T1000/a/x");
-        assert!(latest(&idx, "b", i64::MAX).unwrap().is_empty());
+        // The newest, and what was there at a time: before both were replaced, between
+        // them, and after (nothing has changed since).
+        let at = |p: &str, t: Option<i64>| versions(&idx, p, t).unwrap().pop().map(|e| e.trash_path);
+        assert_eq!(at("", None).as_deref(), Some("20261201T1000/a/x"));
+        assert_eq!(at("a", Some(old_ns - S)).as_deref(), Some("20261101T1000/a/x"));
+        assert_eq!(at("a", Some(old_ns + S)).as_deref(), Some("20261201T1000/a/x"));
+        assert_eq!(at("a", Some(new_ns + S)), None);
+        assert_eq!(at("b", None), None);
         // Restore, and refuse to overwrite.
-        let e = &latest(&idx, "a/x", i64::MAX).unwrap()[0];
+        let e = &versions(&idx, "a/x", None).unwrap()[0];
         let dest = original(&root, e).unwrap();
         assert_eq!(restore_entry(&trash, e, &dest).unwrap(), Restored::Done(dest.clone()));
         assert_eq!(fs::read(&dest).unwrap(), b"new");
@@ -234,6 +250,26 @@ mod tests {
         assert!(!trash.join("20261101T1000").exists());
         assert!(trash.join("20261201T1000/a/x").exists());
         assert!(!trash.join("20250101T0000").exists());
+    }
+
+    /// "Keep forever" as a big number of days used to overflow into the future, which
+    /// deleted everything.
+    #[test]
+    fn huge_trash_days_keep_everything() {
+        let now = wormdrive_core::now_ns();
+        const DAY: i64 = 86_400 * 1_000_000_000;
+        assert_eq!(cutoff_ns(now, 30), now - 30 * DAY);
+        assert_eq!(cutoff_ns(now, 0), now);
+        for days in [106_752, 200_000, 365_000, 999_999, 9_999_999, u64::MAX] {
+            assert_eq!(cutoff_ns(now, days), 0, "{days}");
+        }
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("20250101T0000");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("x"), "x").unwrap();
+        let mut idx = Index::open_in_memory().unwrap();
+        assert_eq!(expire(&mut idx, t.path(), cutoff_ns(now, u64::MAX)).unwrap().entries, 0);
+        assert!(dir.join("x").exists(), "what the index doesn't know of stays too");
     }
 
     /// What's replaced in a repository that's still there goes after a day.

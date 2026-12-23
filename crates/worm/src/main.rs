@@ -180,8 +180,8 @@ enum Cmd {
     Restore {
         /// A file or directory in a synced folder (it may no longer exist).
         path: PathBuf,
-        /// The newest version at or before this time: `2h`, `3d`, `45m` ago, or
-        /// `2026-12-01 22:04` (UTC). Default: the newest.
+        /// The version that was in place at this time: `2h`, `3d`, `45m` ago, or
+        /// `2026-12-01 22:04` (UTC). Default: the newest one in trash.
         #[arg(long)]
         at: Option<String>,
         /// Only list what's in trash for the path.

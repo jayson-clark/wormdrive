@@ -12,6 +12,7 @@ pub mod blind;
 pub mod gitapply;
 pub mod log;
 pub mod packs;
+mod rename;
 pub mod replica;
 pub mod session;
 pub mod sim;

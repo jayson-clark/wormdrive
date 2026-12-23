@@ -151,10 +151,19 @@ pub(super) fn cmd_ignore(path: &Path) -> Result<()> {
 pub(super) fn cmd_allow(path: &Path) -> Result<()> {
     let cfg = Config::load(&config::config_path()?)?;
     let (f, rel) = in_folder(&cfg, path)?;
-    if rel.is_root() {
-        bail!("the folder root is never held");
-    }
     let (mut idx, _) = folder_index(&f)?;
+    if rel.is_root() {
+        if wormdrive_scan::root::trust(&std::fs::canonicalize(&f.path)?, &idx)? {
+            println!(
+                "Syncing {} as it is now. Files that aren't in it any more are deleted on your other devices (and \
+                 kept in their trash).",
+                tilde(&f.path)
+            );
+        } else {
+            println!("Nothing is holding {} back.", tilde(&f.path));
+        }
+        return Ok(());
+    }
     let key = rel.to_string();
     let existing = idx.held()?.into_iter().find(|h| h.path == key);
     let h = wormdrive_index::Held {

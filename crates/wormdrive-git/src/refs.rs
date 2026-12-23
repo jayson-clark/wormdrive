@@ -12,12 +12,24 @@ pub fn packed_refs(data: &[u8]) -> BTreeMap<String, String> {
         }
         if let Some((oid, name)) = line.split_once(' ')
             && is_hex(oid)
-            && !name.is_empty()
+            && is_ref_name(name)
         {
             out.insert(name.to_string(), oid.to_string());
         }
     }
     out
+}
+
+/// Is this the full name of a ref, by git's rules (`git check-ref-format`)? The names in
+/// a file from elsewhere can be anything, and are used as paths.
+pub fn is_ref_name(name: &str) -> bool {
+    let bad = |c: char| c.is_ascii_control() || " ~^:?*[\\".contains(c);
+    name.starts_with("refs/")
+        && !name.contains(bad)
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.ends_with('.')
+        && name.split('/').all(|c| !c.is_empty() && !c.starts_with('.') && !c.ends_with(".lock"))
 }
 
 pub(super) fn is_hex(s: &str) -> bool {

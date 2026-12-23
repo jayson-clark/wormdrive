@@ -8,7 +8,8 @@
 
 use std::ops::{Deref, DerefMut};
 
-use wormdrive_core::{DeviceId, Envelope, FolderId, KeyGrant, RootId};
+use wormdrive_core::wire::Frontier;
+use wormdrive_core::{DeviceId, Envelope, FolderId, KeyGrant, RootId, ShortId};
 use wormdrive_crypto::FolderKeys;
 use wormdrive_index::Index;
 
@@ -22,6 +23,17 @@ pub struct BlindLog(SyncLog);
 impl BlindLog {
     pub fn open(idx: &Index, folder: FolderId, root: RootId, me: DeviceId) -> Result<BlindLog, Error> {
         Ok(BlindLog(SyncLog::open(idx, folder, root, me)?))
+    }
+
+    /// How many of the entries here a device that holds `theirs` doesn't know, and could.
+    pub fn unknown_to(&self, theirs: &Frontier) -> u64 {
+        let unknown = |(replica, seq): (&ShortId, &u64)| {
+            let have = theirs.get(replica).copied().unwrap_or(0);
+            // Nobody takes more of a removed device's than its removal kept.
+            let takes = |d| self.members().accepts_entry(&d, *replica, have + 1);
+            if self.device_of(*replica).is_none_or(takes) { seq.saturating_sub(have) } else { 0 }
+        };
+        self.frontier().iter().map(unknown).sum()
     }
 }
 

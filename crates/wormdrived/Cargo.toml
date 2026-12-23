@@ -24,4 +24,5 @@ wormdrive-sync.workspace = true
 wormdrive-watch.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
 tempfile.workspace = true

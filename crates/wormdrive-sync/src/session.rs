@@ -416,6 +416,75 @@ mod tests {
         }
     }
 
+    /// What the others still need of a file that's ignored here, or changed and not
+    /// published yet, is in the live set: blind peers would drop it otherwise.
+    #[test]
+    fn live_chunks_of_files_that_differ_here() {
+        use wormdrive_chunk::{ChunkId, ChunkRef, ContentHash};
+        let mut f = folder(1, 1);
+        let id = |n: u8| ChunkId([n; 32]);
+        let row = |path: &str, state| FileRow {
+            path: path.into(),
+            kind: FileKind::File,
+            size: 3,
+            mtime_ns: 1,
+            ctime_ns: 1,
+            inode: 1,
+            mode: 0o644,
+            content_hash: Some(ContentHash([1; 32])),
+            symlink_target: None,
+            local_state: state,
+            racy: false,
+        };
+        let names = [("ignored", 1), ("changed", 2)];
+        f.1.write(|w| {
+            names.iter().try_for_each(|(p, n)| {
+                w.upsert_file(&row(p, LocalState::LocalNewer))?;
+                w.set_chunks(p, &[ChunkRef { id: id(*n), offset: 0, len: 3 }])
+            })
+        })
+        .unwrap();
+        let envs = f.0.replica.author_local(&mut f.1, false).unwrap();
+        assert_eq!(f.1.live_chunks().unwrap().1, [id(1), id(2)]);
+        // As the scanner leaves them.
+        f.1.write(|w| {
+            w.upsert_file(&row("ignored", LocalState::Ignored))?;
+            w.delete_chunks("ignored")?;
+            w.upsert_file(&row("changed", LocalState::LocalNewer))?;
+            w.set_chunks("changed", &[ChunkRef { id: id(3), offset: 0, len: 3 }])
+        })
+        .unwrap();
+        let (knows, ids) = f.1.live_chunks().unwrap();
+        assert_eq!(ids, [id(1), id(2), id(3)]);
+        assert_eq!(knows, [(ShortId(1), envs.len() as u64)].into());
+    }
+
+    /// Which devices know everything a blind peer holds, so that it can drop what they
+    /// don't need.
+    #[test]
+    fn entries_a_device_doesnt_know() {
+        let mut idx = Index::open_in_memory().unwrap();
+        let mut list = members();
+        list.push(sign_member(&dev(1), FOLDER, &dev(50).identity(), "nas", Role::Blind, 60));
+        let mut b = Folder::new(BlindLog::open(&idx, FOLDER, dev(1).root_id(), dev(50).id()).unwrap());
+        let one = dev(1).id();
+        b.connected(one);
+        b.on_msg(&mut idx, one, FolderMsg::Members(list)).unwrap();
+        let envs = vec![entry(1, ShortId(11), 1), entry(2, ShortId(22), 1), entry(2, ShortId(22), 2)];
+        assert_eq!(b.on_msg(&mut idx, one, entries(envs)).unwrap().1.len(), 3);
+        let unknown = |b: &Folder<BlindLog>, held: &[(u32, u64)]| {
+            b.replica.unknown_to(&held.iter().map(|(r, s)| (ShortId(*r), *s)).collect())
+        };
+        assert_eq!(unknown(&b, &[]), 3);
+        assert_eq!(unknown(&b, &[(11, 1), (22, 1)]), 1);
+        assert_eq!(unknown(&b, &[(11, 5), (22, 2), (33, 9)]), 0);
+        // Of a removed device's, only what its removal kept counts: nobody gets the rest.
+        let gone = sign_removal(&dev(1), FOLDER, dev(2).id(), vec![(ShortId(22), 1)], 70);
+        b.on_msg(&mut idx, one, FolderMsg::Removals(vec![gone])).unwrap();
+        assert_eq!(unknown(&b, &[(11, 1), (22, 1)]), 0);
+        assert!(unknown(&b, &[(11, 1)]) > 0);
+    }
+
     /// Author `n` directories on `f`.
     fn author(f: &mut (Folder, Index), from: usize, n: usize) -> Vec<Envelope> {
         f.1.write(|w| {

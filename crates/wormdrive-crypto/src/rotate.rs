@@ -160,6 +160,7 @@ mod tests {
                 folder: F,
                 device: DeviceId([0; 32]),
                 at_ns: 5,
+                knows: Default::default(),
                 part: 0,
                 last: true,
                 ids: vec![wormdrive_chunk::ChunkId([1; 32])],
@@ -169,6 +170,9 @@ mod tests {
         assert!(verify_liveset(&l, &a.identity().keys));
         let mut t = l.clone();
         t.ids.clear();
+        assert!(!verify_liveset(&t, &a.identity().keys));
+        let mut t = l.clone();
+        t.knows.insert(wormdrive_core::ShortId(1), 9);
         assert!(!verify_liveset(&t, &a.identity().keys));
         let mut t = l;
         t.at_ns += 1;

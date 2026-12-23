@@ -16,8 +16,8 @@ pub const ALPN: &[u8] = b"wormdrive/1";
 /// 4 (M5): advertised addresses, blind peers (live sets, sealed chunks), removals
 /// and key rotation. 5 (M6): `Record::batch_end`, `.git` changes applied a
 /// repository at a time. 6: post-quantum keys in the membership list, hybrid
-/// signatures and key grants, `Control::Auth`. Peers must speak the same version until v1.0.
-pub const PROTOCOL: u16 = 8;
+/// signatures and key grants, `Control::Auth`. 9: `LiveSet::knows`. Peers must speak the same version until v1.0.
+pub const PROTOCOL: u16 = 9;
 
 /// Files up to this size travel inline with the change that announces them
 /// (docs/internals/networking.md, "Small-change fast path").
@@ -122,13 +122,15 @@ pub enum FolderMsg {
 /// Part of a live set: every chunk id the sender's state still references (files,
 /// pending records, trash), sorted, split into parts that fit a frame. Signed by
 /// the sender's device key; a blind peer acts on a live set only once it has every
-/// part, and only on the newest one.
+/// part, and deletes by it only if the sender knew every entry the blind peer holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveSet {
     pub folder: FolderId,
     pub device: DeviceId,
-    /// Identifies the live set (and orders them): when it was made.
+    /// Identifies the live set: when it was made, by the sender's clock.
     pub at_ns: i64,
+    /// The log entries the sender held then. What only later ones need isn't in `ids`.
+    pub knows: Frontier,
     pub part: u32,
     pub last: bool,
     pub ids: Vec<ChunkId>,

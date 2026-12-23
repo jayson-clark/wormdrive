@@ -571,9 +571,7 @@ impl Replica {
                         if set.iter().any(|o| shares(&o)) {
                             cpath += &format!("-{}", wormdrive_core::fingerprint(r));
                         }
-                        if let Some(c) = self.copy_at(idx, &cpath, r)? {
-                            copies.push(c);
-                        }
+                        copies.extend(self.ref_copy(idx, &cpath, r)?);
                     }
                 }
                 Some((_, _, wormdrive_git::Role::PackedRefs | wormdrive_git::Role::Reflog)) => {
@@ -606,6 +604,22 @@ impl Replica {
         self.copy_at(idx, &copy_path, loser)
     }
 
+    /// The conflict ref `cpath` for a losing ref, or a name next to it if a value kept
+    /// earlier is in the way.
+    fn ref_copy(&self, idx: &Index, cpath: &str, loser: &Record) -> Result<Option<Copy>, Error> {
+        let taken = |p: &str, last: bool| {
+            let row = idx.get_file(p).ok().flatten();
+            row.is_some_and(|r| match r.kind {
+                _ if r.local_state == LocalState::Ignored => false,
+                FileKind::Tombstone => false,
+                FileKind::Dir => last,
+                _ => !last || r.kind != loser.kind || r.content_hash != loser.content_hash,
+            })
+        };
+        let path = wormdrive_git::free_conflict_ref(cpath, &wormdrive_core::fingerprint(loser), taken);
+        self.copy_at(idx, &path, loser)
+    }
+
     /// `loser`'s content at `copy_path`, unless it's already there.
     fn copy_at(&self, idx: &Index, copy_path: &str, loser: &Record) -> Result<Option<Copy>, Error> {
         let copy_path = copy_path.to_string();
@@ -630,16 +644,22 @@ impl Replica {
     }
 
     /// Keep a directory whose children were edited here while it was deleted or
-    /// replaced elsewhere. A replacing file or symlink becomes a conflict copy.
+    /// replaced elsewhere. A replacing file or symlink becomes a conflict copy, or a
+    /// conflict ref if it's a branch (`feature` against `feature/x`).
     fn keep_dir(&self, path: &str, base: Base, cur: &Record, other: &Record, idx: &Index) -> Result<Job, Error> {
         let mut target = cur.clone();
         target.version = base.version.merged(&other.version);
         let mut copies = Vec::new();
-        if other.kind != FileKind::Tombstone
-            && !wormdrive_git::is_git_path(path)
-            && let Some(c) = self.copy_for(idx, path, other)?
-        {
-            copies.push(c);
+        match wormdrive_git::split(path) {
+            _ if other.kind == FileKind::Tombstone => {}
+            None if wormdrive_git::is_git_path(path) => {}
+            None => copies.extend(self.copy_for(idx, path, other)?),
+            Some((repo, inner)) => {
+                if let Some(cref) = wormdrive_git::conflict_ref(inner, &self.name_of(other.author)) {
+                    let cpath = format!("{}/{cref}", wormdrive_git::git_dir(repo));
+                    copies.extend(self.ref_copy(idx, &cpath, other)?);
+                }
+            }
         }
         Ok(Job {
             path: path.to_string(),

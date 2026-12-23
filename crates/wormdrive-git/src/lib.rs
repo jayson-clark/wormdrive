@@ -32,7 +32,9 @@ pub use index_file::{IndexEntry, index_digest, oid_len, read_index};
 pub use lock::{IndexLock, find_lock, is_our_lock};
 pub use objects::{connected, missing_objects, stale_caches, stale_commit_graphs};
 use refs::is_hex;
-pub use refs::{drop_missing_reflog_entries, effective_ref, is_ancestor, lost_refs, merge_reflogs, packed_refs};
+pub use refs::{
+    drop_missing_reflog_entries, effective_ref, is_ancestor, is_ref_name, lost_refs, merge_reflogs, packed_refs,
+};
 
 /// The name of a git directory.
 pub const GIT_DIR: &str = ".git";
@@ -227,6 +229,28 @@ pub fn conflict_ref(inner: &str, device: &str) -> Option<String> {
         device.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
     let dev = if dev.is_empty() { "device".to_string() } else { dev };
     Some(format!("{prefix}refs/{CONFLICT_REFS}/{dev}/{rest}"))
+}
+
+/// The name to keep a losing value under: `cref` (from [`conflict_ref`]), or with
+/// `-<tag>` after the part that's taken by a value kept earlier and not merged yet.
+/// That can be a directory's: `heads/feature` is in the way of `heads/feature/x`.
+/// `taken(path, last)`: is something at `path` that a directory (or if `last`, this
+/// value) can't go to?
+pub fn free_conflict_ref(cref: &str, tag: &str, taken: impl Fn(&str, bool) -> bool) -> String {
+    let start = cref.find(CONFLICT_REFS).map_or(0, |i| i + CONFLICT_REFS.len() + 1);
+    let (mut out, rest) = (cref[..start].to_string(), &cref[start..]);
+    let n = rest.split('/').count();
+    for (i, name) in rest.split('/').enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(name);
+        // Not the device's directory: only we write there.
+        if i > 0 && taken(&out, i + 1 == n) {
+            out.push_str(&format!("-{tag}"));
+        }
+    }
+    out
 }
 
 /// A git command on a repository: only that one, whatever this process's environment
@@ -424,6 +448,12 @@ mod tests {
             Some("modules/sub/refs/wormdrive/conflicts/desk/tags/v1")
         );
         assert_eq!(conflict_ref("refs/wormdrive/conflicts/a/heads/main", "b"), None);
+        let free = |c: &str, used: &'static str| free_conflict_ref(c, "1a", move |p, _| p == used);
+        let c = "modules/s/refs/wormdrive/conflicts/a/heads/f/x";
+        assert_eq!(free(c, ""), c);
+        assert_eq!(free(c, c), format!("{c}-1a"));
+        let dir = "modules/s/refs/wormdrive/conflicts/a/heads/f";
+        assert_eq!(free(c, dir), format!("{dir}-1a/x"));
         assert_eq!(conflict_ref("HEAD", "b"), None);
     }
 
@@ -527,6 +557,12 @@ mod tests {
             2222222222222222222222222222222222222222 refs/tags/v1\n\
             ^3333333333333333333333333333333333333333\n";
         let m = packed_refs(p);
+        for bad in
+            ["../x", "refs/heads/../../x", "refs/heads/.x", "refs//x", "refs/x.lock", "refs/a b", "/etc/x", "refs/x/"]
+        {
+            let line = format!("{} {bad}\n", "ab".repeat(20));
+            assert!(packed_refs(line.as_bytes()).is_empty(), "{bad}");
+        }
         assert_eq!(m.len(), 2);
         assert_eq!(m["refs/tags/v1"], "2222222222222222222222222222222222222222");
     }

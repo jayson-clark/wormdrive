@@ -461,3 +461,140 @@ fn config_stays_local_and_late_joiners_get_the_index() {
     });
     assert_eq!(git_ok(&rc, &["status", "--short"]), "");
 }
+
+/// A commit adding `text` to `file`; returns its id.
+fn commit(dir: &Path, file: &str, text: &str) -> String {
+    let p = dir.join(file);
+    let old = fs::read_to_string(&p).unwrap_or_default();
+    fs::write(&p, format!("{old}{text}\n")).unwrap();
+    git_ok(dir, &["add", "-A"]);
+    git_ok(dir, &["commit", "-qm", text]);
+    head(dir)
+}
+
+/// `feature` is a file under `refs/heads` where `feature/y` needs a directory.
+#[test]
+fn a_branch_can_become_a_directory_of_branches() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, b) = two_devices(t.path());
+    let (l, d) = (a.folder.join("repo"), b.folder.join("repo"));
+    let same = |what: &str| {
+        wait_for(what, Duration::from_secs(20), &[&a, &b], || same_repo(&l, &d));
+    };
+    git_ok(&l, &["branch", "feature"]);
+    same("the branch");
+    git_ok(&l, &["branch", "-m", "feature", "feature/y"]);
+    same("feature -> feature/y");
+    commit(&l, "later", "after the rename");
+    same("a commit after the rename");
+    git_ok(&l, &["branch", "-m", "feature/y", "feature"]);
+    same("feature/y -> feature");
+    assert!(refs(&d).contains("refs/heads/feature "));
+}
+
+/// The laptop's branch loses twice before anyone merges: both commits stay reachable.
+#[test]
+fn a_second_divergence_keeps_the_first_ones_commit() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, mut b) = two_devices(t.path());
+    let (l, d) = (a.folder.join("repo"), b.folder.join("repo"));
+    let mut lost = Vec::new();
+    for i in 0..2 {
+        b.stop();
+        lost.push(commit(&l, "l", &format!("laptop {i}")));
+        std::thread::sleep(Duration::from_millis(1200));
+        let won = commit(&d, "d", &format!("desktop {i}")); // later, so it wins
+        b.start_with(&["-v"]);
+        wait_for("the desktop's commit", Duration::from_secs(30), &[&a, &b], || {
+            same_repo(&l, &d) && git_ok(&l, &["rev-parse", "main"]) == won
+        });
+        for dir in [&l, &d] {
+            for c in &lost {
+                let on = git_ok(dir, &["for-each-ref", "--contains", c, "--format=%(refname)"]);
+                assert!(!on.is_empty(), "{c} is on no ref in {} after round {i}:\n{}", dir.display(), refs(dir));
+            }
+        }
+    }
+}
+
+/// A `packed-refs` that lost a conflict can name anything; only refs are kept from it.
+#[test]
+fn packed_refs_cant_name_files_outside_the_repository() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, mut b) = two_devices(t.path());
+    let (l, d) = (a.folder.join("repo"), b.folder.join("repo"));
+    for r in ["old", "keep"] {
+        git_ok(&l, &["branch", r]);
+    }
+    git_ok(&l, &["pack-refs", "--all"]);
+    wait_for("the branches", Duration::from_secs(20), &[&a, &b], || same_repo(&l, &d));
+    let victims = [t.path().join("victim"), a.home.join("victim"), b.home.join("victim"), a.folder.join("victim")];
+    for v in &victims {
+        fs::write(v, "precious\n").unwrap();
+    }
+    b.stop();
+    let p = l.join(".git/packed-refs");
+    let mut s = fs::read_to_string(&p).unwrap();
+    for up in 4..12 {
+        s += &format!("{} refs/heads/{}victim\n", "ab".repeat(20), "../".repeat(up));
+    }
+    fs::remove_file(&p).unwrap();
+    fs::write(&p, s).unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    git_ok(&d, &["branch", "-D", "old"]); // later, so its packed-refs wins
+    b.start_with(&["-v"]);
+    wait_for("the conflict to settle", Duration::from_secs(30), &[&a, &b], || {
+        fs::read(l.join(".git/packed-refs")).unwrap() == fs::read(d.join(".git/packed-refs")).unwrap()
+    });
+    std::thread::sleep(Duration::from_secs(2)); // the losing side is merged after that
+    for v in &victims {
+        assert_eq!(fs::read_to_string(v).unwrap(), "precious\n", "{} was overwritten", v.display());
+    }
+    fsck(&d).unwrap();
+}
+
+/// `feature` here and `feature/x` there can't both exist. The one that goes is kept as a
+/// conflict ref, also when the name for that is taken the same way.
+#[test]
+fn a_branch_and_a_directory_of_branches_conflict() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, mut b) = two_devices(t.path());
+    let (l, d) = (a.folder.join("repo"), b.folder.join("repo"));
+    git_ok(&l, &["branch", "feature/x"]);
+    wait_for("the branch", Duration::from_secs(20), &[&a, &b], || same_repo(&l, &d));
+    b.stop();
+    git_ok(&l, &["branch", "-m", "feature/x", "feature"]);
+    git_ok(&l, &["checkout", "-q", "feature"]);
+    let lost = commit(&l, "l", "laptop work");
+    git_ok(&l, &["checkout", "-q", "main"]);
+    std::thread::sleep(Duration::from_millis(1200));
+    git_ok(&d, &["checkout", "-q", "feature/x"]);
+    let won = commit(&d, "d", "desktop work");
+    git_ok(&d, &["checkout", "-q", "main"]);
+    b.start_with(&["-v"]);
+    wait_for("the merge", Duration::from_secs(30), &[&a, &b], || {
+        same_repo(&l, &d) && refs(&l).contains("refs/wormdrive/conflicts/")
+    });
+    for c in [&lost, &won] {
+        let on = git_ok(&d, &["for-each-ref", "--contains", c, "--format=%(refname)"]);
+        assert!(!on.is_empty(), "{c} is on no ref:\n{}", refs(&d));
+    }
+    assert!(refs(&d).contains("refs/heads/feature/x"), "{}", refs(&d));
+
+    // `conflicts/laptop/heads/feature` is in the way of `…/feature/x`.
+    b.stop();
+    git_ok(&l, &["checkout", "-q", "feature/x"]);
+    let lost2 = commit(&l, "l2", "more laptop work");
+    std::thread::sleep(Duration::from_millis(1200));
+    git_ok(&d, &["checkout", "-q", "feature/x"]);
+    let won2 = commit(&d, "d2", "more desktop work");
+    b.start_with(&["-v"]);
+    wait_for("the second merge", Duration::from_secs(30), &[&a, &b], || {
+        same_repo(&l, &d) && git_ok(&l, &["rev-parse", "feature/x"]) == won2
+    });
+    for c in [&lost, &lost2, &won2] {
+        let on = git_ok(&l, &["for-each-ref", "--contains", c, "--format=%(refname)"]);
+        assert!(!on.is_empty(), "{c} is on no ref:\n{}", refs(&l));
+    }
+    fsck(&l).unwrap();
+}

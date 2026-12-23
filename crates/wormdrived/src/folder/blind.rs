@@ -82,11 +82,11 @@ impl FolderActor {
         let folder = self.folder.replica.folder();
         self.rt.spawn(async move {
             let c2 = ctx.clone();
-            let ids = tokio::task::spawn_blocking(move || c2.ro.lock().expect("ro index").live_chunks().ok())
+            let live = tokio::task::spawn_blocking(move || c2.ro.lock().expect("ro index").live_chunks().ok())
                 .await
                 .ok()
                 .flatten();
-            let Some(ids) = ids else { return };
+            let Some((knows, ids)) = live else { return };
             let at_ns = now_ns();
             let parts: Vec<&[ChunkId]> = if ids.is_empty() { vec![&[]] } else { ids.chunks(LIVESET_PART).collect() };
             let n = parts.len();
@@ -97,6 +97,7 @@ impl FolderActor {
                         folder,
                         device: ctx.signer.id(),
                         at_ns,
+                        knows: knows.clone(),
                         part: i as u32,
                         last: i + 1 == n,
                         ids: part.to_vec(),

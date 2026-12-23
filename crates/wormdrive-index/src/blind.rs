@@ -12,15 +12,20 @@ pub struct SealedLoc {
 }
 
 impl Index {
-    /// When the current live set was made (blind peers).
+    /// When the current live set came in (blind peers).
     pub fn liveset_at(&self) -> Result<Option<i64>> {
         self.meta_i64("liveset_at")
     }
 
     /// Every chunk the folder's state still references (docs/internals/networking.md, "Garbage
-    /// collection on blind peers"): tracked files, trash, and records waiting to be
-    /// applied. Sorted.
-    pub fn live_chunks(&self) -> Result<Vec<ChunkId>> {
+    /// collection on blind peers"): tracked files, trash, records waiting to be applied,
+    /// and the synced version of files that aren't like it here (ignored on this device,
+    /// or changed and not published yet). Sorted. And the log entries that's according
+    /// to: what later ones reference isn't known.
+    pub fn live_chunks(&self) -> Result<(wormdrive_core::wire::Frontier, Vec<ChunkId>)> {
+        // All of it as of one moment.
+        let _snapshot = self.conn.unchecked_transaction()?;
+        let knows = self.frontier()?;
         let mut ids: std::collections::BTreeSet<ChunkId> = std::collections::BTreeSet::new();
         let mut stmt = self.conn.prepare_cached(
             "SELECT chunk_id FROM chunks UNION SELECT chunk_id FROM trash_chunks UNION SELECT chunk_id FROM kept",
@@ -31,14 +36,29 @@ impl Index {
             }
         }
         let mut stmt = self.conn.prepare_cached(
-            "SELECT log.record FROM pending JOIN log ON log.origin_dev = pending.origin_dev AND log.seq = pending.seq",
+            "SELECT log.record FROM pending JOIN log ON log.origin_dev = pending.origin_dev AND log.seq = pending.seq
+             UNION ALL
+             SELECT log.record FROM files JOIN log ON log.origin_dev = files.origin_dev AND log.seq = files.origin_seq
+             WHERE files.local_state != 0",
         )?;
         for b in stmt.query_map([], |r| r.get::<_, Option<Vec<u8>>>(0))? {
             if let Some(r) = b?.and_then(|b| Record::from_bytes(&b).ok()) {
                 ids.extend(r.chunks.iter().map(|(id, _)| *id));
             }
         }
-        Ok(ids.into_iter().collect())
+        Ok((knows, ids.into_iter().collect()))
+    }
+
+    /// Those of `ids` that aren't stored (blind peers).
+    pub fn sealed_missing(&self, ids: &[ChunkId]) -> Result<Vec<ChunkId>> {
+        let mut stmt = self.conn.prepare_cached("SELECT 1 FROM sealed WHERE chunk_id = ?1")?;
+        let mut out = Vec::new();
+        for id in ids {
+            if !stmt.exists([&id.0[..]])? {
+                out.push(*id);
+            }
+        }
+        Ok(out)
     }
 
     pub fn sealed_get(&self, id: &ChunkId) -> Result<Option<SealedLoc>> {
@@ -172,6 +192,14 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// It was sent again: count its age from now.
+    pub fn sealed_touch(&mut self, id: &ChunkId, stored_ns: i64) -> Result<()> {
+        self.tx
+            .prepare_cached("UPDATE sealed SET stored_ns = ?2 WHERE chunk_id = ?1")?
+            .execute(params![&id.0[..], stored_ns])?;
+        Ok(())
+    }
+
     pub fn sealed_remove(&mut self, id: &ChunkId) -> Result<()> {
         self.tx.prepare_cached("DELETE FROM sealed WHERE chunk_id = ?1")?.execute([&id.0[..]])?;
         Ok(())
@@ -209,7 +237,15 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// Make `ids` the live set, and drop staged parts of live sets up to `at_ns`.
+    /// Drop the parts of `device`'s live sets, but those of the one made at `except`.
+    pub fn liveset_parts_remove(&mut self, device: &DeviceId, except: Option<i64>) -> Result<()> {
+        self.tx
+            .prepare_cached("DELETE FROM liveset_parts WHERE device = ?1 AND at_ns IS NOT ?2")?
+            .execute(params![&device.0[..], except])?;
+        Ok(())
+    }
+
+    /// Make `ids`, received at `at_ns`, the live set.
     pub fn liveset_replace(&mut self, at_ns: i64, ids: &[ChunkId]) -> Result<()> {
         self.tx.execute("DELETE FROM liveset", [])?;
         {
@@ -218,7 +254,6 @@ impl Writer<'_> {
                 stmt.execute([&id.0[..]])?;
             }
         }
-        self.tx.prepare_cached("DELETE FROM liveset_parts WHERE at_ns <= ?1")?.execute([at_ns])?;
         self.tx
             .prepare_cached(
                 "INSERT INTO meta (key, value) VALUES ('liveset_at', ?1)

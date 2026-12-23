@@ -44,7 +44,7 @@ pub struct Shared {
 /// Why a folder isn't synced.
 pub struct Skip {
     pub why: String,
-    /// It may be readable later (an unmounted disk).
+    /// It may work later (an unmounted disk).
     pub later: bool,
 }
 
@@ -83,7 +83,7 @@ pub struct OpenBlind {
 }
 
 /// Can the folder's files be listed? If not, why, in words for the user.
-pub fn readable(path: &Path) -> Result<()> {
+fn readable(path: &Path) -> Result<()> {
     match std::fs::read_dir(path).and_then(|mut d| d.next().transpose()) {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -95,6 +95,16 @@ pub fn readable(path: &Path) -> Result<()> {
         ),
         Err(e) => bail!("can't read {}: {e}", path.display()),
     }
+}
+
+/// Can the folder be synced: is it there, and what it was? If not, why.
+pub fn ready(f: &FolderConfig) -> Result<()> {
+    readable(&f.path)?;
+    let path = config::folder_dir(&f.folder_id()?)?.join("index.db");
+    if path.exists() {
+        wormdrive_scan::root::accept(&std::fs::canonicalize(&f.path)?, &Index::open(&path)?)?;
+    }
+    Ok(())
 }
 
 pub fn open(f: &FolderConfig, device_name: &str, signer: &DeviceKey) -> Result<Result<Opened, Skip>> {
@@ -126,6 +136,9 @@ pub fn open(f: &FolderConfig, device_name: &str, signer: &DeviceKey) -> Result<R
     let stored = keystore::load_folder_keys(&id)?;
     let keys = Arc::new(FolderKeys::new(id, &stored).with_context(|| format!("keys of folder {}", f.path.display()))?);
     let root = std::fs::canonicalize(&f.path).with_context(|| format!("folder {}", f.path.display()))?;
+    if let Err(e) = wormdrive_scan::root::accept(&root, &index) {
+        return Ok(Err(Skip { why: e.to_string(), later: true }));
+    }
     let replica = Replica::open(&mut index, Crypto { keys, signer: signer.clone(), root: folder_root }, device_name)?;
     let keys = replica.keys().clone();
     if keys.export().len() > stored.len() {

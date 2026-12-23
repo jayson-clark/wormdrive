@@ -29,7 +29,6 @@ use crate::log::{Log, bytes};
 /// Frontier consistency check.
 const RESYNC_EVERY: Duration = Duration::from_secs(300);
 /// Garbage collection (docs/internals/networking.md: chunks outside the live set go after 7 days).
-const GC_EVERY: Duration = Duration::from_secs(3600);
 pub const GC_GRACE_NS: i64 = 7 * 86_400 * 1_000_000_000;
 /// Live-set parts kept per live set (at 64k ids each: 64M chunks).
 const MAX_PARTS: u32 = 1024;
@@ -52,7 +51,6 @@ pub struct BlindActor {
     pub verbose: bool,
     names: HashMap<DeviceId, String>,
     next_resync: Instant,
-    next_gc: Instant,
 }
 
 impl BlindActor {
@@ -76,7 +74,6 @@ impl BlindActor {
             verbose,
             names: HashMap::new(),
             next_resync: now + RESYNC_EVERY,
-            next_gc: now + Duration::from_secs(60),
         }
     }
 
@@ -111,10 +108,6 @@ impl BlindActor {
                 self.next_resync = now + RESYNC_EVERY;
                 let out = self.folder.resync();
                 self.send(out);
-            }
-            if now >= self.next_gc {
-                self.next_gc = now + GC_EVERY;
-                self.gc();
             }
         }
     }
@@ -198,9 +191,10 @@ impl BlindActor {
         self.book.refresh();
     }
 
-    /// A part of a live set from a trusted member. Once every part of a live set
-    /// newer than ours is here, it becomes the live set: we tell the sender which
-    /// of its chunks we lack, and collect garbage.
+    /// A part of a live set from a trusted member. Once every part is here, we tell the
+    /// sender which of its chunks we lack. If it knew every entry we hold, it becomes the
+    /// live set, and what's garbage by it goes. Otherwise (a new device, one that was
+    /// away) it can't tell what the others still need, and nothing goes.
     fn on_liveset(&mut self, peer: DeviceId, l: LiveSet) {
         if l.folder != self.id()
             || l.device != peer
@@ -212,10 +206,11 @@ impl BlindActor {
             return;
         }
         let mut st = self.store.lock().expect("blind store");
-        if st.idx.liveset_at().ok().flatten().is_some_and(|at| at >= l.at_ns) {
-            return;
-        }
-        if st.idx.write(|w| w.liveset_part_put(l.at_ns, &l.device, l.part, l.last, &l.ids)).is_err() {
+        let stored = st.idx.write(|w| {
+            w.liveset_parts_remove(&l.device, Some(l.at_ns))?; // of one that was cut short
+            w.liveset_part_put(l.at_ns, &l.device, l.part, l.last, &l.ids)
+        });
+        if stored.is_err() {
             return;
         }
         let Ok(parts) = st.idx.liveset_parts(l.at_ns, &l.device) else { return };
@@ -226,10 +221,17 @@ impl BlindActor {
         }
         let ids: Vec<ChunkId> = parts.into_iter().flat_map(|(_, _, ids)| ids).collect();
         let n = ids.len();
-        if let Err(e) = st.idx.write(|w| w.liveset_replace(l.at_ns, &ids)) {
+        // By our own clock and what the sender knew, not by when it says it was made: a
+        // device whose clock is ahead would shut out all others.
+        let unknown = self.folder.replica.unknown_to(&l.knows);
+        let res = st.idx.write(|w| {
+            w.liveset_parts_remove(&l.device, None)?;
+            if unknown == 0 { w.liveset_replace(now_ns(), &ids) } else { Ok(()) }
+        });
+        if let Err(e) = res {
             return self.log.line(&format!("{}: storing the live set failed: {e}", self.label));
         }
-        let missing = st.idx.liveset_missing().unwrap_or_default();
+        let missing = st.idx.sealed_missing(&ids).unwrap_or_default();
         drop(st);
         if self.verbose || !missing.is_empty() {
             self.log.line(&format!(
@@ -242,15 +244,17 @@ impl BlindActor {
         for part in missing.chunks(LIVESET_PART) {
             self.net.send(&peer, self.id(), FolderMsg::Missing(part.to_vec()));
         }
-        self.gc();
+        if unknown == 0 {
+            self.gc();
+        } else if self.verbose {
+            let name = self.name(&peer);
+            self.log.line(&format!("{}: {name} doesn't know {unknown} change(s) yet; dropping nothing", self.label));
+        }
     }
 
+    /// Only right after a live set came in: content pushed later isn't in it.
     fn gc(&mut self) {
         let mut st = self.store.lock().expect("blind store");
-        // No live set yet: nothing is known to be garbage.
-        if !st.idx.liveset_at().ok().flatten().is_some() {
-            return;
-        }
         let before = now_ns() - GC_GRACE_NS;
         let BlindStore { idx, packs } = &mut *st;
         match packs.gc(idx, before) {

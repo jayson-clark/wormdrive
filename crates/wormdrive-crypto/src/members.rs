@@ -332,7 +332,11 @@ impl Membership {
 
 /// The members reachable from the roots through entries whose signer is a trusted
 /// member, leaving out `removed` devices and what they signed. One entry per
-/// device: the earliest, then the smallest signature (so names agree everywhere).
+/// device: a trusted one, then the earliest, then the smallest signature (so names
+/// agree everywhere). Trusted first, because whoever signs an entry picks its time: a
+/// removed device could otherwise make its remover a blind member after the fact, and
+/// so void its own removal. It also means trust only grows in here, so the order the
+/// entries are looked at doesn't matter.
 fn tree<'a>(
     roots: &[DeviceId],
     entries: impl Iterator<Item = &'a MemberEntry> + Clone,
@@ -355,7 +359,10 @@ fn tree<'a>(
             }
             let better = match members.get(&e.device) {
                 None => true,
-                Some(old) => (e.at_ns, &e.signature) < (old.at_ns, &old.signature),
+                Some(old) => {
+                    let rank = |m: &MemberEntry| (m.role != Role::Trusted, m.at_ns);
+                    (rank(e), &e.signature) < (rank(old), &old.signature)
+                }
             };
             if better {
                 members.insert(e.device, e.clone());
@@ -390,6 +397,31 @@ mod tests {
         assert_eq!(m.get(&c.id()).unwrap().name, "c");
         // Again: nothing new.
         assert!(m.add([ga, ab, bc]).is_empty());
+    }
+
+    /// A removed device can still sign entries dated before its removal. Making its
+    /// remover a blind member must not void what that did.
+    #[test]
+    fn a_removed_device_cant_demote_its_remover() {
+        let (a, b, t) = (DeviceKey::generate(), DeviceKey::generate(), DeviceKey::generate());
+        for (remover, evil_role) in [(&a, Role::Blind), (&b, Role::Blind)] {
+            let mut m = Membership::new(F, a.root_id());
+            m.add([
+                sign_member(&a, F, &a.identity(), "a", Role::Trusted, 1),
+                sign_member(&a, F, &b.identity(), "b", Role::Trusted, 2),
+                sign_member(&a, F, &t.identity(), "t", Role::Trusted, 3),
+            ]);
+            m.add_removals([sign_removal(remover, F, t.id(), vec![], 10)]);
+            assert!(!m.is_trusted(&t.id()));
+            m.add([sign_member(&t, F, &remover.identity(), "x", evil_role, 0)]);
+            assert!(!m.is_trusted(&t.id()), "back in");
+            assert!(m.is_trusted(&remover.id()), "demoted");
+            // The other way around: the entry is known before the removal arrives.
+            let mut m2 = Membership::new(F, a.root_id());
+            m2.add(m.all().cloned().collect::<Vec<_>>());
+            m2.add_removals(m.all_removals().cloned().collect::<Vec<_>>());
+            assert!(!m2.is_trusted(&t.id()) && m2.is_trusted(&remover.id()));
+        }
     }
 
     #[test]

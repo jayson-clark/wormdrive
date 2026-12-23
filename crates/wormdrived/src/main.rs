@@ -30,8 +30,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use wormdrive_chunk::{ChunkId, ChunkKey};
-use wormdrive_core::config::{self, Config};
-use wormdrive_core::config::{LearnedAddrs, NetMode};
+use wormdrive_core::config::{self, Config, FolderConfig, LearnedAddrs, NetMode};
 use wormdrive_core::control::{self, FolderState, FolderStatus, Request};
 use wormdrive_core::{DeviceId, FolderId};
 use wormdrive_crypto::{DeviceKey, FolderKeys, keystore};
@@ -45,7 +44,7 @@ use crate::folder::{Ev, FolderOpts};
 use crate::guard::GuardConfig;
 use crate::hub::Hub;
 use crate::log::Log;
-use crate::open::{Opened, Shared, Skip, folder_status, open, readable};
+use crate::open::{Opened, Shared, Skip, folder_status, open, ready};
 
 /// How often to ask Tailscale for its view of the tailnet.
 const TAILNET_EVERY: Duration = Duration::from_secs(30);
@@ -196,6 +195,7 @@ fn main() {
     if let Some(p) = &last_error {
         let _ = std::fs::remove_file(p);
     }
+    raise_file_limit();
     let end = run(&args);
     if let Some(p) = &last_error {
         let _ = match &end {
@@ -218,6 +218,22 @@ fn main() {
         Err(e) => {
             eprintln!("wormdrived: {e:#}");
             std::process::exit(1);
+        }
+    }
+}
+
+/// Files this process may have open: what the system allows, not the low limit programs
+/// start with (256 under launchd, 1,024 under systemd). A first sync writes a hundred
+/// files at a time in each folder.
+fn raise_file_limit() {
+    /// macOS refuses more than this (`OPEN_MAX`), also when it says there's no limit.
+    const MOST: libc::rlim_t = 10_240;
+    // SAFETY: both calls only use `l`.
+    unsafe {
+        let mut l: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 && l.rlim_cur < l.rlim_max.min(MOST) {
+            l.rlim_cur = l.rlim_max.min(MOST);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &l);
         }
     }
 }
@@ -393,13 +409,13 @@ fn run(args: &Args) -> Result<End> {
         );
     }
     // Folders that couldn't be read: look again later.
-    let mut unreadable: Vec<PathBuf> = Vec::new();
+    let mut unreadable: Vec<FolderConfig> = Vec::new();
     for f in &cfg.folders {
         match open(f, &cfg.device.name, &signer)? {
             Err(Skip { why, later }) => {
                 log.line(&format!("wormdrived: skipping {}: {why}", f.path.display()));
                 hub.set_folder(FolderStatus { state: FolderState::Error, error: Some(why), ..folder_status(f) });
-                unreadable.extend(later.then(|| f.path.clone()));
+                unreadable.extend(later.then(|| f.clone()));
                 continue;
             }
             Ok(Opened::Blind(b)) => {
@@ -434,7 +450,9 @@ fn run(args: &Args) -> Result<End> {
     }
     let idle = folders.is_empty() && blind_folders.is_empty();
     if idle {
-        log.line("no folders to sync yet; add one with `worm folder create <dir>` or `worm join`");
+        if unreadable.is_empty() {
+            log.line("no folders to sync yet; add one with `worm folder create <dir>` or `worm join`");
+        }
         return Ok(wait(&rt, args, &mut term, &mut requested, &unreadable));
     }
     let tailnet = if mode == NetMode::LanOnly { None } else { tailscale::status() };
@@ -573,7 +591,7 @@ fn wait(
     args: &Args,
     term: &mut tokio::signal::unix::Signal,
     requested: &mut tokio::sync::mpsc::UnboundedReceiver<Request>,
-    unreadable: &[PathBuf],
+    unreadable: &[FolderConfig],
 ) -> End {
     rt.block_on(async {
         let mut retry = tokio::time::interval(RETRY_FOLDERS);
@@ -584,7 +602,7 @@ fn wait(
                 _ = term.recv() => return End::Terminated,
                 Some(r) = requested.recv() => return if r == Request::Stop { End::Stop } else { End::Reload },
                 _ = retry.tick(), if !unreadable.is_empty() => {
-                    if unreadable.iter().any(|p| readable(p).is_ok()) {
+                    if unreadable.iter().any(|f| ready(f).is_ok()) {
                         return End::Reload;
                     }
                 }
@@ -596,4 +614,22 @@ fn wait(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_low_file_limit_is_raised() {
+        let get = || {
+            let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            // SAFETY: only writes `l`.
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) }, 0);
+            l
+        };
+        let low = libc::rlimit { rlim_cur: 200, ..get() };
+        // SAFETY: only reads `low`.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
+        super::raise_file_limit();
+        assert_eq!(get().rlim_cur, low.rlim_max.min(10_240));
+    }
 }

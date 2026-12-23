@@ -85,3 +85,39 @@ fn device_key_is_created_once() {
     assert!(ids[0].0, "{}", ids[0].1);
     assert!(ids.iter().all(|i| *i == ids[0]), "{ids:?}");
 }
+
+/// `--at` brings back what was there at the time, not what had been replaced by then.
+#[test]
+fn restore_at_a_time() {
+    let t = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(t.path()).unwrap();
+    let code = home.join("code");
+    std::fs::create_dir_all(&code).unwrap();
+    assert!(worm(&home, &home, &["folder", "create", code.to_str().unwrap()]).0);
+    let id = std::fs::read_dir(home.join("data/keys")).unwrap().next().unwrap().unwrap().file_name();
+    let dir = home.join("data/folders").join(id);
+    let mut idx = wormdrive_index::Index::open(&dir.join("index.db")).unwrap();
+    // v1 was replaced three hours ago, v2 ten minutes ago (by a bad change).
+    for (name, text, mins) in [("20260101T0000", "v1", 180), ("20260101T0001", "v2", 10)] {
+        std::fs::create_dir_all(dir.join("trash").join(name)).unwrap();
+        std::fs::write(dir.join("trash").join(name).join("notes"), text).unwrap();
+        let e = wormdrive_index::TrashEntry {
+            trash_path: format!("{name}/notes"),
+            path: "notes".into(),
+            at_ns: wormdrive_core::now_ns() - mins * 60 * 1_000_000_000,
+            kind: wormdrive_core::FileKind::File,
+            size: 2,
+            content_hash: None,
+        };
+        idx.write(|w| w.trash_add(&e, false)).unwrap();
+    }
+    for (at, want) in [("4h", "v1"), ("1h", "v2"), ("11m", "v2")] {
+        let to = home.join(at);
+        let (ok, text) = worm(&home, &code, &["restore", "notes", "--at", at, "--to", to.to_str().unwrap()]);
+        assert!(ok, "{at}: {text}");
+        assert_eq!(std::fs::read_to_string(to.join("notes")).unwrap(), want, "{at}");
+    }
+    let (ok, text) = worm(&home, &code, &["restore", "notes", "--at", "5m"]);
+    assert!(!ok && text.contains("since then"), "{text}");
+    assert!(worm(&home, &code, &["restore", "notes", "--at", "1h", "--list"]).1.lines().count() == 1);
+}

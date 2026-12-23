@@ -97,9 +97,17 @@ For each record to apply (or each batch, atomically as far as possible):
 2. **Assemble content** into a temp file in the **same directory**: `.~wd-<random>.tmp` (hard-excluded from sync, ignored by the watcher). Same directory means same filesystem, so the rename is atomic.
 3. Verify the full `content_hash`.
 4. Set mode (exec bit) and mtime.
-5. **Move the current file to trash** (`folders/<id>/trash/<timestamp>/<path>`), by hard link where possible so it's free.
-6. Record the expected stat in the index (echo suppression), then `rename(tmp, target)`.
-7. fsync the directory on Linux. On macOS use `F_FULLFSYNC` only for `.git` batches, where durability matters more than latency.
+5. **Get the content onto the disk** before the rename, or a power cut could leave an empty file, which would then look like a local edit. On Linux that's `fdatasync` for each file. On macOS it's `fsync` for each, then one `F_BARRIERFSYNC` for all files staged so far: the disk may write later, but not in another order.
+6. **Swap** the temp file with the current one in one step (`renameat2(RENAME_EXCHANGE)`, `renamex_np(RENAME_SWAP)`), then look at what came out. If it isn't what the index says, someone saved the file just now: it goes back, and step 1 starts over. If nothing was there, a rename that doesn't replace anything does the same.
+7. **Move what came out to trash** (`folders/<id>/trash/<timestamp>/<path>`), a rename where possible.
+8. Record the new file's stat in the index (echo suppression). If the file at the path isn't the one just put there, it was saved again, and the row is marked so that the next scan reads it.
+9. Sync the directories before the index says the files are there. A `.git` batch on macOS ends with `F_FULLFSYNC`, which waits for the disk itself.
+
+Filesystems without a swap (exFAT, some network mounts) copy the current file to trash first and check it again right before the rename. A save in the few microseconds between those two is lost.
+
+A program that writes into a file it already had open, rather than saving a new one, can still be writing after the swap. What it writes then ends up in trash.
+
+Nothing is written below a **symlink**: that's outside the folder. If a parent directory of the target is one on this device, the file waits.
 
 **Deletions** go through trash as well. **Directories** are created as needed and removed only when empty and tombstoned.
 
@@ -127,7 +135,7 @@ Edit-vs-delete conflicts: **the edit wins**, and the file comes back. Losing an 
 
 ### Case collisions
 
-If `README.md` and `readme.md` both exist remotely and this device's filesystem is case-insensitive, the second one gets marked `conflict` in the index and isn't written. A notification asks the user to rename one of them. The other devices are unaffected.
+If `README.md` and `readme.md` both exist remotely and this device's filesystem is case-insensitive, the second one gets marked `conflict` in the index and isn't written. The same goes for what's in `lib/` if this device has a `Lib/`. A notification asks the user to rename one of them. The other devices are unaffected.
 
 *M3:* the path goes into the index's `collisions` table (not `files`, so a scan never mistakes it for a deletion) and its records stay pending. The daemon re-checks every 10 s and applies them once the other name is gone. `worm status` lists them.
 

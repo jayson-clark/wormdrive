@@ -7,6 +7,7 @@
 //!   the watcher, touching only the index rows in scope.
 
 pub mod live;
+pub mod root;
 pub mod walk;
 
 use std::collections::{HashMap, HashSet};
@@ -41,6 +42,10 @@ const UNSTABLE_BACKOFF: &[Duration] =
 pub enum Error {
     #[error(transparent)]
     Index(#[from] wormdrive_index::Error),
+    /// The folder's root isn't there, or isn't the directory it was ([`root`]). Nothing
+    /// was committed.
+    #[error("{0}")]
+    Root(String),
 }
 
 #[derive(Debug, Default, Clone)]
@@ -316,7 +321,13 @@ pub(crate) fn reconcile(
             continue;
         }
         let syncable = |m: &std::fs::Metadata| m.is_file() || m.is_dir() || m.file_type().is_symlink();
-        let exists = on_disk.lstat(&rel).is_some_and(|m| syncable(&m));
+        let exists = match on_disk.lstat(&rel) {
+            Ok(m) => m.is_some_and(|m| syncable(&m)),
+            Err(e) => {
+                report.walk.failed.push((rel, e.to_string()));
+                continue;
+            }
+        };
         if p.local_state == LocalState::Ignored {
             if !exists {
                 // Was untracked anyway: forget it. Other devices' version comes back if
@@ -354,6 +365,8 @@ pub(crate) fn reconcile(
 
     let t = Instant::now();
     if !writes.is_empty() || !removals.is_empty() {
+        // After everything was looked at: the disk may have gone meanwhile.
+        root::check(root, index)?;
         index.write(|w| {
             for (r, chunks) in &writes {
                 w.upsert_file(r)?;
@@ -375,6 +388,9 @@ pub(crate) fn reconcile(
             }
             Ok(())
         })?;
+        if !removals.is_empty() {
+            root::settled(index)?;
+        }
     }
     report.timings.commit += t.elapsed();
     Ok(())

@@ -120,14 +120,20 @@ impl Applier {
         }
 
         // 2. git isn't running, and can't start writing while we do.
-        let abs_git = self.abs(git_dir);
-        if !abs_git.is_dir()
-            && let Err(e) = self.ensure_dir(&format!("{git_dir}/index"), &mut created)
-        {
-            res.busy = Some(format!("can't create {git_dir}: {e}"));
-            res.outcomes.extend(ok.into_iter().map(|job| Outcome::Unavailable { job }));
-            return res;
-        }
+        let dir = self.abs(git_dir).and_then(|abs| {
+            if !abs.is_dir() {
+                self.ensure_dir(&format!("{git_dir}/index"), &mut created)?;
+            }
+            Ok(abs)
+        });
+        let abs_git = match dir {
+            Ok(abs) => abs,
+            Err(e) => {
+                res.busy = Some(format!("can't create {git_dir}: {e}"));
+                res.outcomes.extend(ok.into_iter().map(|job| Outcome::Unavailable { job }));
+                return res;
+            }
+        };
         let lock = match wormdrive_git::find_lock(&abs_git) {
             Some(l) => Err(l.display().to_string()),
             None => match wormdrive_git::IndexLock::take(&abs_git) {
@@ -205,6 +211,7 @@ impl Applier {
                 Err(e) => eprintln!("wormdrive: removing stale {rel}: {e}"),
             }
         }
+        self.sync_repo(&abs_git);
         drop(lock);
         res
     }
@@ -221,12 +228,20 @@ impl Applier {
         let folder_git = wormdrive_git::git_dir(repo);
         // The (sub)module's git directory, on disk and as a folder path.
         let gd_rel = format!("{folder_git}/{}", prefix.trim_end_matches('/')).trim_end_matches('/').to_string();
-        let gd = self.abs(&gd_rel);
+        let gd = self.abs(&gd_rel)?;
         // `oid` is lost if what the ref says now doesn't contain it.
         let keep = |name: &str, oid: &str, author: ShortId, res: &mut GitApplied| -> io::Result<()> {
             let Some(cref) = conflict_ref(name, &names(author)) else { return Ok(()) };
-            let rel = format!("{gd_rel}/{cref}");
-            let abs = self.abs(&rel);
+            // One kept earlier that nobody has merged yet stays, unless this contains it.
+            let taken = |p: &str, last: bool| {
+                let Ok(abs) = self.abs(&format!("{gd_rel}/{p}")) else { return false };
+                let Ok(md) = fs::symlink_metadata(&abs) else { return false };
+                let value = || fs::read_to_string(&abs).unwrap_or_default();
+                let replaces = |kept: &str| kept == oid || wormdrive_git::is_ancestor(&gd, kept, oid);
+                if last { md.is_dir() || !replaces(value().trim()) } else { !md.is_dir() }
+            };
+            let rel = format!("{gd_rel}/{}", wormdrive_git::free_conflict_ref(&cref, &oid[..6], taken));
+            let abs = self.abs(&rel)?;
             if fs::read_to_string(&abs).is_ok_and(|s| s.trim() == oid) {
                 return Ok(());
             }
@@ -257,7 +272,7 @@ impl Applier {
                 }
             }
             Role::Reflog => {
-                let abs = self.abs(path);
+                let abs = self.abs(path)?;
                 let mut merged = fs::read(&abs).unwrap_or_default();
                 let before = merged.clone();
                 for (_, st) in losers {

@@ -88,6 +88,11 @@ impl Hub {
         });
     }
 
+    /// Start over: read the config and open the folders again.
+    pub fn reload(&self) {
+        let _ = self.requests.send(Request::Reload);
+    }
+
     fn wait_loaded(&self) {
         let s = self.state.lock().expect("hub");
         let _ = self.changed.wait_timeout_while(s, Duration::from_secs(30), |s| !s.loaded).expect("hub");
@@ -192,7 +197,12 @@ pub fn serve(hub: Arc<Hub>) -> Result<()> {
     let l = UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     std::thread::Builder::new().name("control".into()).spawn(move || {
-        for s in l.incoming().flatten() {
+        for s in l.incoming() {
+            let Ok(s) = s else {
+                // Too many open files, say: that won't pass by asking again at once.
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            };
             let hub = hub.clone();
             let _ = std::thread::Builder::new().name("control-client".into()).spawn(move || client(&hub, s));
         }

@@ -50,6 +50,8 @@ const RETRY: Duration = Duration::from_secs(2);
 const STALE_LOCK: Duration = Duration::from_secs(600);
 /// Say so when a lock file holds back changes from another device this long.
 const APPLY_LOCK: Duration = Duration::from_secs(10);
+/// Say so when changes from another device can't be written for this long.
+const APPLY_STUCK: Duration = Duration::from_secs(30);
 /// How long a repository waits for objects an incoming batch needs and no connected
 /// device has (often a `gc` on the other side is about to send them in a new pack)
 /// before applying without them.
@@ -76,6 +78,8 @@ pub struct GitState {
     pub refs_changed: bool,
     /// Lock files holding back an apply: since when, and whether we said so.
     apply_locked: HashMap<String, (Instant, bool)>,
+    /// Repositories whose changes can't be written: since when, and whether we said so.
+    stuck: HashMap<String, (Instant, bool)>,
     warned_worktrees: HashSet<String>,
     /// Repositories that can't be published, and why.
     failed: HashMap<String, String>,
@@ -413,6 +417,24 @@ impl FolderActor {
         }
     }
 
+    /// Say so, once, when a repository's changes couldn't be written for a while.
+    fn note_stuck(&mut self, gd: &str, blocked: Option<String>) {
+        let Some(why) = blocked else {
+            self.git.stuck.remove(gd);
+            return;
+        };
+        let e = self.git.stuck.entry(gd.to_string()).or_insert((Instant::now(), false));
+        if !e.1 && e.0.elapsed() >= APPLY_STUCK {
+            e.1 = true;
+            self.log.line(&format!(
+                "{}: changes to {} from other devices haven't been applied for {} s: {why}. Still trying",
+                self.label,
+                repo_name(gd),
+                APPLY_STUCK.as_secs()
+            ));
+        }
+    }
+
     /// Loose objects the plan would bring back (deleted here, and another device may
     /// still need them) that git can read here anyway: usually our own `gc` moved
     /// them into a pack. Those needn't be fetched or waited for.
@@ -613,6 +635,15 @@ impl FolderActor {
         if unavailable && res.busy.is_none() {
             self.git.wait_until.insert(gd.clone(), Instant::now() + BUSY_RETRY);
         }
+        let blocked = match (&res.busy, stale.first()) {
+            (Some(why), _) => Some(why.clone()),
+            (None, Some(p)) => Some(format!("{p} isn't what was last seen there")),
+            (None, None) => res.outcomes.iter().find_map(|o| match o {
+                Outcome::Unavailable { job } if !job.optional => Some(format!("{} can't be written", job.path)),
+                _ => None,
+            }),
+        };
+        self.note_stuck(&gd, blocked);
         let outcomes = res.outcomes.into_iter().filter(|o| !matches!(o, Outcome::Unavailable { .. })).collect();
         self.commit(outcomes);
         if index_done {

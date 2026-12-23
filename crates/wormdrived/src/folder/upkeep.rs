@@ -76,7 +76,7 @@ impl FolderActor {
     }
 
     pub(super) fn expire_trash(&mut self) {
-        let cutoff = now_ns() - (self.opts.trash_days as i64) * 86_400 * 1_000_000_000;
+        let cutoff = wormdrive_sync::trash::cutoff_ns(now_ns(), self.opts.trash_days);
         let trash = self.ctx.trash.clone();
         match wormdrive_sync::trash::expire(self.scanner.index_mut(), &trash, cutoff) {
             Ok(e) if e.entries > 0 => self.log.line(&format!(

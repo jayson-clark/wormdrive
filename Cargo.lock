@@ -4671,6 +4671,7 @@ version = "0.1.0-rc.1"
 dependencies = [
  "anyhow",
  "libc",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",

@@ -6,7 +6,9 @@
 use std::collections::HashMap;
 use std::fs::{Metadata, symlink_metadata};
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use crate::RelPath;
 
@@ -22,26 +24,53 @@ impl Disk {
     }
 
     /// `lstat`, if there's something with exactly this name, in directories (not
-    /// symlinks to them) with exactly these names.
-    pub fn lstat(&mut self, rel: &RelPath) -> Option<Metadata> {
+    /// symlinks to them) with exactly these names. `None` only if there's nothing: a
+    /// path that can't be looked at (no permission, a failing disk) is an error, not a
+    /// deleted file.
+    pub fn lstat(&mut self, rel: &RelPath) -> io::Result<Option<Metadata>> {
         let parent = rel.parent().unwrap_or_default();
-        if !self.real_dir(&parent) {
-            return None;
+        if !self.real_dir(&parent)? {
+            return Ok(None);
         }
-        lstat(&rel.to_path(&self.root)).ok()
+        match lstat(&rel.to_path(&self.root)) {
+            Ok(m) => Ok(Some(m)),
+            Err(e) if is_gone(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
-    fn real_dir(&mut self, dir: &RelPath) -> bool {
+    fn real_dir(&mut self, dir: &RelPath) -> io::Result<bool> {
         if dir.is_root() {
-            return true;
+            return Ok(true);
         }
         if let Some(r) = self.dirs.get(dir) {
-            return *r;
+            return Ok(*r);
         }
-        let real = self.lstat(dir).is_some_and(|m| m.is_dir());
+        let real = self.lstat(dir)?.is_some_and(|m| m.is_dir());
         self.dirs.insert(dir.clone(), real);
-        real
+        Ok(real)
     }
+}
+
+/// Does this error mean that nothing is there? A file where a parent directory should be
+/// is that too.
+pub fn is_gone(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+}
+
+/// Which directory is at `path`: its inode and when it was made. A mount point has
+/// another one than what's mounted there. (The device number isn't in it: it can change
+/// each time a disk is connected.)
+pub fn dir_id(path: &Path) -> io::Result<[u8; 24]> {
+    let md = std::fs::metadata(path)?;
+    if !md.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    let made = md.created().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    let mut id = [0; 24];
+    id[..8].copy_from_slice(&md.ino().to_le_bytes());
+    id[8..].copy_from_slice(&made.to_le_bytes());
+    Ok(id)
 }
 
 /// `lstat`, or `NotFound` if what's there is named differently (in case only).
@@ -104,9 +133,9 @@ mod tests {
         fs::hard_link(t.join("Dir/a"), t.join("Dir/b")).unwrap();
         std::os::unix::fs::symlink("Dir", t.join("link")).unwrap();
         let mut d = Disk::new(&t);
-        let mut there = |p: &str| d.lstat(&RelPath::new(p).unwrap()).is_some();
+        let mut there = |p: &str| d.lstat(&RelPath::new(p).unwrap()).unwrap().is_some();
         assert!(there("Dir/a") && there("Dir/b") && there("link"));
-        assert!(!there("dir") && !there("Dir/A") && !there("dir/a") && !there("link/a"));
+        assert!(!there("dir") && !there("Dir/A") && !there("dir/a") && !there("link/a") && !there("Dir/a/x"));
         fs::remove_dir_all(&t).unwrap();
     }
 }

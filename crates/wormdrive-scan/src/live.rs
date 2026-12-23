@@ -70,7 +70,13 @@ impl LiveScanner {
         let mut dir_known: HashMap<RelPath, bool> = HashMap::new();
         let mut disk = Disk::new(&root);
         for (p, _) in paths {
-            let md = disk.lstat(p);
+            let md = match disk.lstat(p) {
+                Ok(md) => md,
+                Err(e) => {
+                    walk.failed.push((p.clone(), e.to_string()));
+                    continue;
+                }
+            };
             let row = self.index.get_file(p.as_str())?;
             let tracked_dir = row.as_ref().is_some_and(is_tracked_dir);
             match &md {
@@ -105,7 +111,14 @@ impl LiveScanner {
                 continue;
             }
             let abs = s.to_path(&root);
-            let Some(md) = disk.lstat(s) else { continue }; // gone: rows become tombstones
+            let md = match disk.lstat(s) {
+                Ok(Some(md)) => md,
+                Ok(None) => continue, // gone: rows become tombstones
+                Err(e) => {
+                    walk.failed.push((s.clone(), e.to_string()));
+                    continue;
+                }
+            };
             match self.tree.lookup(s, md.is_dir()) {
                 // Rows become "newly ignored".
                 Lookup::Ignored { at, decision } => {

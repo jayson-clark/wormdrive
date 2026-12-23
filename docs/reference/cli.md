@@ -37,12 +37,21 @@
 
 | Command | What it does |
 | --- | --- |
-| `worm restore <path>` | Bring back what sync replaced or deleted. `--list` shows the versions, `--at 2h` picks one, `--to <dir>` puts it elsewhere |
+| `worm restore <path>` | Bring back what sync replaced or deleted. `--list` shows the versions, `--at 2h` picks the one that was in place two hours ago, `--to <dir>` puts it elsewhere |
 | `worm ignore <path>` | Stop syncing a path |
-| `worm allow <dir>` | Sync a directory the [big-directory guard](../guide/ignoring-files.md#big-directory-guard) held back |
+| `worm allow <dir>` | Sync a directory the [big-directory guard](../guide/ignoring-files.md#big-directory-guard) held back. On the folder itself: sync it although most of its files are gone (see [below](#a-folder-that-lost-its-files)) |
 | `worm check-ignore <path>...` | Whether paths sync, and the rule that decides |
 | `worm ls-ignored` | What's left out, with sizes |
 | `worm ls-rescued` | Files that sync although git ignores them |
+
+### A folder that lost its files
+
+If a folder turns out to be another directory than before, and most of its files aren't in it, it stops syncing instead of deleting them everywhere. Usually its disk isn't connected and what's there is the empty mount point: connect it, and syncing goes on within 15 seconds. The same goes for a folder that has none of its files left when Wormdrive starts.
+
+- If you erased the disk, run `worm folder remove <folder>`. Your other devices keep the files.
+- If you deleted the files and want them deleted everywhere, run `worm allow <folder>`.
+
+Files you delete while Wormdrive is running are never held back, however many.
 
 ## Recovery
 

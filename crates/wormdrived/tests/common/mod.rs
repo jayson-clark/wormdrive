@@ -82,14 +82,27 @@ impl Dev {
 
     /// Start the daemon with extra arguments. Each start appends to the log.
     pub fn start_with(&mut self, args: &[&str]) {
+        self.start_limited(args, None);
+    }
+
+    /// The same, with limits on open files: what it starts with, and what it may raise
+    /// that to.
+    pub fn start_limited(&mut self, args: &[&str], files: Option<(u64, u64)>) {
         let log = OpenOptions::new().create(true).append(true).open(self.home.join("daemon.log")).unwrap();
-        let child = self
-            .cmd(Path::new(env!("CARGO_BIN_EXE_wormdrived")))
-            .args(args)
-            .stdout(Stdio::from(log.try_clone().unwrap()))
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap();
+        let mut cmd = self.cmd(Path::new(env!("CARGO_BIN_EXE_wormdrived")));
+        if let Some((soft, hard)) = files {
+            use std::os::unix::process::CommandExt;
+            let l = libc::rlimit { rlim_cur: soft, rlim_max: hard };
+            // SAFETY: setrlimit is async-signal-safe and only reads `l`.
+            unsafe {
+                cmd.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NOFILE, &l) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                })
+            };
+        }
+        let child =
+            cmd.args(args).stdout(Stdio::from(log.try_clone().unwrap())).stderr(Stdio::from(log)).spawn().unwrap();
         self.daemon = Some(child);
     }
 
