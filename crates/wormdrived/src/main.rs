@@ -216,7 +216,11 @@ fn main() {
                 Ok(exe) => std::process::Command::new(exe).args(std::env::args_os().skip(1)).env(RELOADED, "1").exec(),
                 Err(e) => e,
             };
-            wormdrive_core::report(&format!("wormdrived: can't start again: {err}"));
+            let why = format!("can't start again: {err}");
+            if let Some(p) = &last_error {
+                let _ = std::fs::write(p, format!("{why}\n"));
+            }
+            wormdrive_core::report(&format!("wormdrived: {why}"));
             std::process::exit(1);
         }
         Ok(End::Terminated) if args.service => std::process::exit(TERMINATED),
@@ -530,11 +534,8 @@ fn run(args: &Args) -> Result<End> {
         if cfg.network.relays.is_empty() || mode != NetMode::Default { String::new() } else { ", own relays".into() },
         n_peers
     ));
-    if !folders.is_empty() && !config::data_dir()?.join("recovery-kit-made").exists() {
-        log.line(
-            "note: no recovery kit yet. If every device holding these folders' keys were lost, nothing could \
-             decrypt them. Run `worm recovery-kit` and keep the phrase on paper",
-        );
+    if let Some(note) = kit_note(&cfg) {
+        log.line(&note);
     }
     let book = Arc::new(PeerBook {
         access: access.clone(),
@@ -610,6 +611,30 @@ async fn watch_tailnet(book: Arc<PeerBook>) {
             book.refresh();
         }
     }
+}
+
+/// Is there a recovery kit, with every key?
+fn kit_note(cfg: &Config) -> Option<String> {
+    let trusted = cfg.folders.iter().filter(|f| !f.blind);
+    let keys: Vec<(FolderId, usize)> = trusted
+        .filter_map(|f| f.folder_id().ok())
+        .filter_map(|id| Some((id, keystore::load_folder_keys(&id).ok()?.len())))
+        .collect();
+    if keys.is_empty() {
+        return None;
+    }
+    let what = match wormdrive_crypto::recovery::kit_lacks(&keys) {
+        None => "no recovery kit yet".to_string(),
+        Some(l) if l.is_empty() => return None,
+        Some(l) => {
+            let ids: Vec<String> = l.iter().map(|id| id.to_hex()[..8].to_string()).collect();
+            format!("the last recovery kit doesn't have the newest keys of {}", ids.join(", "))
+        }
+    };
+    Some(format!(
+        "note: {what}. If every device holding a folder's keys were lost, nothing could decrypt it. Run `worm \
+         recovery-kit` and keep the phrase on paper"
+    ))
 }
 
 /// Run until something says to stop or start over.

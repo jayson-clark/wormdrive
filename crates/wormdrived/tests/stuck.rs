@@ -45,6 +45,35 @@ fn one_unavailable_file_holds_up_no_other() {
     });
 }
 
+/// With no one to ask, a file isn't tried again and again. It is once someone is there.
+#[test]
+fn nothing_is_retried_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut a, mut b) = paired(tmp.path(), |d| fs::write(d.join("first"), b"x").unwrap());
+    wait_for("the first file", Duration::from_secs(30), &[&a, &b], || b.folder.join("first").exists());
+    b.stop();
+    let stuck = a.folder.join("stuck");
+    fs::write(&stuck, (0..300_000u32).flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+    wait_for("the scan", Duration::from_secs(20), &[&a], || a.log().contains("stuck"));
+    fs::set_permissions(&stuck, Permissions::from_mode(0o0)).unwrap();
+    if fs::read(&stuck).is_ok() {
+        return; // root
+    }
+    b.start_with(&["-v"]);
+    let tries = |b: &Dev| b.log().matches("can't get stuck yet").count();
+    wait_for("a failed try", Duration::from_secs(30), &[&a, &b], || tries(&b) > 0);
+    a.stop();
+    // The one that was due anyway, and no more. (It would be after 4, 8 or 16 s.)
+    let before = tries(&b);
+    wait_for("the last try", Duration::from_secs(40), &[&b], || tries(&b) > before);
+    let last = tries(&b);
+    std::thread::sleep(Duration::from_secs(25));
+    assert_eq!(tries(&b), last, "{}", b.log());
+    fs::set_permissions(&stuck, Permissions::from_mode(0o644)).unwrap();
+    a.start();
+    wait_for("the stuck file", Duration::from_secs(30), &[&a, &b], || b.folder.join("stuck").exists());
+}
+
 const N: usize = 600;
 
 /// The laptop has `N` files in `d`, each with content of its own, too big to come inline.

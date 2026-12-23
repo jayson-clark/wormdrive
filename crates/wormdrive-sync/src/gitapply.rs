@@ -59,6 +59,28 @@ pub struct GitApplied {
 }
 
 impl Applier {
+    /// A losing branch that the winner contains needs no conflict ref: two devices that both
+    /// pulled, one a bit later. (Should another device not see that, for want of the objects,
+    /// it makes one, and it arrives here like any file.)
+    fn drop_contained(&self, job: &mut Job, staged: &HashMap<String, Staged>) {
+        let Some((repo, inner)) = split(&job.path) else { return };
+        let (module, rest) = split_modules(inner);
+        if job.copies.is_empty() || job.target.kind != FileKind::File || !rest.starts_with("refs/heads/") {
+            return;
+        }
+        let Ok(gd) = self.abs(&format!("{}/{module}", wormdrive_git::git_dir(repo))) else { return };
+        let read = |at: &Path| fs::read_to_string(at).map(|s| s.trim().to_string()).ok();
+        let new = match staged.get(&job.path) {
+            Some(s) => read(&s.tmp),
+            None => self.abs(&job.path).ok().and_then(|p| read(&p)),
+        };
+        let Some(new) = new else { return };
+        job.copies.retain(|c| {
+            let old = staged.get(&c.record.path).and_then(|s| read(&s.tmp));
+            !old.is_some_and(|old| wormdrive_git::is_ancestor(&gd, &old, &new))
+        });
+    }
+
     /// Install the jobs of one repository (its `.git` directory is the folder path
     /// `git_dir`), with their files and losing versions staged (`staged`, keyed by
     /// path and by [`loser_key`]). `created`: directories made while staging.
@@ -165,11 +187,12 @@ impl Applier {
         let mut merges: Vec<(String, Losers)> = Vec::new();
         let mut failed = false;
         let mut objects = false;
-        for job in ok {
+        for mut job in ok {
             if failed {
                 res.outcomes.push(Outcome::Unavailable { job });
                 continue;
             }
+            self.drop_contained(&mut job, &staged);
             let mut mine = HashMap::new();
             for p in std::iter::once(job.path.as_str()).chain(job.copies.iter().map(|c| c.record.path.as_str())) {
                 if let Some(s) = staged.remove(p) {
@@ -326,6 +349,9 @@ impl Applier {
                 // Entries from the other side naming objects that aren't here
                 // (dropped by a `gc` there or here) would make `git fsck` fail.
                 merged = wormdrive_git::drop_missing_reflog_entries(&gd, &merged, &before);
+                if path.ends_with("/logs/refs/stash") {
+                    merged = wormdrive_git::relink_stash_log(&merged);
+                }
                 if merged != before {
                     write_atomic(&abs, &merged, &gd)?;
                     res.derived.push(path.to_string());

@@ -165,8 +165,8 @@ private struct MainPage: View {
                 Divider()
                 Button("Quit and Stop Syncing") {
                     Task {
-                        await daemon.stop()
-                        NSApp.terminate(nil)
+                        // Otherwise it says why, and goes on.
+                        if await daemon.stop() { NSApp.terminate(nil) }
                     }
                 }
             } label: {

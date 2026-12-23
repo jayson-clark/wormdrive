@@ -69,7 +69,7 @@ If an index goes back to an earlier state after its entries went out, the device
 
 After a restore, a file changed on both sides of it can get a conflict copy: the index doesn't know that one version was made from the other.
 
-Not covered: snapshots restored on several devices one after the other, before they've all met again. In simulations with three or more devices, a few files stayed different in about 1 of 200 such runs, until they were changed again.
+Not covered: several snapshots or backups restored one after the other, on one device or more, before they've all met again. In simulations with three or more devices, a few files or empty directories stayed different in about 1 of 200 such runs, until they were changed again.
 
 ## Log exchange
 
@@ -133,7 +133,7 @@ Records of one burst share a `BatchId`. Those of a `.git` update ([git](./git.md
 ### Trash and version history
 
 - Every overwrite or delete caused by sync keeps the old version in trash for **30 days** (`trash_days`). What's replaced inside a `.git` that's still there goes after a day: git keeps its own history, and each commit replaces files that would add up. There's no size cap: `worm status` shows how much it holds.
-- `worm restore <path> [--at <time>]` restores from trash.
+- `worm restore <path> [--at <time>]` restores from trash. A file that's in the way is swapped out and goes to trash, so that can be undone. Never inside a `.git`.
 - This is the main safety net against sync bugs and against "I deleted it on the other machine".
 
 ## Conflicts
@@ -147,6 +147,8 @@ When a received record is concurrent with the local version:
 5. `worm status` lists outstanding conflict copies, and the user resolves them by deleting the copy.
 
 Edit-vs-delete conflicts: **the edit wins**, and the file comes back. Losing an edit is worse than having to delete a file again.
+
+That can also happen without an edit: if a device deletes a file while another is just publishing how an earlier conflict about it was settled, that counts as the newer edit. Delete it again.
 
 ### Case collisions
 

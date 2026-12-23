@@ -89,3 +89,41 @@ fn missing_folder_is_reported_and_retried() {
     assert!(Command::new("kill").arg(child.id().to_string()).status().unwrap().success());
     assert_eq!(wait_exit(&mut child, T).code(), Some(143));
 }
+
+/// `worm restart` is done when the daemon is back, and says so if it isn't. The daemon says
+/// when the recovery kit lacks something.
+#[test]
+fn a_restart_that_fails_is_an_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut d = Dev::new(tmp.path(), "laptop");
+    // A copy, to break later.
+    let bin = tmp.path().join("wormdrived");
+    fs::copy(env!("CARGO_BIN_EXE_wormdrived"), &bin).unwrap();
+    let log = || fs::File::options().create(true).append(true).open(tmp.path().join("laptop/daemon.log")).unwrap();
+    d.daemon = Some(d.cmd(&bin).stdout(log()).stderr(log()).spawn().unwrap());
+    wait_for("the daemon", T, &[&d], || status(&d).running);
+    let before = status(&d);
+    d.worm_ok(&["restart"]);
+    let now = status(&d);
+    assert!(now.running && now.pid == before.pid && now.started_ns > before.started_ns, "{before:?}\n{now:?}");
+
+    let second = d.home.join("second");
+    for (dir, note) in [(&d.folder, "no recovery kit yet"), (&second, "doesn't have the newest keys of")] {
+        fs::create_dir_all(dir).unwrap();
+        d.worm_ok(&["folder", "create", &dir.to_string_lossy()]);
+        wait_for(note, T, &[&d], || d.log().contains(note));
+        d.worm_ok(&["recovery-kit", "--out", &dir.with_extension("kit").to_string_lossy()]);
+    }
+    let from = d.log().len();
+    d.worm_ok(&["restart"]);
+    wait_for("the folders", T, &[&d], || status(&d).ready);
+    assert!(!d.log_since(from).contains("recovery kit"), "{}", d.log_since(from));
+
+    let broken = tmp.path().join("broken");
+    fs::write(&broken, "not a program").unwrap();
+    fs::rename(&broken, &bin).unwrap();
+    let out = d.worm(&["restart"]);
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("didn't come back"), "{said}");
+}

@@ -46,7 +46,7 @@ Any peer can be given extra addresses or hostnames to try:
 ```toml
 [[peer]]
 name = "desktop"
-id   = "k51qzi5uqu5dl..."                # NodeId
+id   = "9d2e9ee8a0e4daf155f0..."         # as `worm id` shows it: 64 hex digits
 addrs = ["desktop.tail1234.ts.net:7464",  # MagicDNS name
          "100.101.102.103:7464",          # tailnet IP
          "10.8.0.2:7464"]                 # plain WireGuard, etc.

@@ -207,7 +207,7 @@ fn plan<'a>(
 /// (or just `only`), and rotate the keys it held.
 pub fn remove(who: &str, only: Option<&Path>, keep: &[String]) -> Result<()> {
     let cfg_path = config::config_path()?;
-    let mut cfg = Config::load(&cfg_path)?;
+    let cfg = Config::load(&cfg_path)?;
     let me = device_key()?;
     let only = only.map(crate::canonical_dir).transpose()?;
     let mut removed_ids: Vec<DeviceId> = Vec::new();
@@ -269,14 +269,12 @@ pub fn remove(who: &str, only: Option<&Path>, keep: &[String]) -> Result<()> {
         );
     }
     // Drop it from the address book if it's in no folder of ours any more.
-    let still: Vec<DeviceId> = cfg
-        .folders
-        .iter()
-        .filter_map(|f| membership(f).ok())
-        .flat_map(|m| m.entries().map(|e| e.device).collect::<Vec<_>>())
-        .collect();
-    cfg.peers.retain(|p| p.device_id().map(|d| !removed_ids.contains(&d) || still.contains(&d)).unwrap_or(true));
-    cfg.save(&cfg_path)?;
+    Config::update(&cfg_path, |cfg| {
+        let members = cfg.folders.iter().filter_map(|f| membership(f).ok());
+        let still: Vec<DeviceId> = members.flat_map(|m| m.entries().map(|e| e.device).collect::<Vec<_>>()).collect();
+        cfg.peers.retain(|p| p.device_id().map(|d| !removed_ids.contains(&d) || still.contains(&d)).unwrap_or(true));
+        anyhow::Ok(())
+    })?;
     crate::service::index_changed();
     println!(
         "\nA running wormdrived passes this on now; devices that are offline get it from the \
@@ -297,18 +295,24 @@ pub fn remove(who: &str, only: Option<&Path>, keep: &[String]) -> Result<()> {
 pub fn reset() -> Result<()> {
     let cfg = Config::load(&config::config_path()?)?;
     let data = config::data_dir()?;
-    let state = std::fs::read_dir(data.join("folders")).is_ok_and(|mut d| d.next().is_some());
-    if !cfg.folders.is_empty() || state || !keystore::folders_with_keys()?.is_empty() {
+    let mut left: Vec<String> = cfg.folders.iter().map(|f| f.id.clone()).collect();
+    left.extend(keystore::folders_with_keys()?);
+    left.extend(config::folders_with_state()?);
+    left.sort();
+    left.dedup();
+    if !left.is_empty() {
+        let ids: Vec<&str> = left.iter().map(|id| id.get(..8).unwrap_or(id)).collect();
         bail!(
             "this device still has folders, which belong to its old identity. Remove them first with \
-             `worm folder remove --purge <folder>` (your files stay)"
+             `worm folder remove --purge <folder>` (your files stay): {}",
+            ids.join(", ")
         );
     }
     match std::fs::remove_file(data.join("device.key")) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    println!("This device is now {}. Restart wormdrived (`worm restart`), then pair it.", device_key()?.id().to_hex());
+    println!("This device is now {}. Run `worm restart`, then pair it.", device_key()?.id().to_hex());
     Ok(())
 }
 

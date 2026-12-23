@@ -2,7 +2,7 @@
 
 ## Installing
 
-`scripts/install.sh` installs the latest release when run through `curl`, and what it builds (`scripts/build.sh`) when run from a checkout. Run it again to update, and with `--uninstall` to remove everything but folders, keys and settings.
+`scripts/install.sh` installs the latest release when run through `curl`, and what it builds (`scripts/build.sh`) when run from a checkout. Run it again to update: it first tries whether the new programs run, and puts the old version back if the new daemon doesn't start. Run it with `--uninstall` to remove everything but folders, keys and settings. (`scripts/test-install.sh` tries all that with stand-ins.)
 
 - **macOS:** `Wormdrive.app` holds the menu bar app, `wormdrived` and `worm`, and goes in `/Applications`; `worm` is linked onto the PATH. Built from a checkout, it's signed with the first code signing identity there is, so macOS remembers the permissions given to it across updates. Downloads aren't signed with an identity, so it asks again after each update ([releases](../development/releases.md)).
 - **Linux:** `worm` and `wormdrived` go in `~/.local/bin`.
@@ -27,7 +27,9 @@ With `WORMDRIVE_DATA_DIR` set, `worm start` makes a separate service with its ow
 
 `control.sock` in the data directory (mode 0600). One JSON request per connection, answered with JSON lines: `{"cmd":"status"}`, `watch` (again whenever something changes), `stop`, `reload`. Types: `wormdrive_core::control`.
 
-`reload` finishes what's being applied, then the process replaces itself, with the current config and binary. `worm folder create`, `worm folder remove` and `worm join` do it by themselves.
+`reload` finishes what's being applied, then the process replaces itself, with the current config and binary. `worm folder create`, `worm folder remove` and `worm join` do it by themselves. `started_ns` in the status tells one run from the next: `worm restart` waits for another one, of its own version, and fails if there's none.
+
+Commands that change `config.toml` lock its directory meanwhile, so none undoes what another one changed.
 
 `worm status --json --watch` is the same for scripts and front ends; it also reports when there's no daemon. The menu bar app is built on it, and does everything else by running `worm`.
 

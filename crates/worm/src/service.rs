@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use wormdrive_core::config;
 use wormdrive_core::control::{self, Client, Request, Status};
+use wormdrive_core::update::VERSION;
 
 /// Bundle id of the menu bar app: macOS shows the service under its name.
 #[cfg(any(test, target_os = "macos"))]
@@ -33,6 +34,11 @@ const ENV: [&str; 3] = ["WORMDRIVE_DATA_DIR", "WORMDRIVE_CONFIG_DIR", "WORMDRIVE
 
 fn env() -> Vec<(&'static str, String)> {
     let mut v = vec![("PATH", PATH_DIRS.join(":"))];
+    if cfg!(target_os = "macos") {
+        // Otherwise a big scan's memory (100 MB and more) is never given back: malloc keeps
+        // large blocks for later. Not documented by Apple, only seen to work.
+        v.push(("MallocLargeCache", "0".into()));
+    }
     v.extend(ENV.iter().filter_map(|k| Some((*k, std::env::var(k).ok().filter(|v| !v.is_empty())?))));
     v
 }
@@ -352,10 +358,26 @@ pub fn restart() -> Result<()> {
         stop_running()?;
         return start();
     }
-    if !reload() {
+    let Some(before) = control::status().filter(|_| reload()) else {
         return start();
-    }
+    };
     println!("Restarting wormdrive.");
+    let (mut now, mut failing) = (None, None);
+    wait_until(Duration::from_secs(45), || {
+        let s = control::status();
+        // One that ended with an error may be started again by the system. If it isn't soon:
+        let failed = s.is_none() && control::offline().error.is_some();
+        failing = failed.then(|| failing.unwrap_or_else(Instant::now));
+        now = s.filter(|s| s.started_ns != before.started_ns);
+        now.is_some() || failing.is_some_and(|t: Instant| t.elapsed() > Duration::from_secs(8))
+    });
+    let Some(now) = now else {
+        let why = control::offline().error.map(|e| format!(": {e}")).unwrap_or_default();
+        bail!("wormdrive didn't come back{why} ({})", os::log_hint());
+    };
+    if now.version != VERSION {
+        bail!("wormdrive {} is running, and this is {VERSION}: is there another copy?", now.version);
+    }
     Ok(())
 }
 
@@ -448,6 +470,12 @@ pub fn peers() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Memory a big scan took is given back on macOS.
+    #[test]
+    fn the_mac_service_keeps_no_large_blocks() {
+        assert_eq!(env().iter().any(|(k, v)| *k == "MallocLargeCache" && v == "0"), cfg!(target_os = "macos"));
+    }
 
     #[test]
     fn service_files_escape_paths() {

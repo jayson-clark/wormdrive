@@ -58,9 +58,17 @@ fn the_guard_works_when_the_root_is_rescanned() {
     let out = t.path().join("out");
     fs::create_dir(&out).unwrap();
     (0..200).for_each(|i| fs::write(out.join(i.to_string()), "x").unwrap());
+    // A repository's own files aren't held: they're synced whatever their number.
+    let objects = t.path().join("objects");
+    fs::create_dir(&objects).unwrap();
+    (0..200).for_each(|i| fs::write(objects.join(i.to_string()), "x").unwrap());
+    fs::create_dir_all(a.folder.join("repo/.git")).unwrap();
+    fs::rename(&objects, a.folder.join("repo/.git/objects")).unwrap();
     fs::write(a.folder.join(".gitignore"), "*.o\n").unwrap();
     fs::rename(&out, a.folder.join("out")).unwrap();
     wait_for("the guard", T, &[&a], || status(&a).folders[0].held.iter().any(|h| h.path == "out"));
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(status(&a).folders[0].held.len(), 1, "{}", a.log());
 }
 
 /// A commit with an object that can't be read isn't published without it.

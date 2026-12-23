@@ -50,7 +50,7 @@ pub(super) fn cmd_status(verbose: bool) -> Result<()> {
             println!("\n{}  {}", &f.id[..8], tilde(&f.path));
         }
         if !index_path.exists() {
-            println!("  not scanned yet (start wormdrived)");
+            println!("  not scanned yet (`worm start` does)");
             continue;
         }
         let idx = match Index::open_readonly(&index_path) {

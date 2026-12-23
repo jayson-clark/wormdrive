@@ -131,7 +131,7 @@ enum Cmd {
         #[arg(long)]
         to: Option<PathBuf>,
         /// Join as a blind peer: store and forward the folders' sealed data
-        /// without their keys (a VPS, a NAS). Run `wormdrived --blind` after.
+        /// without their keys (a VPS, a NAS). Then `worm start`.
         #[arg(long)]
         blind: bool,
     },
@@ -308,7 +308,21 @@ fn is_at(folder: &Path, root: &Path) -> bool {
     std::fs::canonicalize(folder).is_ok_and(|p| p == root)
 }
 
+/// `worm … | head -1`: no one reads the rest, which is no reason for a stack trace. (Not by
+/// SIGPIPE, which would also end us when the daemon or another device closes a connection.)
+fn end_with_the_reader() {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| {
+        let why = p.payload_as_str().unwrap_or_default();
+        if why.starts_with("failed printing to std") && why.contains("Broken pipe") {
+            std::process::exit(141); // as if by SIGPIPE
+        }
+        usual(p);
+    }));
+}
+
 fn main() {
+    end_with_the_reader();
     let cli = Cli::parse();
     let res = match cli.cmd {
         Cmd::Scan { dir, index, verbose, rules } => cmd_scan(&dir, index, verbose, &rules),
@@ -409,7 +423,7 @@ fn folder_index(f: &FolderConfig) -> Result<(Index, PathBuf)> {
     let dir = config::folder_dir(&f.folder_id()?)?;
     let path = dir.join("index.db");
     if !path.exists() {
-        bail!("{} hasn't been scanned yet (start wormdrived)", tilde(&f.path));
+        bail!("{} hasn't been scanned yet (`worm start` does)", tilde(&f.path));
     }
     Ok((Index::open(&path).with_context(|| format!("opening {}", path.display()))?, dir))
 }

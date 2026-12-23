@@ -437,3 +437,38 @@ fn branch_and_index_have_the_same_winner() {
         fsck(r).unwrap();
     }
 }
+
+/// Both pulled, the desktop a bit later and further: nothing is lost with the laptop's
+/// value, so there's no conflict ref. Nor for what the remote had, which can be fetched.
+#[test]
+fn both_pulled() {
+    let commits = |r: &Path| {
+        fs::create_dir_all(r).unwrap();
+        git(r, &["init", "-q", "-b", "main"]);
+        for i in 0..3 {
+            fs::write(r.join("f"), i.to_string()).unwrap();
+            git(r, &["add", "f"]);
+            git(r, &["commit", "-qm", &i.to_string()]);
+        }
+        git(r, &["branch", "up"]);
+        git(r, &["reset", "-q", "--hard", "up~2"]);
+    };
+    let laptop = |r: &Path| {
+        git(r, &["reset", "-q", "--hard", "up~1"]);
+        git(r, &["update-ref", "refs/remotes/origin/x", "up"]);
+    };
+    let desktop = |r: &Path| {
+        git(r, &["reset", "-q", "--hard", "up"]);
+        git(r, &["update-ref", "refs/remotes/origin/x", "up~2"]);
+    };
+    let p = Pair::apart(commits, laptop, desktop);
+    let (l, d) = p.repos();
+    settle(&p, &l, &d);
+    let at = |r: &Path, what: &str| git(r, &["rev-parse", what]).stdout;
+    for r in [&l, &d] {
+        assert_eq!(at(r, "main"), at(r, "up"));
+        assert_eq!(at(r, "origin/x"), at(r, "up~2"));
+        let kept = git(r, &["for-each-ref", "refs/wormdrive"]).stdout;
+        assert!(kept.is_empty(), "{}", String::from_utf8_lossy(&kept));
+    }
+}

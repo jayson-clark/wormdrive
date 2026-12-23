@@ -79,9 +79,12 @@ final class Daemon {
         busy = false
     }
 
-    func stop() async {
+    /// Did it stop?
+    func stop() async -> Bool {
         busy = true
-        await act("stop")
+        let ok = await act("stop")
+        busy = false
+        return ok
     }
 
     /// Run `worm`; on failure, show what it said.

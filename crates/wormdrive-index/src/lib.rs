@@ -573,6 +573,18 @@ impl Index {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// [`Index::synced_under`], but only what's deleted.
+    pub fn deleted_under(&self, dir: &str) -> Result<Vec<(FileRow, SyncState)>> {
+        let sql = format!(
+            "SELECT {FILE_COLUMNS}, {SYNC_COLUMNS} FROM files \
+             WHERE kind = 3 AND path >= ?1 || '/' AND path < ?1 || '0' ORDER BY path"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        Ok(stmt
+            .query_map([dir], |r| Ok((read_row(r)?, read_sync(r, FILE_COLUMN_COUNT)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// [`Index::synced_under`], without what's below `skip`, a directory right in `dir`.
     pub fn synced_under_except(&self, dir: &str, skip: &str) -> Result<Vec<(FileRow, SyncState)>> {
         let sql =
@@ -916,12 +928,6 @@ impl Writer<'_> {
     /// Forget a deleted path.
     pub fn tombstone_remove(&mut self, path: &str) -> Result<()> {
         self.tx.prepare_cached("DELETE FROM files WHERE path = ?1 AND kind = 3")?.execute([path])?;
-        Ok(())
-    }
-
-    /// Clear just the racy flag.
-    pub fn set_racy(&mut self, path: &str, racy: bool) -> Result<()> {
-        self.tx.prepare_cached("UPDATE files SET racy = ?2 WHERE path = ?1")?.execute(params![path, racy as i64])?;
         Ok(())
     }
 }

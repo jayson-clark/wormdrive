@@ -7,6 +7,7 @@
 //! the simulation's model filesystem) carries the jobs out and reports back with
 //! [`Replica::commit`], which records the new state and publishes resolutions.
 
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -530,7 +531,8 @@ impl Replica {
         &self.keys
     }
 
-    /// Use these keys from now on (a rotation made by `worm device remove`).
+    /// Use these keys from now on.
+    #[cfg(test)]
     pub fn set_keys(&mut self, keys: Arc<FolderKeys>) {
         self.keys = keys;
         self.choose_key();
@@ -654,10 +656,16 @@ impl Replica {
             last.batch_end = Some(deps);
         }
         let mut frontier = self.frontier().clone();
-        let tx = idx.durable_tx()?;
-        let mut envs = Vec::with_capacity(records.len());
         for r in &mut records {
-            let env = self.append(&tx, &mut frontier, r)?;
+            self.number(&mut frontier, r);
+        }
+        let first = frontier[&self.my_short] + 1 - records.len() as u64;
+        // Outside the transaction, and on every core: a first publish can have 100,000.
+        let seal = |(i, r): (usize, &Record)| self.keys.seal_record(&self.signer, self.my_short, first + i as u64, r);
+        let envs: Vec<Envelope> = records.par_iter().enumerate().map(seal).collect();
+        let tx = idx.durable_tx()?;
+        for (r, env) in records.iter().zip(&envs) {
+            self.insert_own(&tx, env, r)?;
             let sync = SyncState {
                 version: r.version.clone(),
                 author: Some(r.author),
@@ -665,7 +673,6 @@ impl Replica {
             };
             tx.w().set_sync_state(&r.path, &sync)?;
             tx.w().set_local_state(&r.path, LocalState::InSync)?;
-            envs.push(env);
         }
         tx.commit()?;
         self.log.set_frontier(frontier);
@@ -677,14 +684,24 @@ impl Replica {
     /// once the transaction commits. That has to be durable: peers get the entry right
     /// after, and its number mustn't be used again after a power cut.
     fn append(&self, tx: &Tx<'_>, frontier: &mut Frontier, r: &mut Record) -> Result<Envelope, Error> {
-        debug_assert!(tx.is_durable());
-        let seq = frontier.get(&self.my_short).copied().unwrap_or(0) + 1;
-        r.version.advance(self.my_short, seq);
+        let seq = self.number(frontier, r);
         let env = self.keys.seal_record(&self.signer, self.my_short, seq, r);
-        tx.w().log_insert(self.my_short, seq, &env, r)?;
-        tx.w().set_frontier(self.my_short, seq)?;
-        frontier.insert(self.my_short, seq);
+        self.insert_own(tx, &env, r)?;
         Ok(env)
+    }
+
+    /// Give one of our records the next number.
+    fn number(&self, frontier: &mut Frontier, r: &mut Record) -> u64 {
+        let seq = frontier.entry(self.my_short).or_default();
+        *seq += 1;
+        r.version.advance(self.my_short, *seq);
+        *seq
+    }
+
+    fn insert_own(&self, tx: &Tx<'_>, env: &Envelope, r: &Record) -> Result<(), Error> {
+        debug_assert!(tx.is_durable());
+        tx.w().log_insert(self.my_short, env.seq, env, r)?;
+        Ok(tx.w().set_frontier(self.my_short, env.seq)?)
     }
 
     /// Plan up to `limit` jobs, skipping paths in `busy` (jobs in flight).

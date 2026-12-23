@@ -34,7 +34,7 @@ pub use objects::{connected, is_damaged, missing_objects, stale_caches, stale_co
 use refs::is_hex;
 pub use refs::{
     checked_out, drop_missing_reflog_entries, effective_ref, is_ancestor, is_ref_name, lost_refs, merge_reflogs,
-    merge_shallow, on_a_ref, packed_refs,
+    merge_shallow, on_a_ref, packed_refs, relink_stash_log,
 };
 
 /// Would some disk take this name for `.git`, though it's another? On a Mac, `.GIT` is
@@ -302,12 +302,13 @@ pub fn role(inner: &str) -> Role {
 /// Where the losing value of loose ref `inner` (a path inside `.git`, such as
 /// `refs/heads/main`) written by `device` is kept:
 /// `refs/wormdrive/conflicts/<device>/heads/main` (docs/internals/git.md, "Conflicts"). `None`
-/// for anything that isn't a ref, and for our own conflict refs.
+/// for anything that isn't a ref, for our own conflict refs, and for remote-tracking ones.
 pub fn conflict_ref(inner: &str, device: &str) -> Option<String> {
     let p = strip_modules(inner);
     let prefix = &inner[..inner.len() - p.len()];
     let rest = p.strip_prefix("refs/")?;
-    if rest.starts_with(&format!("{CONFLICT_REFS}/")) {
+    // (What a remote had is one `git fetch` away.)
+    if rest.starts_with(&format!("{CONFLICT_REFS}/")) || rest.starts_with("remotes/") {
         return None;
     }
     let dev: String =
@@ -364,6 +365,37 @@ pub fn misplaced_worktrees(git_dir: &Path) -> Vec<String> {
         if !p.exists() {
             out.push(s.trim().to_string());
         }
+    }
+    out
+}
+
+/// What about this git directory won't work right on other devices, if anything: to tell the
+/// user, once.
+pub fn unportable(git_dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let bad = misplaced_worktrees(git_dir);
+    if !bad.is_empty() {
+        out.push(format!(
+            "has worktrees at {}, which don't exist here. Worktrees only work when the folder is at the same path on \
+             every device",
+            bad.join(", ")
+        ));
+    }
+    let alternates = fs::read_to_string(git_dir.join("objects/info/alternates")).unwrap_or_default();
+    let from: Vec<&str> = alternates.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+    if !from.is_empty() {
+        out.push(format!(
+            "borrows objects from {} (`git clone --shared` or `--reference`). Other devices can't read it without \
+             them: `git repack -a -d`, then delete .git/objects/info/alternates",
+            from.join(", ")
+        ));
+    }
+    if git_dir.join("reftable").is_dir() {
+        out.push(
+            "keeps its refs in the reftable format, which wormdrive can't merge: if two devices commit at the same \
+             time, one side's branches are lost. `git refs migrate --ref-format=files` changes that"
+                .into(),
+        );
     }
     out
 }
@@ -858,6 +890,78 @@ mod tests {
             assert!(git(d, &["commit", "-qm", version]));
         }
         assert_eq!(index_digest(b"DIRC\0\0\0\x09", 20), None);
+    }
+
+    /// With a split index, `git rm --cached` can change only the extension.
+    #[test]
+    fn a_split_index_has_no_digest() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        if !git(d, &["init", "-q", "-b", "main"]) {
+            return;
+        }
+        for f in ["a", "b", "c"] {
+            fs::write(d.join(f), f).unwrap();
+        }
+        assert!(git(d, &["add", "-A"]));
+        let digest = || index_digest(&fs::read(d.join(".git/index")).unwrap(), 20);
+        assert!(digest().is_some());
+        assert!(git(d, &["update-index", "--split-index"]));
+        assert_eq!(digest(), None);
+    }
+
+    /// Two first stashes: git finds each under its number after the merge.
+    #[test]
+    fn stashes_of_two_sides() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        if !git(d, &["init", "-q", "-b", "main"]) {
+            return;
+        }
+        fs::write(d.join("f"), "0").unwrap();
+        assert!(git(d, &["add", "-A"]) && git(d, &["commit", "-qm", "0"]));
+        let log = d.join(".git/logs/refs/stash");
+        let mut sides = Vec::new();
+        for (text, at) in [("one", 1_700_000_000i64), ("two", 1_700_000_100)] {
+            let _ = fs::remove_file(&log);
+            git(d, &["update-ref", "-d", "refs/stash"]);
+            fs::write(d.join("f"), text).unwrap();
+            assert!(git(d, &["stash", "push", "-q", "-m", text]));
+            // At another time each.
+            let line = fs::read_to_string(&log).unwrap();
+            let (head, msg) = line.split_once('\t').unwrap();
+            let mut w: Vec<&str> = head.split(' ').collect();
+            let (n, at) = (w.len(), at.to_string());
+            w[n - 2] = &at;
+            sides.push(format!("{}\t{msg}", w.join(" ")));
+        }
+        let merge = |a: &str, b: &str| relink_stash_log(&merge_reflogs(a.as_bytes(), b.as_bytes()));
+        let merged = merge(&sides[0], &sides[1]);
+        assert_eq!(merge(&sides[1], &sides[0]), merged);
+        // The one side's old log with the merged one: nothing twice.
+        assert_eq!(merge(&sides[1], std::str::from_utf8(&merged).unwrap()), merged);
+        fs::write(&log, &merged).unwrap();
+        let shows = |n: &str| {
+            let out =
+                Command::new("git").arg("-C").arg(d).args(["show", &format!("stash@{{{n}}}:f")]).output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!((shows("0").as_str(), shows("1").as_str()), ("two", "one"));
+    }
+
+    #[test]
+    fn what_other_devices_cant_use() {
+        let t = tempfile::tempdir().unwrap();
+        let gd = t.path();
+        fs::create_dir_all(gd.join("objects/info")).unwrap();
+        assert!(unportable(gd).is_empty());
+        fs::write(gd.join("objects/info/alternates"), "/elsewhere/.git/objects\n").unwrap();
+        fs::create_dir_all(gd.join("worktrees/wt")).unwrap();
+        fs::write(gd.join("worktrees/wt/gitdir"), "/nowhere/wt/.git\n").unwrap();
+        fs::create_dir(gd.join("reftable")).unwrap();
+        let all = unportable(gd);
+        assert_eq!(all.len(), 3);
+        assert!(all[0].contains("/nowhere") && all[1].contains("/elsewhere") && all[2].contains("reftable"));
     }
 
     #[test]

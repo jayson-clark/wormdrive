@@ -43,6 +43,7 @@ impl VersionVector {
     }
 
     /// Bump `id`'s counter: a change made on device `id`.
+    #[cfg(test)]
     pub fn increment(&mut self, id: ShortId) {
         *self.0.entry(id).or_insert(0) += 1;
     }

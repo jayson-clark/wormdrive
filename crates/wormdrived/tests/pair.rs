@@ -123,7 +123,7 @@ fn recovery_kit_restores_keys_on_a_new_device() {
     let a = Dev::new(tmp.path(), "alpha");
     let n = Dev::new(tmp.path(), "newmac");
     fs::create_dir_all(&a.folder).unwrap();
-    assert!(a.worm(&["folder", "create", &a.folder.to_string_lossy()]).status.success());
+    a.worm_ok(&["folder", "create", &a.folder.to_string_lossy(), "--git", "ignore"]);
     let (kit, phrase) = make_kit(&a, tmp.path());
     let words: Vec<&str> = phrase.split(' ').collect();
     assert_eq!(words.len(), 24, "{phrase}");
@@ -135,6 +135,7 @@ fn recovery_kit_restores_keys_on_a_new_device() {
     assert!(!recover(&n, &kit, &wrong.join(" ")).status.success());
     let out = recover(&n, &kit, &phrase);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(fs::read_to_string(n.home.join("config/config.toml")).unwrap().contains("git = \"ignore\""));
     // Same folder, same key, and a new one: whoever has the old device can't read what's
     // written from now on.
     let (old, new) = (keys(&a), keys(&n));

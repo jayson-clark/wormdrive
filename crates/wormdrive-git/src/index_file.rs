@@ -16,11 +16,12 @@ pub fn oid_len(git_dir: &Path) -> usize {
 /// index is refreshed on another machine: each entry's stat data (times, device,
 /// inode, uid, gid, size), and the extensions (cache tree, untracked cache,
 /// fsmonitor, offsets), which git rebuilds. Two indexes with the same digest stage
-/// the same content at the same paths. `None` if it doesn't parse.
+/// the same content at the same paths. `None` if it doesn't parse, or is only what changed
+/// since a shared index (`core.splitIndex`): then the entries don't say it all.
 pub fn index_digest(data: &[u8], oid_len: usize) -> Option<[u8; 32]> {
     let mut h = blake3::Hasher::new_derive_key("wormdrive 2026-12-02 git index digest v1");
     h.update(data.get(4..12)?);
-    read_index(data, oid_len, |e| {
+    let end = read_index(data, oid_len, |e| {
         h.update(&e.mode.to_be_bytes());
         h.update(e.oid);
         // Stage and the assume-valid bit, not the name length; skip-worktree and
@@ -30,6 +31,15 @@ pub fn index_digest(data: &[u8], oid_len: usize) -> Option<[u8; 32]> {
         h.update(&(e.name.len() as u64).to_le_bytes());
         h.update(e.name);
     })?;
+    // Then the extensions (a name, a length, the data), and a checksum.
+    let mut rest = data.get(end..data.len().checked_sub(oid_len)?)?;
+    while rest.len() >= 8 {
+        if &rest[..4] == b"link" {
+            return None;
+        }
+        let len = u32::from_be_bytes(rest[4..8].try_into().ok()?) as usize;
+        rest = rest.get(8 + len..)?;
+    }
     Some(*h.finalize().as_bytes())
 }
 
@@ -43,8 +53,9 @@ pub struct IndexEntry<'a> {
     pub name: &'a [u8],
 }
 
-/// Go through the entries of a `.git/index`, in path order. `None` if it doesn't parse.
-pub fn read_index(data: &[u8], oid_len: usize, mut each: impl FnMut(IndexEntry<'_>)) -> Option<()> {
+/// Go through the entries of a `.git/index`, in path order. Returns where they end, or `None`
+/// if it doesn't parse.
+pub fn read_index(data: &[u8], oid_len: usize, mut each: impl FnMut(IndexEntry<'_>)) -> Option<usize> {
     let be32 = |b: &[u8], at: usize| -> Option<u32> { Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?)) };
     if data.get(..4)? != b"DIRC" {
         return None;
@@ -93,5 +104,5 @@ pub fn read_index(data: &[u8], oid_len: usize, mut each: impl FnMut(IndexEntry<'
         }
         each(IndexEntry { mode, oid, flags, ext_flags, name: &name });
     }
-    (at <= data.len()).then_some(())
+    (at <= data.len()).then_some(at)
 }

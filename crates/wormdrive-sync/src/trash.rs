@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use wormdrive_core::{FileKind, RelPath};
 use wormdrive_index::{Index, TrashEntry};
 
-use crate::apply::trash_file;
+use crate::apply::{copy_tree, keep_mtime, trash_dest, trash_file};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Expired {
@@ -125,23 +125,50 @@ pub fn versions(idx: &Index, path: &str, at_ns: Option<i64>) -> Result<Vec<Trash
     Ok(by_path.into_values().collect())
 }
 
+/// When the file in trash was last written.
+pub fn written_ns(trash: &Path, e: &TrashEntry) -> Option<i64> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::symlink_metadata(trash_file(trash, &e.trash_path)?).ok().filter(|m| !m.is_dir())?;
+    Some(m.mtime() * 1_000_000_000 + m.mtime_nsec())
+}
+
 /// What [`restore_entry`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Restored {
     Done(PathBuf),
+    /// The same, and what was there is in trash now. The entry is still to be recorded.
+    Replaced(PathBuf, TrashEntry),
+    /// What's there is that version.
+    Same(PathBuf),
     /// Something is already at the destination.
     Exists(PathBuf),
+    /// A parent directory is a symlink now: that would be outside the folder.
+    BelowLink(PathBuf),
     /// The trash entry's file is gone.
     Missing,
 }
 
-/// Copy a trash entry back to `dest` (atomically, via a temp file next to it). The
-/// daemon sees a new file there and syncs it like any local change.
-pub fn restore_entry(trash: &Path, e: &TrashEntry, dest: &Path) -> io::Result<Restored> {
-    let Some(src) = trash_file(trash, &e.trash_path) else { return Ok(Restored::Missing) };
+/// Copy a trash entry back to its place below `root` (atomically, via a temp file next to
+/// it). The daemon sees a new file there and syncs it like any local change. With `replace`,
+/// a file or link that's there goes to trash; otherwise it stays.
+pub fn restore_entry(trash: &Path, e: &TrashEntry, root: &Path, replace: bool) -> io::Result<Restored> {
+    let (Some(src), Ok(rel)) = (trash_file(trash, &e.trash_path), RelPath::new(&e.path)) else {
+        return Ok(Restored::Missing);
+    };
     let Ok(md) = fs::symlink_metadata(&src) else { return Ok(Restored::Missing) };
-    if fs::symlink_metadata(dest).is_ok() {
-        return Ok(Restored::Exists(dest.to_path_buf()));
+    let dest = rel.to_path(root);
+    let is_link = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    if dest.ancestors().skip(1).take_while(|p| *p != root).any(is_link) {
+        return Ok(Restored::BelowLink(dest));
+    }
+    let there = fs::symlink_metadata(&dest).ok();
+    if let Some(m) = &there {
+        if same(&src, &dest)? {
+            return Ok(Restored::Same(dest));
+        }
+        if !replace || m.is_dir() || md.is_dir() {
+            return Ok(Restored::Exists(dest));
+        }
     }
     if let Some(p) = dest.parent() {
         fs::create_dir_all(p)?;
@@ -149,49 +176,97 @@ pub fn restore_entry(trash: &Path, e: &TrashEntry, dest: &Path) -> io::Result<Re
     let mut rnd = [0u8; 8];
     wormdrive_core::ids::getrandom_fill(&mut rnd);
     let tmp = dest.with_file_name(format!(".~wd-{}.tmp", wormdrive_core::ids::hex(&rnd)));
-    let res = (|| {
-        if md.is_dir() {
-            copy_dir(&src, &tmp)
-        } else if md.file_type().is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(&src)?, &tmp)
-        } else {
-            fs::copy(&src, &tmp).map(|_| ())
-        }
-    })();
-    if let Err(e) = res {
+    if let Err(e) = copy_tree(&src, &tmp) {
         let _ = remove_any(&tmp);
         return Err(e);
     }
-    match crate::rename::no_replace(&tmp, dest) {
-        Ok(()) => Ok(Restored::Done(dest.to_path_buf())),
+    if there.is_some() {
+        return replace_with(&tmp, &dest, &e.path, trash).map(|e| Restored::Replaced(dest, e));
+    }
+    match crate::rename::no_replace(&tmp, &dest) {
+        Ok(()) => Ok(Restored::Done(dest)),
         Err(e) => {
             let _ = remove_any(&tmp);
             // Made while we were copying.
-            if e.kind() == io::ErrorKind::AlreadyExists { Ok(Restored::Exists(dest.to_path_buf())) } else { Err(e) }
+            if e.kind() == io::ErrorKind::AlreadyExists { Ok(Restored::Exists(dest)) } else { Err(e) }
         }
     }
 }
 
-fn copy_dir(src: &Path, dst: &Path) -> io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for e in fs::read_dir(src)? {
-        let e = e?;
-        let m = e.file_type()?;
-        let to = dst.join(e.file_name());
-        if m.is_dir() {
-            copy_dir(&e.path(), &to)?;
-        } else if m.is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(e.path())?, &to)?;
-        } else {
-            fs::copy(e.path(), &to)?;
-        }
+/// Put `tmp` in place of `dest`, which goes to trash. On an error, `dest` is as it was and
+/// `tmp` is gone.
+fn replace_with(tmp: &Path, dest: &Path, path: &str, trash: &Path) -> io::Result<TrashEntry> {
+    let at_ns = wormdrive_core::now_ns();
+    let kept = trash_dest(&trash.join(wormdrive_core::record::utc_minute(at_ns).replace('-', "T")), path);
+    let give_up = |e| {
+        let _ = fs::remove_file(tmp);
+        Err(e)
+    };
+    if let Err(e) = fs::create_dir_all(kept.parent().unwrap_or(trash)) {
+        return give_up(e);
     }
-    Ok(())
+    let keep = |from: &Path| {
+        let m = fs::symlink_metadata(from)?;
+        copy_tree(from, &kept)?;
+        keep_mtime(&m, &kept);
+        Ok::<_, io::Error>(())
+    };
+    match crate::rename::swap(tmp, dest) {
+        // From here `tmp` is what was there, whatever was saved in the meantime.
+        Ok(()) => {
+            let moved = fs::rename(tmp, &kept).or_else(|e| match e.raw_os_error() {
+                Some(libc::EXDEV) => keep(tmp).and_then(|_| fs::remove_file(tmp)),
+                _ => Err(e),
+            });
+            if let Err(e) = moved {
+                return match crate::rename::swap(tmp, dest) {
+                    Ok(()) => give_up(e),
+                    // It's the only copy.
+                    Err(_) => Err(io::Error::other(format!("{e}. What was there is now {}", tmp.display()))),
+                };
+            }
+        }
+        Err(e) if crate::rename::unsupported(&e) => {
+            if let Err(e) = keep(dest).and_then(|_| fs::rename(tmp, dest)) {
+                return give_up(e);
+            }
+        }
+        Err(e) => return give_up(e),
+    }
+    let m = fs::symlink_metadata(&kept)?;
+    let link = m.file_type().is_symlink();
+    Ok(TrashEntry {
+        trash_path: kept.strip_prefix(trash).unwrap_or(&kept).to_string_lossy().into_owned(),
+        path: path.to_string(),
+        at_ns,
+        kind: if link { FileKind::Symlink } else { FileKind::File },
+        size: if link { 0 } else { m.len() },
+        content_hash: None,
+    })
 }
 
-/// Where a trash entry goes back to in the folder.
-pub fn original(root: &Path, e: &TrashEntry) -> Option<PathBuf> {
-    RelPath::new(&e.path).ok().map(|r| r.to_path(root))
+/// Are these the same file or link, in content and permissions?
+fn same(a: &Path, b: &Path) -> io::Result<bool> {
+    use std::io::BufRead;
+    use std::os::unix::fs::PermissionsExt;
+    let (ma, mb) = (fs::symlink_metadata(a)?, fs::symlink_metadata(b)?);
+    if ma.file_type().is_symlink() && mb.file_type().is_symlink() {
+        return Ok(fs::read_link(a)? == fs::read_link(b)?);
+    }
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() || ma.permissions().mode() != mb.permissions().mode() {
+        return Ok(false);
+    }
+    let open = |p| Ok::<_, io::Error>(io::BufReader::with_capacity(1 << 20, fs::File::open(p)?));
+    let (mut a, mut b) = (open(a)?, open(b)?);
+    loop {
+        let (x, y) = (a.fill_buf()?, b.fill_buf()?);
+        let n = x.len().min(y.len());
+        if n == 0 || x[..n] != y[..n] {
+            return Ok(x.len() == y.len() && n == 0);
+        }
+        a.consume(n);
+        b.consume(n);
+    }
 }
 
 /// Label for listings.
@@ -206,6 +281,8 @@ pub fn kind_label(k: FileKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     #[test]
@@ -245,10 +322,61 @@ mod tests {
         assert_eq!(at("b", None), None);
         // Restore, and refuse to overwrite.
         let e = &versions(&idx, "a/x", None).unwrap()[0];
-        let dest = original(&root, e).unwrap();
-        assert_eq!(restore_entry(&trash, e, &dest).unwrap(), Restored::Done(dest.clone()));
+        let dest = root.join("a/x");
+        assert_eq!(restore_entry(&trash, e, &root, false).unwrap(), Restored::Done(dest.clone()));
         assert_eq!(fs::read(&dest).unwrap(), b"new");
-        assert_eq!(restore_entry(&trash, e, &dest).unwrap(), Restored::Exists(dest.clone()));
+        assert_eq!(restore_entry(&trash, e, &root, true).unwrap(), Restored::Same(dest.clone()));
+        fs::write(&dest, b"mine").unwrap();
+        assert_eq!(restore_entry(&trash, e, &root, false).unwrap(), Restored::Exists(dest.clone()));
+        assert_eq!(fs::read(&dest).unwrap(), b"mine");
+        // Or replace it, and keep it.
+        let Restored::Replaced(_, kept) = restore_entry(&trash, e, &root, true).unwrap() else { panic!() };
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        assert_eq!((kept.path.as_str(), kept.size), ("a/x", 4));
+        assert_eq!(fs::read(trash_file(&trash, &kept.trash_path).unwrap()).unwrap(), b"mine");
+        assert_eq!(fs::read_dir(root.join("a")).unwrap().count(), 1, "no temp file left");
+        // It can't be kept: then it stays where it is.
+        fs::write(&dest, b"mine").unwrap();
+        let no_trash = t.path().join("no-trash");
+        fs::create_dir_all(no_trash.join("20261201T1000/a")).unwrap();
+        fs::write(no_trash.join("20261201T1000/a/x"), b"new").unwrap();
+        fs::set_permissions(&no_trash, fs::Permissions::from_mode(0o500)).unwrap();
+        let root_user = fs::write(no_trash.join("t"), b"").is_ok();
+        let res = restore_entry(&no_trash, e, &root, true);
+        fs::set_permissions(&no_trash, fs::Permissions::from_mode(0o700)).unwrap();
+        if !root_user {
+            assert!(res.is_err());
+            assert_eq!(fs::read(&dest).unwrap(), b"mine");
+            assert_eq!(fs::read_dir(root.join("a")).unwrap().count(), 1);
+        }
+        // Nor if that only shows once they're swapped.
+        let mode = |m| {
+            for at in [0, 60 * S] {
+                let stamp = wormdrive_core::record::utc_minute(wormdrive_core::now_ns() + at).replace('-', "T");
+                let dir = no_trash.join(stamp).join("a");
+                fs::create_dir_all(&dir).unwrap();
+                fs::set_permissions(&dir, fs::Permissions::from_mode(m)).unwrap();
+            }
+        };
+        mode(0o500);
+        let res = restore_entry(&no_trash, e, &root, true);
+        mode(0o700);
+        if !root_user {
+            assert!(res.is_err());
+            assert_eq!(fs::read(&dest).unwrap(), b"mine");
+            assert_eq!(fs::read_dir(root.join("a")).unwrap().count(), 1);
+        }
+        // A directory isn't replaced by a file, and nothing is written through a link.
+        fs::remove_file(&dest).unwrap();
+        fs::create_dir(&dest).unwrap();
+        assert_eq!(restore_entry(&trash, e, &root, true).unwrap(), Restored::Exists(dest.clone()));
+        fs::remove_dir_all(root.join("a")).unwrap();
+        let outside = t.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("x"), b"theirs").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("a")).unwrap();
+        assert_eq!(restore_entry(&trash, e, &root, true).unwrap(), Restored::BelowLink(dest));
+        assert_eq!(fs::read(outside.join("x")).unwrap(), b"theirs");
         // Expire the first: its file and row go, the empty stamp dir and the untracked
         // legacy dir (older than the cutoff) are removed too.
         let ex = expire(&mut idx, &trash, cutoff).unwrap();

@@ -38,6 +38,8 @@ pub struct Status {
     pub ready: bool,
     pub version: String,
     pub pid: u32,
+    /// When it started: another time after a restart, which keeps the pid.
+    pub started_ns: i64,
     pub device: String,
     pub device_id: String,
     /// The port to listen on was taken, so it's another one.
@@ -213,6 +215,12 @@ impl FolderStatus {
         }
         out
     }
+}
+
+/// `4.2 ms`, `120 ms`.
+pub fn human_ms(d: std::time::Duration) -> String {
+    let ms = d.as_secs_f64() * 1000.0;
+    if ms < 10.0 { format!("{ms:.1} ms") } else { format!("{ms:.0} ms") }
 }
 
 /// "512 bytes", "1.4 MB": powers of 1000, as macOS shows sizes.

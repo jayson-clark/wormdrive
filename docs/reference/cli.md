@@ -30,14 +30,14 @@
 | --- | --- |
 | `worm start` | Run in the background, now and at every login |
 | `worm stop` | Stop until `worm start` or the next login. `--uninstall` also removes the service |
-| `worm restart` | Restart, after a config change |
+| `worm restart` | Restart, after a config change. It waits until wormdrive is back, and fails if it isn't |
 | `worm update` | Install the newest release |
 
 ## Files
 
 | Command | What it does |
 | --- | --- |
-| `worm restore <path>` | Bring back what sync replaced or deleted. `--list` shows the versions, `--at 2h` picks the one that was in place two hours ago, `--to <dir>` puts it elsewhere |
+| `worm restore <path>` | Bring back what sync replaced or deleted. `--list` shows the versions, `--at 2h` picks the one that was in place two hours ago, `--to <dir>` puts it elsewhere. A file that's still there goes to the trash itself. In a directory, that's only with `--at`: without it, only what's missing comes back |
 | `worm ignore <path>` | Stop syncing a path |
 | `worm allow <dir>` | Sync a directory the [big-directory guard](../guide/ignoring-files.md#big-directory-guard) held back. On the folder itself: sync it although most of its files are gone (see [below](#a-folder-that-lost-its-files)) |
 | `worm check-ignore <path>...` | Whether paths sync, and the rule that decides |

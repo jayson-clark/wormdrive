@@ -18,4 +18,3 @@ inotify = { version = "0.11", default-features = false }
 libc = "0.2"
 
 [dev-dependencies]
-tempfile.workspace = true

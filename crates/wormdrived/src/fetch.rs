@@ -112,6 +112,11 @@ impl Fetcher {
         self.received.load(Ordering::Relaxed)
     }
 
+    /// Is there anyone to ask?
+    pub fn has_peers(&self) -> bool {
+        !self.state.lock().expect("fetch state").peers.is_empty()
+    }
+
     /// The peers that share this folder right now.
     pub fn set_peers(&self, peers: Vec<DeviceId>) {
         self.state.lock().expect("fetch state").peers = peers;

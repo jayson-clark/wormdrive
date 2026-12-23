@@ -127,14 +127,14 @@ impl Replica {
                 && j.base.row.as_ref().is_some_and(|r| r.kind == FileKind::File)
                 && is_object(&j.path)
         };
-        let local = idx.synced_under(git_dir)?;
+        let deleted = idx.deleted_under(git_dir)?;
         // Deleted objects an author didn't know were deleted.
         let planned: HashSet<String> = jobs.iter().map(|j| j.path.clone()).collect();
         // Each with the frontiers of the authors that may need it: they didn't hold
         // our deletion, and didn't delete it themselves.
         let mut wanted: Vec<(&FileRow, &SyncState, Option<Record>, Vec<&Frontier>)> = Vec::new();
-        for (row, sync) in &local {
-            if row.kind != FileKind::Tombstone || planned.contains(&row.path) || !is_object(&row.path) {
+        for (row, sync) in &deleted {
+            if planned.contains(&row.path) || !is_object(&row.path) {
                 continue;
             }
             let mut need: Vec<&Frontier> = Vec::new();
@@ -209,7 +209,7 @@ impl Replica {
         // Is there something here the deleting device didn't hold (or can't we tell)? Per
         // batch, as `(origin, its seqs, answer)`: a `gc` deletes thousands of files.
         let mut here: Frontier = Frontier::new();
-        for (r, c) in local.iter().flat_map(|(_, s)| s.version.iter()) {
+        for (r, c) in idx.synced_under(git_dir)?.iter().flat_map(|(_, s)| s.version.iter()) {
             let e = here.entry(r).or_default();
             *e = c.max(*e);
         }

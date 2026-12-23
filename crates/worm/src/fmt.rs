@@ -1,7 +1,6 @@
 //! Human-readable output helpers.
 
 use std::path::Path;
-use std::time::Duration;
 
 /// 1234567 → "1,234,567".
 pub fn num(n: u64) -> String {
@@ -16,12 +15,7 @@ pub fn num(n: u64) -> String {
     out
 }
 
-pub use wormdrive_core::control::human_bytes as bytes;
-
-pub fn ms(d: Duration) -> String {
-    let ms = d.as_secs_f64() * 1000.0;
-    if ms < 10.0 { format!("{ms:.1} ms") } else { format!("{ms:.0} ms") }
-}
+pub use wormdrive_core::control::{human_bytes as bytes, human_ms as ms};
 
 /// Abbreviate the home directory to `~`.
 pub fn tilde(p: &Path) -> String {

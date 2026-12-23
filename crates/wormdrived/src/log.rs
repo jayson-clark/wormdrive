@@ -4,7 +4,7 @@
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// The log file starts over at this size; one old file is kept.
 const MAX_LOG: u64 = 10 * 1024 * 1024;
@@ -73,9 +73,4 @@ fn local_time() -> String {
     )
 }
 
-pub fn ms(d: Duration) -> String {
-    let ms = d.as_secs_f64() * 1000.0;
-    if ms < 10.0 { format!("{ms:.1} ms") } else { format!("{ms:.0} ms") }
-}
-
-pub use wormdrive_core::control::human_bytes as bytes;
+pub use wormdrive_core::control::{human_bytes as bytes, human_ms as ms};

@@ -137,6 +137,25 @@ pub fn merge_reflogs(a: &[u8], b: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The stash's reflog after a merge, with each entry following from the one before. Git finds
+/// `stash@{1}` by what the entry after it says it replaced, and with two sides' first stashes
+/// that's nothing. The rest of an entry says which it is: the same one can come with another
+/// predecessor, from an earlier merge.
+pub fn relink_stash_log(log: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(log);
+    let mut seen = std::collections::HashSet::new();
+    let mut before: Option<&str> = None;
+    let mut out = String::new();
+    for (old, rest) in text.lines().filter_map(|l| l.split_once(' ')) {
+        if !seen.insert(rest) {
+            continue;
+        }
+        out.extend([before.unwrap_or(old), " ", rest, "\n"]);
+        before = rest.split(' ').next();
+    }
+    out.into_bytes()
+}
+
 /// `merged` without the reflog entries that name an object this repository
 /// doesn't have, except those already in `ours` (left as they were). Unchanged if
 /// git can't be run.

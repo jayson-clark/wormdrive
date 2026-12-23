@@ -107,7 +107,7 @@ pub enum FolderMsg {
     Known([u8; 32]),
     /// Content of small files, sent just before the `Entries` that reference it, so
     /// the receiver needn't ask for it (trusted peers only).
-    Inline(Vec<(ChunkId, Vec<u8>)>),
+    Inline(#[serde(with = "chunk_list")] Vec<(ChunkId, Vec<u8>)>),
     /// The folder's membership list, or entries new to it (docs/internals/security.md, "Membership").
     /// Sent at connect, before `Frontier`, and whenever a member is added.
     Members(Vec<MemberEntry>),
@@ -156,6 +156,7 @@ pub enum ChunkReq {
     /// Trusted → blind: store these sealed chunks. Answered with `Stored`.
     Put {
         folder: FolderId,
+        #[serde(with = "chunk_list")]
         chunks: Vec<(ChunkId, Vec<u8>)>,
     },
 }
@@ -166,6 +167,7 @@ pub enum ChunkResp {
     /// Plaintext chunk (trusted ↔ trusted).
     Data {
         id: ChunkId,
+        #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
     },
     Missing {
@@ -174,6 +176,7 @@ pub enum ChunkResp {
     /// Sealed chunk (from a blind peer, or to one).
     Sealed {
         id: ChunkId,
+        #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
     },
     /// Reply to `Put`: how many were stored.
@@ -183,13 +186,52 @@ pub enum ChunkResp {
 }
 
 pub fn encode<T: Serialize>(msg: &T) -> Vec<u8> {
-    let body = postcard::to_stdvec(msg).expect("serializing a message can't fail");
-    let mut out = Vec::with_capacity(body.len() + 4);
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body);
+    // The length goes in front once it's known.
+    let mut out = postcard::to_extend(msg, vec![0u8; 4]).expect("serializing a message can't fail");
+    let len = (out.len() - 4) as u32;
+    out[..4].copy_from_slice(&len.to_le_bytes());
     out
+}
+
+/// Chunks with their ids, with each chunk's bytes copied as a whole. (Serde takes a `Vec<u8>`
+/// for a list of numbers.)
+mod chunk_list {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use serde_bytes::{ByteBuf, Bytes};
+    use wormdrive_chunk::ChunkId;
+
+    pub fn serialize<S: Serializer>(v: &[(ChunkId, Vec<u8>)], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(v.iter().map(|(id, b)| (id, Bytes::new(b))))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(ChunkId, Vec<u8>)>, D::Error> {
+        let v = Vec::<(ChunkId, ByteBuf)>::deserialize(d)?;
+        Ok(v.into_iter().map(|(id, b)| (id, b.into_vec())).collect())
+    }
 }
 
 pub fn decode<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, postcard::Error> {
     postcard::from_bytes(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_there_and_back() {
+        let list = vec![(ChunkId([1; 32]), vec![7; 300]), (ChunkId([2; 32]), Vec::new())];
+        let folder = FolderId([3; 16]);
+        let put = ChunkReq::Put { folder, chunks: list.clone() };
+        let data = ChunkResp::Data { id: ChunkId([1; 32]), bytes: vec![9; 70_000] };
+        let inline = FolderMsg::Inline(list);
+        let (p, d, i) = (encode(&put), encode(&data), encode(&inline));
+        for m in [&p, &d, &i] {
+            assert_eq!(u32::from_le_bytes(m[..4].try_into().unwrap()) as usize, m.len() - 4);
+        }
+        assert_eq!(decode::<ChunkReq>(&p[4..]).unwrap(), put);
+        assert_eq!(decode::<ChunkResp>(&d[4..]).unwrap(), data);
+        assert_eq!(decode::<FolderMsg>(&i[4..]).unwrap(), inline);
+        assert!(decode::<ChunkResp>(&d[4..d.len() - 1]).is_err());
+    }
 }

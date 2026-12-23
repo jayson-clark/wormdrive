@@ -65,3 +65,7 @@ cd docs && npm install && npm run dev    # the docs site
 ```
 
 [Architecture](https://jayson-clark.github.io/wormdrive/internals/architecture) is the place to start reading.
+
+## License
+
+[MIT](LICENSE). Security problems: see [SECURITY.md](SECURITY.md).

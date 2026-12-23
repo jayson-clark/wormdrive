@@ -93,6 +93,19 @@ pub enum ChangeKind {
     NewlyIgnored,
 }
 
+impl ChangeKind {
+    /// For logs and listings.
+    pub fn label(self) -> &'static str {
+        match self {
+            ChangeKind::Added => "added",
+            ChangeKind::Modified => "modified",
+            ChangeKind::MetaOnly => "metadata",
+            ChangeKind::Deleted => "deleted",
+            ChangeKind::NewlyIgnored => "now ignored",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     pub path: String,

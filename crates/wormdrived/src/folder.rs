@@ -58,7 +58,7 @@ mod upkeep;
 
 use staging::stage_files;
 pub use staging::{DISK_PARALLEL, InlineCache, KeptStages, StageFail};
-use status::{Progress, apply_label, change_label};
+use status::{Progress, apply_label};
 use upkeep::release_memory;
 
 /// Jobs staging at once.
@@ -102,6 +102,9 @@ pub enum Ev {
     Refresh,
     Stop,
 }
+
+/// The same while there's no one to ask: only a copy that turns up here would help.
+const RETRY_ALONE: Duration = Duration::from_secs(600);
 
 /// A path whose content couldn't be had: when to try again.
 struct Stuck {
@@ -177,6 +180,10 @@ pub struct FolderActor {
     busy: HashSet<String>,
     next_job: u64,
     stuck: HashMap<String, Stuck>,
+    /// Something may have to be applied that didn't before.
+    pump_due: bool,
+    /// When that was last looked at.
+    pumped: Instant,
     /// How far the log has been compacted, this time round.
     compact_at: Option<(ShortId, u64)>,
     next_resync: Instant,
@@ -300,6 +307,8 @@ impl FolderActor {
             busy: HashSet::new(),
             next_job: 0,
             stuck: HashMap::new(),
+            pump_due: true,
+            pumped: now,
             compact_at: None,
             next_resync: now + RESYNC_EVERY,
             next_housekeeping: now + HOUSEKEEPING_EVERY,
@@ -336,8 +345,11 @@ impl FolderActor {
         loop {
             let retry = self.stuck.values().map(|s| s.at).filter(|t| *t > Instant::now()).min();
             let next = [retry, self.git_deadline()].into_iter().flatten().min();
-            let wait = next.map(|t| t.saturating_duration_since(Instant::now())).unwrap_or(Duration::from_secs(1));
-            let first = match rx.recv_timeout(wait.min(Duration::from_secs(1))) {
+            // With nothing under way, housekeeping is all there is to wake up for.
+            let quiet = !self.status_due && self.inflight.is_empty() && self.progress.since.is_none();
+            let most = if quiet { self.next_housekeeping } else { Instant::now() + Duration::from_secs(1) };
+            let wait = next.map_or(most, |t| t.min(most)).saturating_duration_since(Instant::now());
+            let first = match rx.recv_timeout(wait) {
                 Ok(ev) => Some(ev),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return self.save_stats(),
@@ -349,6 +361,10 @@ impl FolderActor {
                 evs.push(ev);
             }
             self.status_due |= !evs.is_empty();
+            // Going through what's pending takes a while if it's a lot: only if something
+            // happened, or it's time to try one again.
+            let retry_due = |s: &Stuck| s.at > self.pumped && s.at <= Instant::now();
+            self.pump_due |= !evs.is_empty() || self.stuck.values().any(retry_due);
             let mut outcomes = Vec::new();
             for ev in evs {
                 match ev {
@@ -402,6 +418,7 @@ impl FolderActor {
             if now >= self.next_collisions {
                 self.next_collisions = now + COLLISIONS_EVERY;
                 self.check_collisions();
+                self.pump_due = true;
             }
             if now >= self.next_trash {
                 self.next_trash = now + TRASH_EVERY;
@@ -426,7 +443,9 @@ impl FolderActor {
             }
             if self.scanned && !self.root_lost {
                 self.git_tick();
-                self.pump();
+                if std::mem::take(&mut self.pump_due) {
+                    self.pump();
+                }
                 self.git_pump();
             }
             self.flush_progress(false);
@@ -468,7 +487,7 @@ impl FolderActor {
                     let held = |p: &str| self.held.iter().any(|h| !h.allowed && under(p, &h.path));
                     let sent: Vec<_> = r.changes.iter().rev().filter(|c| !held(&c.path)).take(RECENT).collect();
                     for c in sent.into_iter().rev() {
-                        self.note_recent(&c.path, change_label(c.kind), None);
+                        self.note_recent(&c.path, c.kind.label(), None);
                     }
                 }
                 self.publish(batch.burst);
@@ -749,6 +768,7 @@ impl FolderActor {
     /// Plan jobs and start them, as long as there's room.
     fn pump(&mut self) {
         let now = Instant::now();
+        self.pumped = now;
         let mut tried: HashSet<String> =
             self.stuck.iter().filter(|(_, s)| s.at > now).map(|(p, _)| p.clone()).collect();
         loop {
@@ -762,7 +782,10 @@ impl FolderActor {
                 let idx = self.scanner.index_mut();
                 match self.folder.replica.plan(idx, &skip, room.min(256)) {
                     Ok(j) => j,
-                    Err(e) => return self.log.line(&format!("{}: planning failed: {e}", self.label)),
+                    Err(e) => {
+                        self.pump_due = true;
+                        return self.log.line(&format!("{}: planning failed: {e}", self.label));
+                    }
                 }
             };
             if jobs.is_empty() {
@@ -905,7 +928,8 @@ impl FolderActor {
             match o {
                 Outcome::Unavailable { job } => {
                     let s = self.stuck.entry(job.path.clone()).or_insert(Stuck { at: Instant::now(), wait: RETRY / 2 });
-                    s.wait = (2 * s.wait).min(RETRY_MAX);
+                    let alone = needs_content(job) && !self.ctx.fetcher.has_peers();
+                    s.wait = if alone { RETRY_ALONE } else { (2 * s.wait).min(RETRY_MAX) };
                     s.at = Instant::now() + s.wait;
                 }
                 Outcome::Done { job, .. } | Outcome::Stale { job } => _ = self.stuck.remove(&job.path),

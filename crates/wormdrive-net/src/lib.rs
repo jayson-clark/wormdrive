@@ -354,6 +354,7 @@ impl Net {
     }
 
     /// The relay we're connected to, if any.
+    #[cfg(test)]
     pub fn home_relay(&self) -> Option<String> {
         use iroh::Watcher;
         self.inner.endpoint.home_relay_status().get().iter().find(|r| r.is_connected()).map(|r| r.url().to_string())

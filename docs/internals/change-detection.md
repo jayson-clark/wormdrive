@@ -113,18 +113,20 @@ SQLite, one database per folder, WAL mode, `synchronous=NORMAL`.
 -- Current view of every known path (local and remote state, folded)
 CREATE TABLE files (
   path         TEXT PRIMARY KEY,   -- normalized relative path
-  disk_name    BLOB,               -- exact on-disk bytes, if different from path
   kind         INTEGER,            -- file / dir / symlink / tombstone
   size         INTEGER,
   mtime_ns     INTEGER,
   inode        INTEGER,
   mode         INTEGER,            -- only exec bit is synced
   content_hash BLOB,
+  symlink_target BLOB,
   version      BLOB,               -- version vector (postcard)
   origin_dev   INTEGER,            -- short id of the device that authored the winning record
   origin_seq   INTEGER,
-  local_state  INTEGER,            -- in_sync / local_newer / pending_apply / ignored / conflict
-  racy         INTEGER
+  local_state  INTEGER,            -- in_sync / local_newer / ignored
+  racy         INTEGER,            -- changed so recently that its mtime can't tell
+  ctime_ns     INTEGER,
+  author       INTEGER             -- short id of the device that made this version
 );
 
 -- Chunk layout of files we have on disk, so we can serve chunks and dedupe
@@ -142,9 +144,13 @@ CREATE TABLE log (
   origin_dev INTEGER,
   seq        INTEGER,
   envelope   BLOB,                 -- signed + encrypted record, exactly as received
+  record     BLOB,                 -- the same, decrypted
+  dropped    INTEGER,              -- when its payload was compacted away
   PRIMARY KEY (origin_dev, seq)
 );
 ```
+
+Changes that still have to be applied are in a table of their own (`pending`), and so are frontiers, members, grants, trash and git state: see `wormdrive-index/src/lib.rs`.
 
 **The working tree is the chunk store** on trusted devices. We don't keep a second copy of file content. To serve chunk `X` to a peer, look up `(path, offset, len)`, read it, and **re-verify its hash** before sending (the file may have changed since). On a mismatch, mark the path dirty and try another location or peer.
 

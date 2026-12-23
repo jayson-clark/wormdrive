@@ -46,12 +46,14 @@ pub struct Hub {
     state: Mutex<State>,
     changed: Condvar,
     requests: UnboundedSender<Request>,
+    started_ns: i64,
 }
 
 impl Hub {
     /// `requests` gets the `stop` and `reload` requests.
     pub fn new(requests: UnboundedSender<Request>) -> Arc<Hub> {
-        Arc::new(Hub { state: Mutex::default(), changed: Condvar::new(), requests })
+        let started_ns = wormdrive_core::now_ns();
+        Arc::new(Hub { state: Mutex::default(), changed: Condvar::new(), requests, started_ns })
     }
 
     fn update(&self, f: impl FnOnce(&mut State)) {
@@ -124,6 +126,7 @@ impl Hub {
                 running: true,
                 ready: folders.iter().all(|f| f.state != FolderState::Starting),
                 version: env!("CARGO_PKG_VERSION").into(),
+                started_ns: self.started_ns,
                 pid: std::process::id(),
                 device: s.device.clone(),
                 device_id: s.device_id.clone(),

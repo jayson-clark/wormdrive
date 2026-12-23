@@ -80,7 +80,7 @@ pub struct GitState {
     apply_locked: HashMap<String, (Instant, bool)>,
     /// Repositories whose changes can't be written: since when, and whether we said so.
     stuck: HashMap<String, (Instant, bool)>,
-    warned_worktrees: HashSet<String>,
+    warned: HashSet<(String, String)>,
     /// Repositories that can't be published, and why.
     failed: HashMap<String, String>,
     /// Repositories waiting for objects they're bringing back: since when.
@@ -199,6 +199,17 @@ impl FolderActor {
         if self.git_locked(gd, &abs) {
             return;
         }
+        // Often it's only `git status`, which rewrites the index: no need to look at the rest.
+        let changed = self.scanner.index().local_newer_under(gd).unwrap_or_default();
+        if !changed.is_empty() && changed.iter().all(|(r, _)| is_index(&r.path)) {
+            for (r, _) in &changed {
+                self.git_skip_refresh(gd, &r.path);
+            }
+            if self.scanner.index().local_newer_under(gd).is_ok_and(|c| c.is_empty()) {
+                self.git.dirty.remove(gd);
+                return;
+            }
+        }
         match self.git_stable(gd) {
             Ok(true) => {}
             Ok(false) => {
@@ -234,15 +245,9 @@ impl FolderActor {
         for path in &indexes {
             self.git_remember_index(gd, path);
         }
-        if !self.git.warned_worktrees.contains(gd) {
-            let bad = wormdrive_git::misplaced_worktrees(&abs);
-            if !bad.is_empty() {
-                self.git.warned_worktrees.insert(gd.to_string());
-                self.log.line(&format!(
-                    "{label}: {gd} has worktrees at {}, which don't exist here. Worktrees only work when the folder \
-                     is at the same path on every device",
-                    bad.join(", ")
-                ));
+        for what in wormdrive_git::unportable(&abs) {
+            if self.git.warned.insert((gd.to_string(), what.clone())) {
+                self.log.line(&format!("{label}: {} {what}", repo_name(gd)));
             }
         }
         let n = published.envs.len();
@@ -582,7 +587,7 @@ impl FolderActor {
                     }
                 }
                 drop(kept);
-                self.git.wait_until.insert(gd, Instant::now() + BUSY_RETRY);
+                self.git.wait_until.insert(gd, Instant::now() + (since.elapsed() / 4).clamp(BUSY_RETRY, RETRY));
                 return;
             }
             self.log.line(&format!(

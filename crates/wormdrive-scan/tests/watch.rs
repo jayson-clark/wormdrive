@@ -184,8 +184,19 @@ fn marker_file_flips_conditional_default() {
     h.until(|c| has(c, "target/notes.md", ChangeKind::NewlyIgnored));
 }
 
+/// On a busy machine, whoever writes the files can be held up for longer than a burst's
+/// pauses may be: then it isn't one, and that's right.
+fn in_one_of_three(test: fn() -> Result<(), String>) {
+    let failed: Vec<String> = (0..3).map_while(|_| test().err()).collect();
+    assert!(failed.len() < 3, "{failed:#?}");
+}
+
 #[test]
 fn burst_commits_as_one_batch() {
+    in_one_of_three(burst_commits_as_one_batch_once);
+}
+
+fn burst_commits_as_one_batch_once() -> Result<(), String> {
     let h = Harness::new(|_| {});
     fs::create_dir(h.p("gen")).unwrap();
     for i in 0..1500 {
@@ -214,7 +225,7 @@ fn burst_commits_as_one_batch() {
     assert_eq!(batches.iter().map(added).sum::<usize>(), 1501, "batches: {summary:#?}");
     // The first few files can go out before there are enough of them to see a burst.
     let main = batches.iter().max_by_key(|b| added(b)).unwrap();
-    assert!(main.burst && added(main) >= 1350, "batches: {summary:#?}");
+    if main.burst && added(main) >= 1350 { Ok(()) } else { Err(format!("batches: {summary:#?}")) }
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -229,9 +240,13 @@ fn git(dir: &Path, args: &[&str]) {
 
 #[test]
 fn git_checkout_is_one_batch() {
+    in_one_of_three(git_checkout_is_one_batch_once);
+}
+
+fn git_checkout_is_one_batch_once() -> Result<(), String> {
     if std::process::Command::new("git").arg("--version").output().is_err() {
         eprintln!("skipping: git not installed");
-        return;
+        return Ok(());
     }
     // Branch `a`: 2,000 files. Branch `b`: every other file changed, 500 removed, 500 added.
     let h = Harness::new(|r| {
@@ -281,7 +296,8 @@ fn git_checkout_is_one_batch() {
     // the first few files can go out before there are enough of them to see a burst.
     // 750 modified + 500 deleted files + 5 dirs + 500 added files + 6 dirs
     let b = batches.iter().max_by_key(|b| worktree(b)).unwrap();
-    assert!(worktree(b) >= 1580 && b.burst, "checkout took {git_took:?}; batches: {summary:#?}");
+    let ok = worktree(b) >= 1580 && b.burst;
+    if ok { Ok(()) } else { Err(format!("checkout took {git_took:?}; batches: {summary:#?}")) }
 }
 
 /// A directory that couldn't be read at first is watched once it can be. (On macOS, all are

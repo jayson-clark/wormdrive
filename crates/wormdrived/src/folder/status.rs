@@ -27,16 +27,6 @@ pub(super) fn rescued(idx: &Index) -> Vec<String> {
     lines.map(String::from).collect()
 }
 
-pub(super) fn change_label(k: ChangeKind) -> &'static str {
-    match k {
-        ChangeKind::Added => "added",
-        ChangeKind::Modified => "modified",
-        ChangeKind::MetaOnly => "metadata",
-        ChangeKind::Deleted => "deleted",
-        ChangeKind::NewlyIgnored => "ignored",
-    }
-}
-
 pub(super) fn apply_label(job: &Job) -> &'static str {
     match job.target.kind {
         FileKind::Tombstone => "deleted",
@@ -83,12 +73,7 @@ impl FolderActor {
         let lat = ms(done.saturating_duration_since(batch.first_event));
         if r.changes.len() <= 3 || self.verbose {
             for ch in &r.changes {
-                self.log.line(&format!(
-                    "{}: → {:<9} {}  (event → commit {lat})",
-                    self.label,
-                    change_label(ch.kind),
-                    ch.path
-                ));
+                self.log.line(&format!("{}: → {:<9} {}  (event → commit {lat})", self.label, ch.kind.label(), ch.path));
             }
         } else {
             self.log.line(&format!(
