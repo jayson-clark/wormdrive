@@ -46,6 +46,20 @@ pub fn effective_ref(git_dir: &Path, name: &str) -> Option<String> {
     packed_refs(&packed).remove(name)
 }
 
+/// The branch `HEAD` names, and the commit it's at.
+pub fn checked_out(git_dir: &Path) -> Option<(String, String)> {
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let branch = head.trim().strip_prefix("ref: ")?.to_string();
+    let oid = is_ref_name(&branch).then(|| effective_ref(git_dir, &branch)).flatten()?;
+    is_hex(&oid).then_some((branch, oid))
+}
+
+/// Does some ref contain this commit? False if git can't tell.
+pub fn on_a_ref(git_dir: &Path, oid: &str) -> bool {
+    let out = git(git_dir).args(["for-each-ref", "--count=1", "--format=x", "--contains", oid]).output();
+    out.is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
+}
+
 /// Does `git` say commit `old` is an ancestor of (or equal to) `new` here? False if
 /// git can't tell (or isn't installed): the caller then keeps `old` to be safe.
 pub fn is_ancestor(git_dir: &Path, old: &str, new: &str) -> bool {
@@ -90,6 +104,13 @@ pub fn lost_refs(git_dir: &Path, refs: BTreeMap<String, String>) -> Vec<(String,
     let mut lost = lost.into_inner().expect("lost refs");
     lost.sort();
     lost
+}
+
+/// The commits in either of two `shallow` files.
+pub fn merge_shallow(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let (a, b) = (String::from_utf8_lossy(a), String::from_utf8_lossy(b));
+    let all: std::collections::BTreeSet<&str> = a.lines().chain(b.lines()).filter(|l| is_hex(l)).collect();
+    all.into_iter().flat_map(|l| [l, "\n"]).collect::<String>().into_bytes()
 }
 
 /// Both sides' reflog entries, in time order, each once (docs/internals/git.md, "Conflicts":

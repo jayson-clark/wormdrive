@@ -69,6 +69,15 @@ impl Identity {
     }
 }
 
+/// Which membership list something was signed for: a folder's, starting at this root.
+/// Recovering a folder on a new device starts a new list, and nothing signed for the old one
+/// may count there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListId {
+    pub folder: FolderId,
+    pub root: RootId,
+}
+
 /// A folder's membership root, pinned at pairing: the device, and the fingerprint of
 /// its post-quantum keys. Written `<device hex>:<fingerprint hex>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

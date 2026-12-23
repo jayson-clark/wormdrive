@@ -32,14 +32,14 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::pq::{self, EphemeralKem};
 use crate::{DeviceKey, FolderKey, random, verify_hybrid};
 
-pub const PAIR_VERSION: u16 = 4;
+pub const PAIR_VERSION: u16 = 5;
 /// A code is good for this long (docs/internals/security.md).
 pub const CODE_TTL_SECS: u64 = 600;
 const MAX_MSG: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PairError {
-    #[error("connection: {0}")]
+    #[error("{}", if .0.kind() == std::io::ErrorKind::UnexpectedEof { "it hung up".into() } else { format!("connection: {}", .0) })]
     Io(#[from] std::io::Error),
     /// The other side didn't prove it knows the code. The code stays good.
     #[error("the code didn't match")]

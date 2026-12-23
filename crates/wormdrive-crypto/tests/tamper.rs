@@ -9,7 +9,7 @@ use std::io::{Cursor, Read, Write};
 
 use wormdrive_chunk::ChunkId;
 use wormdrive_core::wire::Role;
-use wormdrive_core::{Envelope, FileKind, FolderId, MemberEntry, Record, ShortId, VersionVector};
+use wormdrive_core::{Envelope, FileKind, FolderId, ListId, MemberEntry, Record, ShortId, VersionVector};
 use wormdrive_crypto::pair::{self, Code};
 use wormdrive_crypto::recovery::{self, KdfParams, KitContents};
 use wormdrive_crypto::{DeviceKey, FolderKeys, sign_member, verify_member};
@@ -151,16 +151,17 @@ fn tampered_chunks_never_open() {
 fn tampered_member_entries_never_verify() {
     let mut rng = Rng(3);
     let a = DeviceKey::generate();
-    let e = sign_member(&a, FolderId([1; 16]), &DeviceKey::generate().identity(), "laptop", Role::Trusted, 5);
-    let other = sign_member(&a, FolderId([1; 16]), &a.identity(), "a", Role::Trusted, 1).to_bytes();
+    let list = ListId { folder: FolderId([1; 16]), root: a.root_id() };
+    let e = sign_member(&a, list, &DeviceKey::generate().identity(), "laptop", Role::Trusted, 5);
+    let other = sign_member(&a, list, &a.identity(), "a", Role::Trusted, 1).to_bytes();
     let eb = e.to_bytes();
     for _ in 0..iters(20_000) {
         let m = mutate(&mut rng, &eb, &other);
         let Ok(x) = MemberEntry::from_bytes(&m) else { continue };
         if verify_member(&x, &a.identity().keys) {
             assert_eq!(
-                (x.folder, x.identity(), &x.name, x.role, x.added_by, x.at_ns),
-                (e.folder, e.identity(), &e.name, e.role, e.added_by, e.at_ns),
+                (x.list, x.identity(), &x.name, x.role, x.added_by, x.at_ns),
+                (e.list, e.identity(), &e.name, e.role, e.added_by, e.at_ns),
                 "a tampered member entry verified"
             );
         }

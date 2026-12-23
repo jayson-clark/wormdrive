@@ -146,6 +146,109 @@ fn recovery_kit_restores_keys_on_a_new_device() {
     assert!(cfg.contains(&name.to_string_lossy().to_string()), "{cfg}");
 }
 
+/// Someone with a code that leaked takes the keys and hangs up. That device has to be on the
+/// list, or there would be nothing to remove, and it would keep the key in use.
+#[test]
+fn a_device_that_takes_the_keys_and_hangs_up_is_a_member() {
+    use wormdrive_crypto::{DeviceKey, pair};
+    let tmp = tempfile::tempdir().unwrap();
+    let a = Dev::new(tmp.path(), "laptop");
+    fs::create_dir_all(&a.folder).unwrap();
+    a.worm_ok(&["folder", "create", &a.folder.to_string_lossy()]);
+    let tcp = free_tcp_port();
+    let (mut child, code) = start_pair(&a, tcp);
+    let thief = DeviceKey::generate();
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", tcp)).unwrap();
+    let mut got = 0;
+    let res = pair::join(&mut s, &pair::Code::parse(&code).unwrap(), &thief, "thief", 1, false, |g| {
+        got = g.folders[0].keys.len();
+        Err("bye".into())
+    });
+    drop(s);
+    assert!(res.is_err() && got == 1, "{got} key(s)");
+    assert!(!wait_exit(&mut child, Duration::from_secs(10)).success(), "it says something is wrong");
+    let list = a.worm_ok(&["device", "list"]);
+    assert!(list.contains("thief"), "{list}");
+    // The id it's shown with will do. Then there's a new key.
+    a.worm_ok(&["device", "remove", &thief.id().fmt_short()]);
+    assert_eq!(keys(&a).len(), 2);
+}
+
+/// Pairing again brings back a member list that was lost, and what the device missed.
+#[test]
+fn pairing_again_repairs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = Dev::new(tmp.path(), "laptop");
+    let b = Dev::new(tmp.path(), "desktop");
+    let c = Dev::new(tmp.path(), "tablet");
+    fs::create_dir_all(&a.folder).unwrap();
+    a.worm_ok(&["folder", "create", &a.folder.to_string_lossy()]);
+    pair(&a, &b, &["--to", &b.folder.to_string_lossy()]);
+    pair(&a, &c, &["--to", &c.folder.to_string_lossy()]);
+    a.worm_ok(&["device", "remove", "tablet"]);
+    let folders = b.home.join("data/folders");
+    let id = fs::read_dir(b.home.join("data/keys")).unwrap().next().unwrap().unwrap().file_name();
+    fs::remove_dir_all(folders.join(&id)).unwrap();
+    assert_eq!((keys(&a).len(), keys(&b).len()), (2, 1));
+
+    pair(&a, &b, &[]);
+    assert_eq!(keys(&b), keys(&a));
+    let list = b.worm_ok(&["device", "list"]);
+    assert!(list.contains("laptop") && list.contains("desktop") && list.contains("removed"), "{list}");
+    let cfg = fs::read_to_string(b.home.join("config/config.toml")).unwrap();
+    assert_eq!(cfg.matches("[[folder]]").count(), 1, "{cfg}");
+}
+
+/// A folder recovered on a new device has a new member list. A device that still had it says
+/// what to do, instead of that all is well, and then joins with the files it has. A device
+/// that was in the old list doesn't come back with it.
+#[test]
+fn a_survivor_joins_the_list_of_a_recovered_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut a = Dev::new(tmp.path(), "laptop");
+    let lost = Dev::new(tmp.path(), "stolen");
+    let mut n = Dev::new(tmp.path(), "newmac");
+    fs::create_dir_all(&a.folder).unwrap();
+    fs::write(a.folder.join("a.txt"), b"still here").unwrap();
+    let folder = a.folder.to_string_lossy().to_string();
+    a.worm_ok(&["folder", "create", &folder]);
+    pair(&a, &lost, &["--to", &lost.folder.to_string_lossy()]);
+    let (kit, phrase) = make_kit(&a, tmp.path());
+    let out = recover(&n, &kit, &phrase);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let join = |a: &Dev, n: &Dev| {
+        let tcp = free_tcp_port();
+        let (mut child, code) = start_pair(n, tcp);
+        let out = a.worm(&["join", &code, "--from", &format!("127.0.0.1:{tcp}"), "--to", &folder]);
+        (out, wait_exit(&mut child, Duration::from_secs(10)))
+    };
+    let (out, inviter) = join(&a, &n);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(!out.status.success() && !inviter.success() && err.contains("worm folder remove --purge"), "{err}");
+    a.worm_ok(&["folder", "remove", "--purge", &folder]);
+    let (out, inviter) = join(&a, &n);
+    assert!(out.status.success() && inviter.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(keys(&a), keys(&n));
+    for d in [&a, &n] {
+        let list = d.worm_ok(&["device", "list"]);
+        assert!(list.contains("laptop") && list.contains("newmac") && !list.contains("stolen"), "{list}");
+    }
+    a.start();
+    n.start();
+    let got = PathBuf::from(folder_of(&n)).join("a.txt");
+    wait_for("the laptop's file on the new device", Duration::from_secs(30), &[&a, &n], || {
+        fs::read(&got).is_ok_and(|b| b == b"still here")
+    });
+}
+
+/// The path of a device's folder, from its config.
+fn folder_of(d: &Dev) -> String {
+    let cfg = fs::read_to_string(d.home.join("config/config.toml")).unwrap();
+    let line = cfg.lines().find(|l| l.starts_with("path = ")).unwrap();
+    line.trim_start_matches("path = ").trim_matches('"').to_string()
+}
+
 /// Sharing a second folder with a device that has the first. Connections that say nothing
 /// don't hold up pairing.
 #[test]

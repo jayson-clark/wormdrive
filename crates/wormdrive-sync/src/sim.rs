@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use wormdrive_chunk::{ChunkKey, ChunkRef, digest_bytes};
 use wormdrive_core::wire::{FolderMsg, Role};
-use wormdrive_core::{DeviceId, FileKind, FolderId, KeyGrant, MemberEntry, Record, ShortId};
+use wormdrive_core::{DeviceId, FileKind, FolderId, KeyGrant, ListId, MemberEntry, Record, ShortId};
 use wormdrive_crypto::{DeviceKey, FolderKeys, sign_member, sign_removal};
 use wormdrive_index::{FileRow, Index, LocalState};
 
@@ -104,6 +104,22 @@ struct Dev {
     clock: i64,
     inflight: Vec<Job>,
     busy: HashSet<String>,
+    /// What was checked out in a repository each time this device published a change to
+    /// it: `.git` directory, and the state ([`checkout`]).
+    checkouts: BTreeSet<(String, String)>,
+}
+
+/// Is `path` part of what's checked out in this `.git` directory, or of a merge or rebase?
+fn in_checkout(path: &str, git_dir: &str) -> bool {
+    let inner = path.strip_prefix(git_dir).and_then(|p| p.strip_prefix('/'));
+    let state = inner.and_then(wormdrive_git::checkout_state);
+    state.is_some_and(|(c, f)| c.is_empty() && !f.starts_with("refs/") && f != "packed-refs")
+}
+
+/// `HEAD`, the index, and a merge or rebase going on in a `.git` directory, as text.
+fn checkout(disk: &BTreeMap<String, Node>, git_dir: &str) -> String {
+    let files = disk.iter().filter(|(p, n)| n.kind != NodeKind::Dir && in_checkout(p, git_dir));
+    files.map(|(p, n)| format!("{p} {:?} {}\n", n.kind, n.exec)).collect()
 }
 
 #[derive(Default)]
@@ -125,6 +141,9 @@ pub struct SimConfig {
     /// Directories may be named `.git` (and `refs`): what's below one is published
     /// a batch at a time and applied a repository at a time (docs/internals/git.md).
     pub git: bool,
+    /// What's checked out in a repository only changes as git changes it. Then it must end
+    /// up as some device had it, not as a mix.
+    pub like_git: bool,
     /// Writing to the index sometimes fails (a full disk).
     pub failures: bool,
     /// Devices are removed from the folder, also at the same time, and the key changes
@@ -140,6 +159,7 @@ impl Default for SimConfig {
             big_files: false,
             resets: false,
             git: false,
+            like_git: false,
             failures: false,
             removals: false,
         }
@@ -157,6 +177,13 @@ pub struct SimStats {
     pub conflict_copies: u64,
     pub settle_rounds: u64,
     pub final_paths: usize,
+    /// Repositories with something checked out at the end, and those where no device ever
+    /// had just that.
+    pub checkouts: u64,
+    /// Repositories at the end where a device went by versions alone
+    /// ([`Replica::goes_in_circles`]).
+    pub circles: u64,
+    pub mixed: Vec<String>,
     /// Log entries whose payload was dropped, and git tombstones forgotten.
     pub dropped: u64,
     pub forgotten: u64,
@@ -186,7 +213,8 @@ pub struct Sim {
 }
 
 const DIRS: &[&str] = &["a", "b", "c"];
-const GIT_DIRS: &[&str] = &["a", ".git", "refs", "objects"];
+const GIT_DIRS: &[&str] = &["a", ".git", "refs", "objects", "heads", "rebase-merge"];
+const GIT_FILES: &[&str] = &["HEAD", "index", "MERGE_MSG", "x"];
 const FILES: &[&str] = &["x", "y", "z", "w"];
 const VOCAB: &[&[u8]] = &[b"alpha", b"beta", b"gamma", b""];
 
@@ -208,10 +236,11 @@ impl Sim {
             })
             .collect();
         // Device 0 created the folder and paired the others.
+        let list = ListId { folder, root: signers[0].root_id() };
         let members: Vec<MemberEntry> = signers
             .iter()
             .enumerate()
-            .map(|(i, s)| sign_member(&signers[0], folder, &s.identity(), &format!("d{i}"), Role::Trusted, i as i64))
+            .map(|(i, s)| sign_member(&signers[0], list, &s.identity(), &format!("d{i}"), Role::Trusted, i as i64))
             .collect();
         let mut devs = Vec::new();
         for (i, signer) in signers.into_iter().enumerate() {
@@ -233,6 +262,7 @@ impl Sim {
                 clock: 1_000_000_000_000 + rng.below(5) as i64,
                 inflight: Vec::new(),
                 busy: HashSet::new(),
+                checkouts: BTreeSet::new(),
             });
         }
         let mut links = BTreeMap::new();
@@ -369,7 +399,7 @@ impl Sim {
         let logs = dev.idx.devices().map_err(|e| e.to_string())?.into_iter().filter(|(_, id, _)| *id == target);
         let keep: Vec<(ShortId, u64)> = logs.filter_map(|(s, _, _)| held.get(&s).map(|q| (s, *q))).collect();
         let note = format!("d{d} removes d{t}, keeping {keep:?}");
-        let r = sign_removal(&dev.signer, FolderId([7; 16]), target, keep, 1);
+        let r = sign_removal(&dev.signer, dev.folder.replica.members().list(), target, keep, 1);
         let out = match dev.folder.add_removals(&mut dev.idx, vec![r], None) {
             Ok((out, _)) => out,
             Err(_) if self.failing => return Ok(()),
@@ -636,6 +666,21 @@ impl Sim {
         if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
     }
 
+    fn file_in(&mut self, dir: &str) -> String {
+        let names = if dir.ends_with(".git") { GIT_FILES } else { FILES };
+        Self::join(dir, self.rng.pick(names).expect("names"))
+    }
+
+    /// Would git do this to `path`? (`write`: an ordinary file written there.)
+    fn git_would(&self, d: usize, path: &str, write: bool) -> bool {
+        let Some((repo, inner)) = wormdrive_git::split(path).filter(|_| self.cfg.like_git) else { return true };
+        let git_dir = wormdrive_git::git_dir(repo);
+        // Neither goes away on its own, and nothing is written in what was a repository.
+        let keeps = ["HEAD", "index"].contains(&inner);
+        let exists = self.devs[d].disk.contains_key(&format!("{git_dir}/HEAD"));
+        !in_checkout(path, &git_dir) || if write { exists } else { exists && !keeps }
+    }
+
     fn edit(&mut self, d: usize) {
         self.stats.edits += 1;
         let dirs = self.dirs_of(d);
@@ -650,12 +695,18 @@ impl Sim {
                 let path = if self.rng.chance(50) && !nondirs.is_empty() {
                     self.rng.pick(&nondirs).expect("some").clone()
                 } else {
-                    Self::join(&parent, self.rng.pick(FILES).expect("names"))
+                    self.file_in(&parent)
                 };
-                if self.devs[d].disk.get(&path).is_some_and(|n| n.kind == NodeKind::Dir) {
+                if self.devs[d].disk.get(&path).is_some_and(|n| n.kind == NodeKind::Dir)
+                    || !self.git_would(d, &path, true)
+                {
                     return;
                 }
-                let data = self.content();
+                let data = if path.ends_with(".git/HEAD") {
+                    format!("ref: refs/heads/{}\n", self.rng.pick(FILES).expect("names")).into_bytes()
+                } else {
+                    self.content()
+                };
                 let atomic = self.rng.chance(50);
                 let ino = match self.devs[d].disk.get(&path) {
                     Some(n) if !atomic => n.ino,
@@ -667,7 +718,7 @@ impl Sim {
             }
             // Delete a file or symlink.
             45..=59 => {
-                if let Some(p) = self.rng.pick(&nondirs).cloned() {
+                if let Some(p) = self.rng.pick(&nondirs).cloned().filter(|p| self.git_would(d, p, false)) {
                     self.note(format!("d{d} rm {p}"));
                     self.devs[d].disk.remove(&p);
                 }
@@ -685,7 +736,14 @@ impl Sim {
                 }
                 self.note(format!("d{d} mkdir {path}"));
                 let ino = self.ino(d);
+                let repo = path.ends_with(".git") && !wormdrive_git::is_git_path(&path);
+                let head = format!("{path}/HEAD");
                 self.devs[d].disk.insert(path, Node { kind: NodeKind::Dir, exec: true, mtime, ctime: ctime(), ino });
+                if repo {
+                    // As `git init` does.
+                    let (kind, ino) = (NodeKind::File(b"ref: refs/heads/x\n".to_vec()), self.ino(d));
+                    self.devs[d].disk.insert(head, Node { kind, exec: false, mtime, ctime: ctime(), ino });
+                }
             }
             // Remove a directory tree.
             72..=79 => {
@@ -698,10 +756,14 @@ impl Sim {
             }
             // Rename a file into some directory.
             80..=89 => {
-                let Some(src) = self.rng.pick(&nondirs).cloned() else { return };
+                let src = self.rng.pick(&nondirs).cloned();
+                let Some(src) = src else { return };
                 let parent = self.rng.pick(&dirs).expect("root").clone();
-                let dst = Self::join(&parent, self.rng.pick(FILES).expect("names"));
+                let dst = self.file_in(&parent);
                 if dst == src || self.devs[d].disk.get(&dst).is_some_and(|n| n.kind == NodeKind::Dir) {
+                    return;
+                }
+                if !self.git_would(d, &src, false) || !self.git_would(d, &dst, false) {
                     return;
                 }
                 self.note(format!("d{d} mv {src} {dst}"));
@@ -710,7 +772,7 @@ impl Sim {
             }
             // Flip the exec bit.
             90..=94 => {
-                if let Some(p) = self.rng.pick(&nondirs).cloned()
+                if let Some(p) = self.rng.pick(&nondirs).cloned().filter(|p| self.git_would(d, p, false))
                     && let Some(n) = self.devs[d].disk.get_mut(&p)
                     && matches!(n.kind, NodeKind::File(_))
                 {
@@ -722,8 +784,11 @@ impl Sim {
             // Make a symlink.
             _ => {
                 let parent = self.rng.pick(&dirs).expect("root").clone();
-                let path = Self::join(&parent, self.rng.pick(FILES).expect("names"));
+                let path = self.file_in(&parent);
                 if self.devs[d].disk.get(&path).is_some_and(|n| n.kind == NodeKind::Dir) {
+                    return;
+                }
+                if !self.git_would(d, &path, false) {
                     return;
                 }
                 let target = format!("../t{}", self.rng.below(3)).into_bytes();
@@ -849,7 +914,12 @@ impl Sim {
         let mut envs = dev.folder.replica.author_local(&mut dev.idx, false)?;
         let mut out = dev.folder.push(&dev.idx, &envs, None)?;
         for gd in dev.idx.git_dirs_local_newer()? {
-            envs = dev.folder.replica.author_git(&mut dev.idx, &gd)?.envs;
+            let published = dev.folder.replica.author_git(&mut dev.idx, &gd)?;
+            let changes_it = |r: &Record| r.kind != FileKind::Dir && in_checkout(&r.path, &gd);
+            if published.records.iter().any(changes_it) {
+                dev.checkouts.insert((gd.clone(), checkout(&dev.disk, &gd)));
+            }
+            envs = published.envs;
             out.extend(dev.folder.push(&dev.idx, &envs, None)?);
         }
         Ok(out)
@@ -872,15 +942,28 @@ impl Sim {
                 dev.folder.replica.plan_git(&mut dev.idx, &gd, None).map_err(|e| e.to_string())?
             };
             let GitPlan::Ready(mut jobs) = plan else { continue };
+            // All or nothing, as the applier does it.
+            let dev = &self.devs[d];
+            if jobs.iter().any(|j| !Self::disk_matches(&dev.disk, &j.path, j.base.row.as_ref())) {
+                self.note(format!("d{d} has to look at {gd} again"));
+                self.scan(d)?;
+                progress = true;
+                continue;
+            }
+            let has = |r: &Record| r.kind != FileKind::File || self.fetch(d, r).is_some();
+            let ready = |j: &Job| (!j.write || has(&j.target)) && j.copies.iter().all(|c| has(&c.record));
+            jobs.retain(|j| !j.optional || ready(j));
+            if let Some(j) = jobs.iter().find(|j| !ready(j)) {
+                self.note(format!("d{d} waits with {gd} for what's in {}", j.path));
+                continue;
+            }
             self.note(format!("d{d} applies {gd}: {} job(s)", jobs.len()));
             let rank = |j: &Job| {
                 let inner = wormdrive_git::split(&j.path).map(|(_, i)| i).unwrap_or(&j.path);
                 wormdrive_git::apply_rank(inner, j.target.kind)
             };
             jobs.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.path.cmp(&b.path)));
-            for j in jobs {
-                progress |= self.finish(d, j)?;
-            }
+            progress |= self.finish(d, jobs)?;
         }
         Ok(progress)
     }
@@ -912,42 +995,48 @@ impl Sim {
         let i = self.rng.below(self.devs[d].inflight.len());
         let job = self.devs[d].inflight.remove(i);
         self.devs[d].busy.remove(&job.path);
-        self.finish(d, job).map(|_| ())
+        self.finish(d, vec![job]).map(|_| ())
     }
 
-    /// Execute and commit a job. False if it couldn't make progress (unavailable).
-    fn finish(&mut self, d: usize, job: Job) -> Result<bool, String> {
-        self.stats.jobs += 1;
-        let outcome = self.execute(d, job);
-        let what = match &outcome {
-            Outcome::Done { job, .. } => {
-                self.stats.conflict_copies += job.copies.len() as u64;
-                format!(
-                    "done {} -> {:?}@{:?}{}{}",
-                    job.path,
-                    job.target.kind,
-                    job.target.version,
-                    if job.publish { " (resolved)" } else { "" },
-                    job.copies.iter().map(|c| format!(" +copy {}", c.record.path)).collect::<String>()
-                )
-            }
-            Outcome::Stale { job } => {
-                self.stats.stale += 1;
-                format!("stale {}", job.path)
-            }
-            Outcome::Unavailable { job } => {
-                self.stats.unavailable += 1;
-                format!("unavailable {}", job.path)
-            }
-            Outcome::Ignored { job } => format!("ignored {}", job.path),
-            Outcome::Collision { job } => format!("collision {}", job.path),
-        };
-        self.note(format!("d{d} {what}"));
-        let stale = matches!(outcome, Outcome::Stale { .. });
-        let moved = !matches!(outcome, Outcome::Unavailable { .. });
+    /// Execute jobs and commit them together. False if none could make progress
+    /// (unavailable).
+    fn finish(&mut self, d: usize, jobs: Vec<Job>) -> Result<bool, String> {
+        let (mut stale, mut moved) = (false, false);
+        let mut outcomes = Vec::new();
+        for job in jobs {
+            self.stats.jobs += 1;
+            let outcome = self.execute(d, job);
+            let what = match &outcome {
+                Outcome::Done { job, .. } => {
+                    self.stats.conflict_copies += job.copies.len() as u64;
+                    format!(
+                        "done {} -> {:?}@{:?}{}{}",
+                        job.path,
+                        job.target.kind,
+                        job.target.version,
+                        if job.publish { " (resolved)" } else { "" },
+                        job.copies.iter().map(|c| format!(" +copy {}", c.record.path)).collect::<String>()
+                    )
+                }
+                Outcome::Stale { job } => {
+                    self.stats.stale += 1;
+                    format!("stale {}", job.path)
+                }
+                Outcome::Unavailable { job } => {
+                    self.stats.unavailable += 1;
+                    format!("unavailable {}", job.path)
+                }
+                Outcome::Ignored { job } => format!("ignored {}", job.path),
+                Outcome::Collision { job } => format!("collision {}", job.path),
+            };
+            self.note(format!("d{d} {what}"));
+            stale |= matches!(outcome, Outcome::Stale { .. });
+            moved |= !matches!(outcome, Outcome::Unavailable { .. });
+            outcomes.push(outcome);
+        }
         self.trip(d);
         let dev = &mut self.devs[d];
-        let res = dev.folder.replica.commit(&mut dev.idx, vec![outcome]).and_then(|envs| {
+        let res = dev.folder.replica.commit(&mut dev.idx, outcomes).and_then(|envs| {
             let mut out = dev.folder.push(&dev.idx, &envs, None)?;
             // Parent directories created on the way are local changes.
             out.extend(Self::author_all(dev)?);
@@ -1164,7 +1253,7 @@ impl Sim {
                 // jobs stuck on missing content can't starve the rest.
                 for j in std::mem::take(&mut self.devs[d].inflight) {
                     self.devs[d].busy.remove(&j.path);
-                    progress |= self.finish(d, j)?;
+                    progress |= self.finish(d, vec![j])?;
                 }
                 let mut tried: HashSet<String> = HashSet::new();
                 loop {
@@ -1179,7 +1268,7 @@ impl Sim {
                     }
                     for j in jobs {
                         tried.insert(j.path.clone());
-                        progress |= self.finish(d, j)?;
+                        progress |= self.finish(d, vec![j])?;
                     }
                 }
                 if self.cfg.git {
@@ -1202,6 +1291,12 @@ impl Sim {
                 }
                 if resynced {
                     return self.check();
+                }
+                // As the daemons do every hour: what a removed device compacted is signed again.
+                for d in
+                    (0..self.devs.len()).filter(|d| !self.gone.is_empty() && !self.gone.contains(d)).collect::<Vec<_>>()
+                {
+                    self.compact(d)?;
                 }
                 // The periodic consistency check: it must repair whatever failed.
                 resynced = true;
@@ -1353,6 +1448,21 @@ impl Sim {
             }
         }
         self.stats.final_paths = first.len();
+        let dirs: Vec<&String> = self.devs[0].disk.keys().filter(|p| p.ends_with(".git")).collect();
+        let circling = |dev: &Dev| dirs.iter().filter(|gd| dev.folder.replica.goes_in_circles(gd)).count() as u64;
+        self.stats.circles = self.here().map(|(_, dev)| circling(dev)).sum();
+        // What's checked out in each repository is what some device had, not a mix.
+        let disk = &self.devs[0].disk;
+        for (gd, _) in disk.iter().filter(|(p, n)| n.kind == NodeKind::Dir && p.rsplit('/').next() == Some(".git")) {
+            let state = checkout(disk, gd);
+            let had = |d: &Dev| d.checkouts.contains(&(gd.clone(), state.clone()));
+            if !state.is_empty() && !wormdrive_git::is_git_path(gd) && !in_lost_repo(&format!("{gd}/HEAD")) {
+                self.stats.checkouts += 1;
+                if !self.devs.iter().any(had) {
+                    self.stats.mixed.push(format!("{gd}: no device had what's checked out:\n{state}"));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1389,7 +1499,7 @@ impl Sim {
         s
     }
 
-    fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         let mut s = String::new();
         for (i, dev) in self.devs.iter().enumerate() {
             let _ = writeln!(s, "d{i} ({}, replica {:?}):", dev.name, dev.folder.replica.short());

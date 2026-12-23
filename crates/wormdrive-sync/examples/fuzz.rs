@@ -50,6 +50,7 @@ fn main() {
                     big_files: rng.chance(20),
                     resets: rng.chance(30),
                     git: rng.chance(40),
+                    like_git: false,
                     failures: rng.chance(40),
                     removals: only_removals || rng.chance(30),
                 };
@@ -61,6 +62,9 @@ fn main() {
                 lost.fetch_add(sim.stats.lost_paths, Ordering::Relaxed);
                 dropped.fetch_add(sim.stats.dropped, Ordering::Relaxed);
                 forgotten.fetch_add(sim.stats.forgotten, Ordering::Relaxed);
+                if sim.stats.circles > 0 {
+                    println!("CIRCLES {} in seed {seed} {cfg:?}", sim.stats.circles);
+                }
                 let err = match res {
                     Ok(Ok(())) => continue,
                     Ok(Err(e)) => e,

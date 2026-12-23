@@ -33,7 +33,7 @@ use wormdrive_index::{LocalState, TransferStats};
 use wormdrive_scan::ScanReport;
 use wormdrive_sync::apply::Staged;
 use wormdrive_sync::gitapply::{loser_key, optional_key};
-use wormdrive_sync::{GitPlan, Job, Outcome};
+use wormdrive_sync::{GitHere, GitPlan, Job, Outcome};
 
 use super::staging::{Kept, stage_keyed};
 use super::{Ev, FolderActor, StageResult};
@@ -117,8 +117,13 @@ fn staged_files(jobs: &[Job]) -> Vec<(String, Record)> {
     files
 }
 
-fn digest_key(gd: &str) -> String {
-    format!("git_index_digest:{gd}")
+/// `index`: its path in the folder.
+fn digest_key(index: &str) -> String {
+    format!("git_index_digest:{index}")
+}
+
+fn is_index(path: &str) -> bool {
+    split(path).is_some_and(|(_, inner)| wormdrive_git::is_index(inner))
 }
 
 impl FolderActor {
@@ -214,7 +219,11 @@ impl FolderActor {
             return;
         }
         self.git.dirty.remove(gd);
-        self.git_skip_refresh(gd);
+        let changed = self.scanner.index().local_newer_under(gd).unwrap_or_default();
+        let indexes: Vec<String> = changed.into_iter().map(|(r, _)| r.path).filter(|p| is_index(p)).collect();
+        for path in &indexes {
+            self.git_skip_refresh(gd, path);
+        }
         let published = match self.folder.replica.author_git(self.scanner.index_mut(), gd) {
             Ok(e) => e,
             Err(e) => return self.log.line(&format!("{label}: publishing {gd} failed: {e}")),
@@ -222,7 +231,9 @@ impl FolderActor {
         if published.envs.is_empty() {
             return;
         }
-        self.git_remember_index(gd);
+        for path in &indexes {
+            self.git_remember_index(gd, path);
+        }
         if !self.git.warned_worktrees.contains(gd) {
             let bad = wormdrive_git::misplaced_worktrees(&abs);
             if !bad.is_empty() {
@@ -302,20 +313,41 @@ impl FolderActor {
 
     /// An `index` rewritten with new stat data but the same entries: take the new
     /// stat as ours without publishing it.
-    fn git_skip_refresh(&mut self, gd: &str) {
-        let path = format!("{gd}/index");
+    fn git_skip_refresh(&mut self, gd: &str, path: &str) {
         let idx = self.scanner.index();
-        let Ok(Some(row)) = idx.get_file(&path) else { return };
+        let Ok(Some(row)) = idx.get_file(path) else { return };
         if row.local_state != LocalState::LocalNewer || row.kind != FileKind::File {
             return;
         }
-        let Ok(Some(known)) = idx.meta(&digest_key(gd)) else { return };
-        let abs = self.abs(gd);
-        let Ok(data) = std::fs::read(abs.join("index")) else { return };
-        if index_digest(&data, oid_len(&abs)).is_some_and(|d| d[..] == known[..]) {
-            let _ = self.scanner.index_mut().write(|w| w.set_local_state(&path, LocalState::InSync));
+        let Ok(Some(known)) = idx.meta(&digest_key(path)) else { return };
+        let Ok(data) = std::fs::read(self.abs(path)) else { return };
+        if index_digest(&data, oid_len(&self.abs(gd))).is_some_and(|d| d[..] == known[..]) {
+            let _ = self.scanner.index_mut().write(|w| w.set_local_state(path, LocalState::InSync));
             if self.verbose {
                 self.log.line(&format!("{}: {path}: refreshed by git, entries unchanged; not publishing", self.label));
+            }
+        }
+    }
+
+    /// Objects never change. If a change to one arrives, it's damaged there (a power cut, a
+    /// failing disk), or a compressed form of the same. The one here stays if only it is
+    /// sound. That's published, so it's repaired there.
+    fn git_refuse_damaged(&mut self, gd: &str, jobs: &mut [Job], staged: &HashMap<String, Staged>) {
+        let at = self.abs(gd);
+        for j in jobs.iter_mut() {
+            let was_file = j.base.row.as_ref().is_some_and(|r| r.kind == FileKind::File);
+            let Some((_, inner)) = split(&j.path) else { continue };
+            let Some(theirs) = staged.get(&j.path).filter(|_| was_file && j.write) else { continue };
+            if wormdrive_git::role(inner) != wormdrive_git::Role::Object
+                || !wormdrive_git::is_damaged(&at, inner, &theirs.tmp)
+                || wormdrive_git::is_damaged(&at, inner, &self.abs(&j.path))
+            {
+                continue;
+            }
+            let who = j.from.map_or("another device".into(), |(o, _)| self.folder.replica.name_of(o));
+            self.log.line(&format!("{}: {} is damaged on {who}; sending ours", self.label, j.path));
+            if let Err(e) = self.folder.replica.keep_local(self.scanner.index(), j) {
+                self.log.line(&format!("{}: keeping {} failed: {e}", self.label, j.path));
             }
         }
     }
@@ -341,21 +373,19 @@ impl FolderActor {
         out
     }
 
-    /// Remember what the `index` on disk says (after publishing or applying it), and keep
+    /// Remember what an `index` on disk says (after publishing or applying it), and keep
     /// its content: git rewrites the file here, and other devices may still need this one.
-    fn git_remember_index(&mut self, gd: &str) {
-        let abs = self.abs(gd);
-        let Ok(data) = std::fs::read(abs.join("index")) else { return };
-        let path = format!("{gd}/index");
-        let row = self.scanner.index().get_file(&path).ok().flatten();
+    fn git_remember_index(&mut self, gd: &str, path: &str) {
+        let Ok(data) = std::fs::read(self.abs(path)) else { return };
+        let row = self.scanner.index().get_file(path).ok().flatten();
         let d = digest_bytes(&data, &self.ctx.key);
         if row.is_some_and(|r| r.content_hash == Some(d.content_hash))
-            && let Err(e) = self.scanner.index_mut().write(|w| w.keep_chunks(&path, &data, &d.chunks))
+            && let Err(e) = self.scanner.index_mut().write(|w| w.keep_chunks(path, &data, &d.chunks))
         {
             self.log.line(&format!("{}: keeping {path} failed: {e}", self.label));
         }
-        if let Some(d) = index_digest(&data, oid_len(&abs)) {
-            let _ = self.scanner.index().set_meta(&digest_key(gd), &d);
+        if let Some(d) = index_digest(&data, oid_len(&self.abs(gd))) {
+            let _ = self.scanner.index().set_meta(&digest_key(path), &d);
         }
     }
 
@@ -387,8 +417,12 @@ impl FolderActor {
                 continue;
             }
             self.git.apply_locked.remove(&gd);
-            let head = std::fs::read_to_string(self.abs(&gd).join("HEAD")).ok();
-            match self.folder.replica.plan_git(self.scanner.index_mut(), &gd, head.as_deref()) {
+            let at = self.abs(&gd);
+            let here = GitHere {
+                head: std::fs::read_to_string(at.join("HEAD")).ok(),
+                in_live_worktree: &|inner| wormdrive_git::in_live_worktree(&at, inner),
+            };
+            match self.folder.replica.plan_git(self.scanner.index_mut(), &gd, Some(&here)) {
                 Ok(GitPlan::Ready(jobs)) => {
                     let jobs = self.drop_present_objects(&gd, jobs);
                     self.git_start(gd, jobs)
@@ -506,7 +540,7 @@ impl FolderActor {
 
     /// A repository's content is staged: install it.
     pub(super) fn git_staged(&mut self, id: u64, result: StageResult) {
-        let Some((gd, jobs)) = self.git.inflight.remove(&id) else { return };
+        let Some((gd, mut jobs)) = self.git.inflight.remove(&id) else { return };
         let started = Instant::now();
         let (staged, created, stats) = match result {
             Ok(r) => r,
@@ -558,6 +592,7 @@ impl FolderActor {
         }
         self.git.optional_since.remove(&gd);
         self.git.refs_changed = true;
+        self.git_refuse_damaged(&gd, &mut jobs, &staged);
         let local = self.git_localize(&jobs, &staged);
         let names = |s| self.folder.replica.name_of(s);
         let mut res = self.applier.install_git(self.scanner.index(), &gd, jobs, staged, created, &names);
@@ -579,7 +614,7 @@ impl FolderActor {
         }
         let mut stale = Vec::new();
         let mut done = 0usize;
-        let mut index_done = false;
+        let mut indexes = Vec::new();
         let mut from: Option<String> = None;
         let mut kept: Vec<(String, String)> = res.kept.clone();
         let mut latest_ns = 0i64;
@@ -593,7 +628,7 @@ impl FolderActor {
                     if job.write || !job.copies.is_empty() {
                         done += 1;
                     }
-                    index_done |= job.path == format!("{gd}/index");
+                    indexes.extend(is_index(&job.path).then(|| job.path.clone()));
                     if from.is_none() {
                         from = job.from.map(|(o, _)| self.folder.replica.name_of(o));
                     }
@@ -646,8 +681,8 @@ impl FolderActor {
         self.note_stuck(&gd, blocked);
         let outcomes = res.outcomes.into_iter().filter(|o| !matches!(o, Outcome::Unavailable { .. })).collect();
         self.commit(outcomes);
-        if index_done {
-            self.git_remember_index(&gd);
+        for path in &indexes {
+            self.git_remember_index(&gd, path);
         }
         if !stale.is_empty() {
             self.rescan(&stale);

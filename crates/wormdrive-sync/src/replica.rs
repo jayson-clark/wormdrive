@@ -26,7 +26,7 @@ use crate::session::Log;
 mod compact;
 mod git;
 
-pub use git::GitPlan;
+pub use git::{GitHere, GitPlan};
 
 /// What the index says is on disk at a path when a job was planned. The driver
 /// checks the disk still matches before writing; if not, the path has an unscanned
@@ -132,6 +132,9 @@ pub struct Replica {
     /// We may hold changes of a removed device that the others refuse
     /// ([`Replica::take_over`]).
     take_over_due: bool,
+    /// How often this device settled what's checked out in a repository, by path, and when
+    /// it last did ([`Replica::goes_in_circles`]).
+    settled: HashMap<String, (u32, i64)>,
 }
 
 const REPLICA_META: &str = "replica_id";
@@ -232,6 +235,7 @@ impl Replica {
             next_batch: now_ns() as u64,
             shut_out: false,
             take_over_due: true,
+            settled: HashMap::new(),
         };
         // A key granted to us may not have reached the keystore (a crash, a full disk).
         r.open_grants();
@@ -315,7 +319,7 @@ impl Replica {
         let k = all.into_iter().find(|(e, k)| e == epoch && k.fingerprint() == *key).ok_or(CryptoError::NoKey)?;
         let mut k = k.1;
         k.made = self.log.key_made(&k);
-        wormdrive_crypto::grant_key(&self.signer, self.log.folder(), *epoch, &k, &to, now_ns())
+        wormdrive_crypto::grant_key(&self.signer, self.log.members().list(), *epoch, &k, &to, now_ns())
     }
 
     pub fn keys(&self) -> &Arc<FolderKeys> {
@@ -391,8 +395,30 @@ impl Replica {
             rank(a).cmp(&rank(b)).then(a.path.cmp(&b.path))
         });
         let batch = Some(self.now_batch());
-        let deps = self.frontier().clone();
+        let deps = self.applied(idx, git_dir, |_| false)?;
+        self.changed_here(git_dir, &rows);
         self.author_rows(idx, rows, batch, Some(deps))
+    }
+
+    /// Our frontier, without what's still to be applied to this repository: what's here now
+    /// was made without it. `done`: paths being applied now.
+    fn applied(&self, idx: &Index, git_dir: &str, done: impl Fn(&str) -> bool) -> Result<Frontier, Error> {
+        let mut f = self.frontier().clone();
+        let mut waiting = idx.first_pending_under(git_dir)?;
+        if waiting.is_empty() {
+            return Ok(f);
+        }
+        waiting.clear();
+        for path in idx.pending_under(git_dir)? {
+            if !done(&path) && !idx.is_collision(&path)? {
+                waiting.extend(idx.pending_for(&path)?);
+            }
+        }
+        for (origin, seq) in waiting.into_iter().filter(|(o, _)| *o != self.my_short) {
+            let e = f.entry(origin).or_default();
+            *e = (*e).min(seq.saturating_sub(1));
+        }
+        Ok(f)
     }
 
     fn author_rows(
@@ -629,12 +655,38 @@ impl Replica {
 
         // A real conflict: the winner keeps the path, each distinct losing content
         // goes to a conflict copy. Deletions lose and leave nothing to copy.
+        let (copies, losers) = self.losing_sides(idx, path, &set, &winner)?;
+        let write = !cur.same_content(&winner) || base.is_absent();
+        let mut target = winner;
+        target.version = merged;
+        Ok(Plan::Job(Box::new(Job {
+            path: path.to_string(),
+            base,
+            target,
+            write,
+            publish: true,
+            copies,
+            from: None,
+            losers,
+            optional: false,
+        })))
+    }
+
+    /// What's kept of the versions in `set` that lost to `winner`: conflict copies to write,
+    /// and those whose content is merged (see [`Job::losers`]).
+    fn losing_sides(
+        &self,
+        idx: &Index,
+        path: &str,
+        set: &[Record],
+        winner: &Record,
+    ) -> Result<(Vec<Copy>, Vec<Record>), Error> {
         let mut copies: Vec<Copy> = Vec::new();
         let mut losers: Vec<Record> = Vec::new();
         let mut seen: Vec<&Record> = Vec::new();
         let git = wormdrive_git::split(path).map(|(repo, inner)| (repo, inner, wormdrive_git::role(inner)));
-        for r in &set {
-            if r.same_content(&winner) || r.kind == FileKind::Dir {
+        for r in set {
+            if r.same_content(winner) || r.kind == FileKind::Dir {
                 continue;
             }
             if seen.iter().any(|s| s.same_content(r)) {
@@ -662,7 +714,7 @@ impl Replica {
                         let shares = |o: &&Record| {
                             o.kind != FileKind::Tombstone
                                 && !o.same_content(r)
-                                && !o.same_content(&winner)
+                                && !o.same_content(winner)
                                 && wormdrive_git::conflict_ref(inner, &self.name_of(o.author)).as_ref() == Some(&cref)
                         };
                         if set.iter().any(|o| shares(&o)) {
@@ -671,7 +723,11 @@ impl Replica {
                         copies.extend(self.ref_copy(idx, &cpath, r)?);
                     }
                 }
-                Some((_, _, wormdrive_git::Role::PackedRefs | wormdrive_git::Role::Reflog)) => {
+                Some((
+                    _,
+                    _,
+                    wormdrive_git::Role::PackedRefs | wormdrive_git::Role::Reflog | wormdrive_git::Role::Shallow,
+                )) => {
                     if r.kind == FileKind::File {
                         losers.push(r.clone());
                     }
@@ -679,20 +735,7 @@ impl Replica {
                 Some(_) => {}
             }
         }
-        let write = !cur.same_content(&winner) || base.is_absent();
-        let mut target = winner;
-        target.version = merged;
-        Ok(Plan::Job(Box::new(Job {
-            path: path.to_string(),
-            base,
-            target,
-            write,
-            publish: true,
-            copies,
-            from: None,
-            losers,
-            optional: false,
-        })))
+        Ok((copies, losers))
     }
 
     /// The conflict copy for `loser`, unless an identical one is already there.
@@ -776,6 +819,8 @@ impl Replica {
     pub fn commit(&mut self, idx: &mut Index, outcomes: Vec<Outcome>) -> Result<Vec<Envelope>, Error> {
         let mut out = Vec::new();
         let mut frontier = self.frontier().clone();
+        let mut batch = self.resolution_batch(idx, &outcomes)?;
+        let mut settled = Vec::new();
         let tx = idx.tx()?;
         for o in outcomes {
             match o {
@@ -791,7 +836,7 @@ impl Replica {
                     if job.publish {
                         let mut r = job.target.clone();
                         r.committed_ns = now_ns();
-                        self.stamp_batch(&frontier, &mut r);
+                        batch.stamp(&frontier, self.my_short, &mut r);
                         let env = self.append(&tx, &mut frontier, &mut r)?;
                         ensure_row(&tx, &job.path, &r)?;
                         let s = SyncState {
@@ -801,6 +846,7 @@ impl Replica {
                         };
                         tx.w().set_sync_state(&job.path, &s)?;
                         remove_dominated(&tx, &job.path, &r.version)?;
+                        settled.push(job.path.clone());
                         out.push(env);
                     } else {
                         ensure_row(&tx, &job.path, &job.target)?;
@@ -818,7 +864,7 @@ impl Replica {
                         let mut r = c.record.clone();
                         r.version = c.base.version.clone();
                         r.committed_ns = now_ns();
-                        self.stamp_batch(&frontier, &mut r);
+                        batch.stamp(&frontier, self.my_short, &mut r);
                         let env = self.append(&tx, &mut frontier, &mut r)?;
                         let s = SyncState {
                             version: r.version.clone(),
@@ -848,6 +894,7 @@ impl Replica {
         }
         tx.commit()?;
         self.log.set_frontier(frontier);
+        self.count_settled(settled);
         Ok(out)
     }
 
@@ -861,19 +908,24 @@ impl Replica {
         f.keys().filter_map(|r| Some((*r, self.device_of(*r)?))).collect()
     }
 
-    /// A record we publish on our own (a conflict resolution): no batch, unless
-    /// it's inside `.git`, where it's a batch of one that depends on everything we
-    /// hold (it may point at objects we got from anyone).
-    fn stamp_batch(&mut self, frontier: &Frontier, r: &mut Record) {
-        if wormdrive_git::is_git_path(&r.path) {
-            r.batch = Some(self.now_batch());
-            r.batch_logs = self.logs_of(frontier);
-            r.batch_end = Some(frontier.clone());
-        } else {
-            r.batch = None;
-            r.batch_logs = Vec::new();
-            r.batch_end = None;
+    /// The records that committing `outcomes` publishes (conflict resolutions, and copies)
+    /// have no batch, unless they're inside `.git`. There they're one batch, which depends
+    /// on everything applied (they may point at objects we got from anyone).
+    fn resolution_batch(&mut self, idx: &Index, outcomes: &[Outcome]) -> Result<Resolutions, Error> {
+        let mut left = 0;
+        let mut dir = None;
+        let mut done = HashSet::new();
+        for o in outcomes {
+            let Outcome::Done { job, written } = o else { continue };
+            let Some((repo, _)) = wormdrive_git::split(&job.path) else { continue };
+            dir = Some(wormdrive_git::git_dir(repo));
+            done.insert(job.path.as_str());
+            let copied = |c: &&Copy| written.iter().any(|w| w.row.path == c.record.path);
+            left += job.publish as usize + job.copies.iter().filter(copied).count();
         }
+        let Some(dir) = dir.filter(|_| left > 0) else { return Ok(Resolutions::default()) };
+        let deps = self.applied(idx, &dir, |p| done.contains(p))?;
+        Ok(Resolutions { batch: Some(self.now_batch()), logs: self.logs_of(&deps), deps, left })
     }
 }
 
@@ -977,6 +1029,33 @@ fn tombstone_row(tx: &Tx<'_>, path: &str, prev: Option<&FileRow>) -> Result<(), 
     tx.w().upsert_file(&row)?;
     tx.w().delete_chunks(path)?;
     Ok(())
+}
+
+/// The batch of what one [`Replica::commit`] publishes inside `.git`.
+#[derive(Default)]
+struct Resolutions {
+    batch: Option<u64>,
+    deps: Frontier,
+    logs: Vec<(ShortId, DeviceId)>,
+    /// How many are still to come.
+    left: usize,
+}
+
+impl Resolutions {
+    fn stamp(&mut self, frontier: &Frontier, me: ShortId, r: &mut Record) {
+        // A copy of another device's record still has that one's.
+        (r.batch, r.batch_logs, r.batch_end) = (self.batch, Vec::new(), None);
+        if self.batch.is_none() {
+            return;
+        }
+        self.left = self.left.saturating_sub(1);
+        if self.left == 0 {
+            // Our own log goes on up to here.
+            self.deps.extend(frontier.get(&me).map(|s| (me, *s)));
+            r.batch_logs = std::mem::take(&mut self.logs);
+            r.batch_end = Some(std::mem::take(&mut self.deps));
+        }
+    }
 }
 
 /// Make sure a row exists for a path whose version we're about to set (a version-only

@@ -28,7 +28,7 @@ mod trash;
 pub use blind::SealedLoc;
 pub use trash::{Held, TrashEntry};
 
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 /// See [`Index::log_page`].
 const LOG_PAGE_BYTES: usize = 4 << 20;
@@ -521,6 +521,23 @@ impl Index {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// [`Index::synced_under`], without what's below `skip`, a directory right in `dir`.
+    pub fn synced_under_except(&self, dir: &str, skip: &str) -> Result<Vec<(FileRow, SyncState)>> {
+        let sql =
+            format!("SELECT {FILE_COLUMNS}, {SYNC_COLUMNS} FROM files WHERE path >= ?1 AND path < ?2 ORDER BY path");
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let mut rows = Vec::new();
+        // ('0' comes right after '/'.)
+        for (from, to) in [(format!("{dir}/"), format!("{dir}/{skip}/")), (format!("{dir}/{skip}0"), format!("{dir}0"))]
+        {
+            let part = stmt.query_map([from, to], |r| Ok((read_row(r)?, read_sync(r, FILE_COLUMN_COUNT)?)))?;
+            for row in part {
+                rows.push(row?);
+            }
+        }
+        Ok(rows)
+    }
+
     /// [`Index::local_newer`], for the rows strictly below `dir`.
     pub fn local_newer_under(&self, dir: &str) -> Result<Vec<(FileRow, SyncState)>> {
         let sql = format!(
@@ -841,6 +858,23 @@ mod tests {
             local_state: LocalState::LocalNewer,
             racy: true,
         }
+    }
+
+    #[test]
+    fn rows_below_except_one_directory() {
+        let mut idx = Index::open_in_memory().unwrap();
+        let paths =
+            ["r/.git", "r/.git/HEAD", "r/.git/index", "r/.git/objects", "r/.git/objects-x", "r/.git/objects/ab/c"];
+        let more = ["r/.git/objects/pack", "r/.git/objects0", "r/.git/refs/heads/main", "r/.git0", "r/.gitignore"];
+        idx.write(|w| paths.iter().chain(&more).try_for_each(|p| w.upsert_file(&row(p)))).unwrap();
+        let mut got: Vec<String> =
+            idx.synced_under_except("r/.git", "objects").unwrap().into_iter().map(|(r, _)| r.path).collect();
+        got.sort();
+        let mut all: Vec<String> = idx.synced_under("r/.git").unwrap().into_iter().map(|(r, _)| r.path).collect();
+        // (`objects` itself is either.)
+        all.retain(|p| !p.starts_with("r/.git/objects/"));
+        assert_eq!(got, all);
+        assert!(got.contains(&"r/.git/objects0".to_string()) && got.contains(&"r/.git/refs/heads/main".to_string()));
     }
 
     #[test]

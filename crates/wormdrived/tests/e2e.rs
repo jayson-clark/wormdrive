@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use wormdrive_core::FolderId;
 use wormdrive_core::wire::Role;
+use wormdrive_core::{FolderId, ListId};
 use wormdrive_crypto::{DeviceKey, sign_member};
 use wormdrive_index::{Held, Index, TransferStats};
 
@@ -61,7 +61,14 @@ impl Device {
         idx.write(|w| {
             for d in std::iter::once(self).chain(peers.iter().copied()).chain(std::iter::once(root)) {
                 let id = DeviceKey::from_secret(&d.secret).identity();
-                w.member_put(&sign_member(&root_key, *folder, &id, d.name, Role::Trusted, 1))?;
+                w.member_put(&sign_member(
+                    &root_key,
+                    ListId { folder: *folder, root: root_key.root_id() },
+                    &id,
+                    d.name,
+                    Role::Trusted,
+                    1,
+                ))?;
             }
             Ok(())
         })

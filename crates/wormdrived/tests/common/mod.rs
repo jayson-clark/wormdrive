@@ -1,6 +1,8 @@
 //! Helpers for tests that run the real `worm` and `wormdrived` binaries.
 #![allow(dead_code)]
 
+pub mod git;
+
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -10,17 +12,22 @@ use std::time::{Duration, Instant};
 
 /// The `worm` binary next to `wormdrived`, built if it isn't there yet.
 pub fn worm_bin() -> PathBuf {
-    let daemon = PathBuf::from(env!("CARGO_BIN_EXE_wormdrived"));
-    let worm = daemon.with_file_name("worm");
-    let release = daemon.parent().is_some_and(|d| d.ends_with("release"));
-    let mut cmd = Command::new(env!("CARGO"));
-    cmd.args(["build", "-q", "-p", "worm"]);
-    if release {
-        cmd.arg("--release");
-    }
-    assert!(cmd.status().unwrap().success(), "building worm");
-    assert!(worm.exists(), "{} missing", worm.display());
-    worm
+    // Built once per test program: not by several tests at a time, while others run it.
+    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let build = || {
+        let daemon = PathBuf::from(env!("CARGO_BIN_EXE_wormdrived"));
+        let worm = daemon.with_file_name("worm");
+        let release = daemon.parent().is_some_and(|d| d.ends_with("release"));
+        let mut cmd = Command::new(env!("CARGO"));
+        cmd.args(["build", "-q", "-p", "worm"]);
+        if release {
+            cmd.arg("--release");
+        }
+        assert!(cmd.status().unwrap().success(), "building worm");
+        assert!(worm.exists(), "{} missing", worm.display());
+        worm
+    };
+    BUILT.get_or_init(build).clone()
 }
 
 pub struct Dev {
@@ -67,8 +74,9 @@ impl Dev {
         let out = self.cmd(&worm_bin()).args(args).output().unwrap();
         if !out.status.success() {
             eprintln!(
-                "{}: worm {args:?} failed:\n{}{}",
+                "{}: worm {args:?} failed ({}):\n{}{}",
                 self.name,
+                out.status,
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );

@@ -40,6 +40,19 @@ fn unconditional_defaults() {
     assert_eq!(check(&e, "src/main.rs").decision.source, Source::None);
 }
 
+/// On a Mac, what's in `.GIT` would land in `.git`, without the care taken there.
+#[test]
+fn names_that_some_disks_take_for_git() {
+    let t = tempfile::tempdir().unwrap();
+    let e = engine(t.path());
+    for p in [".GIT", "repo/.Git", "repo/.GIT/config", "repo/.g\u{200c}it/hooks/post-checkout", "git~1/config"] {
+        assert!(ignored(&e, p), "{p:?}");
+    }
+    for p in ["repo/.git/config", "repo/.gitignore", "repo/git", "repo/.git/refs/heads/GIT"] {
+        assert!(!ignored(&e, p), "{p:?}");
+    }
+}
+
 #[test]
 fn marker_conditioned_defaults() {
     let t = tempfile::tempdir().unwrap();

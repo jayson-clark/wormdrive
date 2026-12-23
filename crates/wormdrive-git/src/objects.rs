@@ -75,6 +75,60 @@ pub(super) fn connected_in(git_dir: &Path, files: &[(&str, &Path)], dir: &Path) 
     Ok(child.wait()?.success())
 }
 
+/// Is this file, for `inner` under `objects/`, not what its name says it is? A loose object
+/// and a pack can be checked. Of the others (indexes of packs, caches), only that there's
+/// something in them: a power cut leaves files that are empty or all zeros. `false` if it
+/// can't be told.
+pub fn is_damaged(git_dir: &Path, inner: &str, file: &Path) -> bool {
+    let Ok(data) = fs::File::open(file) else { return false };
+    let zeros = std::io::BufReader::with_capacity(1 << 16, data);
+    if std::io::Read::bytes(zeros).all(|b| b.is_ok_and(|b| b == 0)) {
+        return true;
+    }
+    let tmp = std::env::temp_dir().join(format!("wormdrive-check-{}", wormdrive_core::ids::hex(&random())));
+    if fs::create_dir(&tmp).is_err() {
+        return false;
+    }
+    let res = check_object(git_dir, inner, file, &tmp);
+    let _ = fs::remove_dir_all(&tmp);
+    res.unwrap_or(false)
+}
+
+fn random() -> [u8; 8] {
+    let mut r = [0; 8];
+    wormdrive_core::ids::getrandom_fill(&mut r);
+    r
+}
+
+fn check_object(git_dir: &Path, inner: &str, file: &Path, tmp: &Path) -> io::Result<bool> {
+    let file = file.canonicalize()?;
+    let git_dir = git_dir.join(split_modules(inner).0).canonicalize()?;
+    if inner.contains("objects/pack/") && inner.ends_with(".pack") {
+        let out = git(&git_dir).args(["index-pack", "-o"]).arg(tmp.join("x.idx")).arg(&file).output()?;
+        return Ok(!out.status.success());
+    }
+    let Some((_, oid)) = loose_object(inner) else { return Ok(false) };
+    // On its own, so that git doesn't find it elsewhere.
+    let at = tmp.join(&oid[..2]);
+    fs::create_dir(&at)?;
+    std::os::unix::fs::symlink(&file, at.join(&oid[2..]))?;
+    let alone = |args: &[&str]| git(&git_dir).env("GIT_OBJECT_DIRECTORY", tmp).args(args).output();
+    let kind = alone(&["cat-file", "-t", &oid])?;
+    let kind = String::from_utf8_lossy(&kind.stdout).trim().to_string();
+    if kind.is_empty() {
+        return Ok(true);
+    }
+    let content = alone(&["cat-file", &kind, &oid])?;
+    if !content.status.success() {
+        return Ok(true);
+    }
+    let plain = tmp.join("content");
+    fs::write(&plain, &content.stdout)?;
+    let mut hash = git(&git_dir);
+    let said = hash.args(["hash-object", "--no-filters", "-t", &kind]).arg(&plain).output()?;
+    Ok(said.status.success() && String::from_utf8_lossy(&said.stdout).trim() != oid)
+}
+
 /// Which of `oids` the repository doesn't have (`git cat-file --batch-check`).
 pub fn missing_objects(git_dir: &Path, oids: &[String]) -> Option<std::collections::HashSet<String>> {
     use std::io::Write;

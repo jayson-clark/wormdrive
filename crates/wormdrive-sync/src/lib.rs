@@ -20,7 +20,7 @@ pub mod trash;
 
 pub use blind::BlindLog;
 pub use log::{LogKey, Received, SyncLog};
-pub use replica::{Base, Copy, GitPlan, Job, Outcome, Published, Replica, Written};
+pub use replica::{Base, Copy, GitHere, GitPlan, Job, Outcome, Published, Replica, Written};
 pub use session::{Folder, Log, Outbox};
 
 #[derive(Debug, thiserror::Error)]

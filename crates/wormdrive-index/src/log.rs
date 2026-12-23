@@ -175,6 +175,17 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Forget log `origin` after `after`, with what waits to be applied of it.
+    pub fn log_cut(&mut self, origin: ShortId, after: u64) -> Result<()> {
+        for sql in [
+            "DELETE FROM pending WHERE origin_dev = ?1 AND seq > ?2",
+            "DELETE FROM log WHERE origin_dev = ?1 AND seq > ?2",
+        ] {
+            self.tx.prepare_cached(sql)?.execute(params![origin.0 as i64, after as i64])?;
+        }
+        Ok(())
+    }
+
     /// Store a membership entry.
     pub fn member_put(&mut self, e: &MemberEntry) -> Result<()> {
         self.tx

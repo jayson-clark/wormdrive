@@ -20,6 +20,17 @@ impl Index {
         Ok(stmt.query_map([dir], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// For each log with records waiting below `dir`: the first of them. Not those that wait
+    /// for the user (ignored, or a name collision).
+    pub fn first_pending_under(&self, dir: &str) -> Result<Vec<(ShortId, u64)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT origin_dev, min(seq) FROM pending WHERE ignored = 0 AND path >= ?1 || '/' AND path < ?1 || '0' \
+             AND path NOT IN (SELECT path FROM collisions) GROUP BY origin_dev",
+        )?;
+        let rows = stmt.query_map([dir], |r| Ok((ShortId(r.get::<_, i64>(0)? as u32), r.get::<_, i64>(1)? as u64)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Paths with remote records waiting (except ignored ones), in path order, starting
     /// after `after`.
     pub fn pending_paths(&self, after: Option<&str>, limit: usize) -> Result<Vec<String>> {

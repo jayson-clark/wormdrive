@@ -468,6 +468,9 @@ impl IgnoreEngine {
         if let Some(d) = Decision::from_match(self.hard.matched(path, is_dir), Source::Hard) {
             return d;
         }
+        if wormdrive_git::poses_as_git_dir(rel.file_name()) {
+            return Decision::ignored(Source::Hard, Some(Rule::builtin("a name that some disks take for .git")));
+        }
         if is_dir && self.config.nested_roots.iter().any(|n| n == rel) {
             return Decision::ignored(Source::NestedFolder, None);
         }

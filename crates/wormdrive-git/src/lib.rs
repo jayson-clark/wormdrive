@@ -30,11 +30,23 @@ mod refs;
 pub use config_file::localize_config;
 pub use index_file::{IndexEntry, index_digest, oid_len, read_index};
 pub use lock::{IndexLock, find_lock, is_our_lock};
-pub use objects::{connected, missing_objects, stale_caches, stale_commit_graphs};
+pub use objects::{connected, is_damaged, missing_objects, stale_caches, stale_commit_graphs};
 use refs::is_hex;
 pub use refs::{
-    drop_missing_reflog_entries, effective_ref, is_ancestor, is_ref_name, lost_refs, merge_reflogs, packed_refs,
+    checked_out, drop_missing_reflog_entries, effective_ref, is_ancestor, is_ref_name, lost_refs, merge_reflogs,
+    merge_shallow, on_a_ref, packed_refs,
 };
+
+/// Would some disk take this name for `.git`, though it's another? On a Mac, `.GIT` is
+/// the same as `.git`, and so is one with invisible characters in it. git refuses these
+/// names too.
+pub fn poses_as_git_dir(name: &str) -> bool {
+    // What HFS+ ignores in names (git's `is_hfs_dotgit`).
+    let hidden =
+        |c: char| matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}');
+    let plain: String = name.chars().filter(|c| !hidden(*c)).flat_map(char::to_lowercase).collect();
+    name != GIT_DIR && (plain == GIT_DIR || plain == "git~1")
+}
 
 /// The name of a git directory.
 pub const GIT_DIR: &str = ".git";
@@ -77,8 +89,25 @@ pub fn git_dir(repo: &str) -> String {
 /// A path inside `.git` with any submodule prefixes (`modules/<name>/`) removed:
 /// submodules keep a whole git directory there, ordered by the same rules.
 fn strip_modules(mut inner: &str) -> &str {
-    const TOP: &[&str] =
-        &["objects", "refs", "logs", "HEAD", "index", "packed-refs", "config", "info", "hooks", "modules"];
+    const TOP: &[&str] = &[
+        "objects",
+        "refs",
+        "logs",
+        "HEAD",
+        "index",
+        "packed-refs",
+        "config",
+        "info",
+        "hooks",
+        "modules",
+        "worktrees",
+        "shallow",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+        "AUTO_MERGE",
+        "SQUASH_MSG",
+    ];
     while let Some(rest) = inner.strip_prefix("modules/") {
         // The submodule's name may contain slashes: its git directory starts at the
         // first component that looks like one.
@@ -87,7 +116,7 @@ fn strip_modules(mut inner: &str) -> &str {
         while let Some(j) = rest[i..].find('/') {
             let next = &rest[i + j + 1..];
             let first = next.split('/').next().unwrap_or("");
-            if TOP.contains(&first) || first.ends_with("_HEAD") {
+            if TOP.contains(&first) || first.ends_with("_HEAD") || is_state_name(first) {
                 found = Some(next);
                 break;
             }
@@ -106,6 +135,55 @@ fn strip_modules(mut inner: &str) -> &str {
 pub fn split_modules(inner: &str) -> (&str, &str) {
     let rest = strip_modules(inner);
     (&inner[..inner.len() - rest.len()], rest)
+}
+
+/// Is this path inside `.git` an `index`: the repository's, a submodule's or a
+/// worktree's?
+pub fn is_index(inner: &str) -> bool {
+    let p = strip_modules(inner);
+    p == "index" || worktree_of(p).is_some_and(|(_, rest)| rest == "index")
+}
+
+/// `worktrees/<name>/<rest>` → the worktree's name, and the path in its directory.
+fn worktree_of(p: &str) -> Option<(&str, &str)> {
+    p.strip_prefix("worktrees/")?.split_once('/')
+}
+
+/// Is `inner` part of a worktree that's there on this device? Its directory in `.git`
+/// names its place, which is on one device only: to the others it looks gone.
+pub fn in_live_worktree(git_dir: &Path, inner: &str) -> bool {
+    let (prefix, p) = split_modules(inner);
+    let name = worktree_of(p).map(|(n, _)| n).or(p.strip_prefix("worktrees/"));
+    name.is_some_and(|n| {
+        let at = git_dir.join(prefix).join("worktrees").join(n);
+        fs::read_to_string(at.join("gitdir")).is_ok_and(|s| Path::new(s.trim()).exists())
+    })
+}
+
+fn is_state_name(name: &str) -> bool {
+    name.starts_with("MERGE_") || name.starts_with("BISECT_")
+}
+
+/// If `inner` is part of what is checked out somewhere, or of a merge or rebase going on
+/// there: the checkout (the prefix of its files inside `.git`: `""`, a submodule's, a
+/// worktree's), and the path after that. These files only make sense together. Branches
+/// (also packed ones) belong to the repository's own checkout, in case `HEAD` names them.
+pub fn checkout_state(inner: &str) -> Option<(&str, &str)> {
+    let (_, p) = split_modules(inner);
+    let p = match worktree_of(p) {
+        Some((_, rest)) => rest,
+        None => p,
+    };
+    let top = p.split('/').next().unwrap_or("");
+    // `git fetch` writes `FETCH_HEAD`, and editors run that all the time.
+    let state = match top {
+        "HEAD" | "index" | "AUTO_MERGE" | "SQUASH_MSG" | "packed-refs" => p == top,
+        "rebase-merge" | "rebase-apply" | "sequencer" => true,
+        "FETCH_HEAD" => false,
+        _ if p == top => top.ends_with("_HEAD") || is_state_name(top),
+        _ => p.starts_with("refs/heads/"),
+    };
+    state.then(|| (&inner[..inner.len() - p.len()], p))
 }
 
 /// A loose object's path inside `.git` (`objects/ab/cdef…`, in a submodule too):
@@ -164,6 +242,8 @@ pub fn apply_rank(inner: &str, kind: FileKind) -> (u8, u8, std::cmp::Reverse<usi
         // As git writes a pack: the data, then `.rev` / `.bitmap` / `.mtimes`,
         // then the `.idx` that makes it visible.
         "objects" if cache => 5,
+        // Before the refs, whose history it says is cut off.
+        "shallow" => 5,
         "objects" if in_pack => match ext {
             "pack" => 2,
             "idx" => 4,
@@ -193,6 +273,9 @@ pub enum Role {
     PackedRefs,
     /// A reflog: both sides' entries are kept.
     Reflog,
+    /// `shallow`, the commits a shallow clone has no parents of: both sides' are kept,
+    /// as both sides' refs are.
+    Shallow,
     /// `HEAD`, `index`, `config`, …: the winner's version; the loser's in trash.
     Other,
 }
@@ -209,6 +292,8 @@ pub fn role(inner: &str) -> Role {
         Role::PackedRefs
     } else if p.starts_with("logs/") {
         Role::Reflog
+    } else if p == "shallow" {
+        Role::Shallow
     } else {
         Role::Other
     }
@@ -261,6 +346,8 @@ fn git(git_dir: &Path) -> Command {
         c.env_remove(k);
     }
     c.arg("--git-dir").arg(git_dir);
+    // The repository's config is synced: nothing in it gets to run here.
+    c.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]);
     c.env("GIT_NO_LAZY_FETCH", "1").env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0");
     c.stdin(Stdio::null()).stderr(Stdio::null());
     c
@@ -307,6 +394,151 @@ mod tests {
         assert_eq!(split("x.git/HEAD"), None);
         assert_eq!(git_dir(""), ".git");
         assert_eq!(git_dir("a/b"), "a/b/.git");
+    }
+
+    #[test]
+    fn names_posing_as_git_dir() {
+        for n in [".GIT", ".Git", "GIT~1", "git~1", ".g\u{200c}it", "\u{feff}.git", ".GI\u{206f}T"] {
+            assert!(poses_as_git_dir(n), "{n:?}");
+        }
+        for n in [".git", "git", ".gitignore", ".gitmodules", "git~2", "x.git", ".gït"] {
+            assert!(!poses_as_git_dir(n), "{n:?}");
+        }
+    }
+
+    #[test]
+    fn parts_of_a_checkout() {
+        for (inner, want) in [
+            ("HEAD", Some(("", "HEAD"))),
+            ("index", Some(("", "index"))),
+            ("MERGE_MSG", Some(("", "MERGE_MSG"))),
+            ("CHERRY_PICK_HEAD", Some(("", "CHERRY_PICK_HEAD"))),
+            ("BISECT_LOG", Some(("", "BISECT_LOG"))),
+            ("rebase-merge", Some(("", "rebase-merge"))),
+            ("rebase-merge/done", Some(("", "rebase-merge/done"))),
+            ("refs/heads/a/b", Some(("", "refs/heads/a/b"))),
+            ("packed-refs", Some(("", "packed-refs"))),
+            ("modules/lib/sub/HEAD", Some(("modules/lib/sub/", "HEAD"))),
+            ("modules/lib/sub/MERGE_MSG", Some(("modules/lib/sub/", "MERGE_MSG"))),
+            ("modules/lib/rebase-merge/done", Some(("modules/lib/", "rebase-merge/done"))),
+            ("worktrees/wt/index", Some(("worktrees/wt/", "index"))),
+            ("modules/lib/worktrees/wt/HEAD", Some(("modules/lib/worktrees/wt/", "HEAD"))),
+            ("FETCH_HEAD", None),
+            ("COMMIT_EDITMSG", None),
+            ("config", None),
+            ("refs/tags/v1", None),
+            ("refs/remotes/origin/HEAD", None),
+            ("logs/HEAD", None),
+            ("logs/refs/heads/main", None),
+            ("objects/ab/cd", None),
+            ("worktrees/wt", None),
+        ] {
+            assert_eq!(checkout_state(inner), want, "{inner}");
+        }
+        for (inner, want) in [
+            ("index", true),
+            ("modules/lib/index", true),
+            ("worktrees/wt/index", true),
+            ("rebase-merge/index", false),
+            ("logs/index", false),
+        ] {
+            assert_eq!(is_index(inner), want, "{inner}");
+        }
+    }
+
+    /// At no point does git see something that names what isn't there yet.
+    #[test]
+    fn files_are_written_after_what_they_name() {
+        let order = [
+            "objects/ab/cdef",
+            "objects/pack/pack-1.pack",
+            "objects/pack/pack-1.rev",
+            "objects/pack/pack-1.idx",
+            "shallow",
+            "packed-refs",
+            "refs/heads/main",
+            "HEAD",
+            "index",
+        ];
+        for prefix in ["", "modules/lib/"] {
+            let ranks = order.map(|p| apply_rank(&format!("{prefix}{p}"), FileKind::File));
+            assert!(ranks.is_sorted_by(|a, b| a < b), "{ranks:?}");
+        }
+    }
+
+    #[test]
+    fn shallow_files_are_merged() {
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let got = merge_shallow(format!("{c}\n{a}\n").as_bytes(), format!("{b}\n{a}\nnot a commit\n").as_bytes());
+        assert_eq!(String::from_utf8(got).unwrap(), format!("{a}\n{b}\n{c}\n"));
+        assert_eq!(role("shallow"), Role::Shallow);
+        assert_eq!(role("modules/lib/shallow"), Role::Shallow);
+    }
+
+    #[test]
+    fn damaged_objects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        git(d, &["init", "-q", "-b", "main"]);
+        fs::write(d.join("f"), "content\n".repeat(100)).unwrap();
+        fs::write(d.join("g"), "other").unwrap();
+        git(d, &["add", "."]);
+        git(d, &["commit", "-qm", "one"]);
+        let gd = d.join(".git");
+        let object = |what: &str| {
+            let out = Command::new("git").current_dir(d).args(["rev-parse", what]).output().unwrap();
+            let oid = String::from_utf8(out.stdout).unwrap().trim().to_string();
+            format!("objects/{}/{}", &oid[..2], &oid[2..])
+        };
+        let bad = d.join("bad");
+        let says = |inner: &str, data: &[u8]| {
+            fs::write(&bad, data).unwrap();
+            is_damaged(&gd, inner, &bad)
+        };
+        for what in ["HEAD", "HEAD^{tree}", "HEAD:f"] {
+            let inner = object(what);
+            let good = fs::read(gd.join(&inner)).unwrap();
+            assert!(!says(&inner, &good), "{what}");
+            assert!(says(&inner, b""), "{what}: empty");
+            assert!(says(&inner, &vec![0; good.len()]), "{what}: zeros");
+            assert!(says(&inner, &good[..good.len() / 2]), "{what}: cut short");
+            // Sound, but another object.
+            assert!(says(&inner, &fs::read(gd.join(object("HEAD:g"))).unwrap()), "{what}: another");
+        }
+        git(d, &["repack", "-adq"]);
+        for f in fs::read_dir(gd.join("objects/pack")).unwrap().flatten() {
+            let inner = format!("objects/pack/{}", f.file_name().to_str().unwrap());
+            let good = fs::read(f.path()).unwrap();
+            assert!(!says(&inner, &good), "{inner}");
+            assert!(says(&inner, &vec![0; good.len()]), "{inner}: zeros");
+            if inner.ends_with(".pack") {
+                let mut flipped = good.clone();
+                flipped[good.len() / 2] ^= 0x55;
+                assert!(says(&inner, &flipped), "{inner}: a changed byte");
+            }
+        }
+    }
+
+    /// The config is synced: what it says to run doesn't run here.
+    #[test]
+    fn commands_in_the_config_dont_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        git(d, &["init", "-q", "-b", "main"]);
+        fs::write(d.join("f"), "x").unwrap();
+        git(d, &["add", "f"]);
+        let (script, ran) = (d.join("run"), d.join("ran"));
+        fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        git(d, &["config", "core.fsmonitor", script.to_str().unwrap()]);
+        let status = |mut c: Command| c.arg("--work-tree").arg(d).arg("status").output().unwrap().status.success();
+        let mut plain = Command::new("git");
+        plain.arg("--git-dir").arg(d.join(".git"));
+        assert!(status(plain) && ran.exists(), "git runs it");
+        fs::remove_file(&ran).unwrap();
+        assert!(status(super::git(&d.join(".git"))));
+        assert!(!ran.exists());
     }
 
     #[test]

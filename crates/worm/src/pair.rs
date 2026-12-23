@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use wormdrive_core::config::{self, Config, FolderConfig, PeerEntry};
 use wormdrive_core::wire::Role;
-use wormdrive_core::{DeviceId, FolderId, MemberEntry, Removal, now_ns};
+use wormdrive_core::{DeviceId, FolderId, ListId, MemberEntry, Removal, now_ns};
 use wormdrive_crypto::pair::{self, Code, FolderGrant, Grant, Joiner, Offer, PairError, PeerInfo};
 use wormdrive_crypto::recovery::{self, KdfParams, KitContents, KitFolder};
 use wormdrive_crypto::{DeviceKey, FolderKey, FolderKeys, Membership, keystore, new_key, sign_member};
@@ -102,7 +102,14 @@ pub fn create_folder(dir: &Path, git: Option<String>) -> Result<()> {
     let id = FolderId::random();
     let keys = FolderKeys::generate(id);
     keystore::save_folder_keys(&id, &keys.export())?;
-    let genesis = sign_member(&me, id, &me.identity(), &cfg.device.name, Role::Trusted, now_ns());
+    let genesis = sign_member(
+        &me,
+        ListId { folder: id, root: me.root_id() },
+        &me.identity(),
+        &cfg.device.name,
+        Role::Trusted,
+        now_ns(),
+    );
     put_members(&id, &[genesis])?;
     cfg.folders.push(FolderConfig {
         id: id.to_hex(),
@@ -253,9 +260,18 @@ pub fn pair(dirs: &[PathBuf], qr: bool, port: Option<u16>, tailnet: bool, json: 
                 return Ok(());
             }
             // Not someone with the code: keep waiting.
-            Err(PairError::WrongCode) => {}
-            Err(PairError::Version(v)) => eprintln!("ignored a join attempt from {remote}: pairing version {v}"),
-            Err(e) => bail!("pairing with {remote} failed: {e}. The code is used up; run `worm pair` again"),
+            Err((PairError::WrongCode, None)) => {}
+            Err((PairError::Version(v), _)) => eprintln!("ignored a join attempt from {remote}: pairing version {v}"),
+            Err((e, None)) => bail!("pairing with {remote} failed: {e}. The code is used up; run `worm pair` again"),
+            Err((e, Some(j))) => bail!(
+                "{} ({}) didn't confirm: {e}. It's a member of {} now{}. If it's yours, run `worm pair` again. If it \
+                 isn't, or you don't know: `worm device remove {}`",
+                j.name,
+                j.device.fmt_short(),
+                names.join(", "),
+                if j.blind { "" } else { ", and may have the keys" },
+                j.device.fmt_short()
+            ),
         }
     }
 }
@@ -273,26 +289,40 @@ struct Inviting {
     used: AtomicBool,
 }
 
-fn attempt(s: &Inviting, mut stream: TcpStream, remote: SocketAddr) -> std::result::Result<Joiner, PairError> {
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let mut entries = Vec::new();
+/// How an attempt failed, and who may have the folders' keys now.
+type Failed = (PairError, Option<Box<Joiner>>);
+
+fn attempt(s: &Inviting, mut stream: TcpStream, remote: SocketAddr) -> std::result::Result<Joiner, Failed> {
+    let set_up = |stream: &TcpStream| {
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(30)))
+    };
+    set_up(&stream).map_err(|e| (e.into(), None))?;
     let mut late = false;
+    let mut granted = None;
     let res = pair::invite(&mut stream, &s.code, &s.me, |j| {
         late = s.used.swap(true, Ordering::SeqCst);
         if late {
             return Err("that code was just used".into());
         }
-        offer(&s.cfg_path, &s.me, &s.folders, j, remote, &mut entries).map_err(|e| format!("{e:#}"))
+        let mut entries = Vec::new();
+        let give = offer(&s.cfg_path, &s.me, &s.folders, j, remote, &mut entries).and_then(|o| {
+            // It's a member from here on, whether it confirms or not: one that takes the keys
+            // and hangs up has to be on the list, or nobody would know to remove it.
+            for (id, e) in &entries {
+                put_members(id, std::slice::from_ref(e))?;
+            }
+            Ok(o)
+        });
+        granted = give.is_ok().then(|| Box::new(j.clone()));
+        give.map_err(|e| format!("{e:#}"))
     });
-    // The first one with the code decides how this ends.
-    let j = if late { Err(PairError::WrongCode) } else { res }?;
-    for (id, e) in &entries {
-        put_members(id, std::slice::from_ref(e)).map_err(|e| PairError::Protocol(format!("{e:#}")))?;
+    if granted.is_some() {
+        crate::service::index_changed();
     }
-    crate::service::index_changed();
-    Ok(j)
+    // The first one with the code decides how this ends.
+    if late { Err((PairError::WrongCode, None)) } else { res.map_err(|e| (e, granted)) }
 }
 
 fn print_qr(text: &str) -> Result<()> {
@@ -331,8 +361,8 @@ fn offer(
         }
         let mut m = membership(f)?;
         if m.role(&j.device).is_none() {
-            // Stored once the joiner has confirmed.
-            let entry = sign_member(me, id, &j.identity, &j.name, role, at);
+            // Stored before the keys go out ([`attempt`]).
+            let entry = sign_member(me, m.list(), &j.identity, &j.name, role, at);
             m.add([entry.clone()]);
             entries.push((id, entry));
         }
@@ -519,6 +549,24 @@ fn accept_grant(
             if c.blind != blind {
                 bail!("this device is already in folder {} with another role", &c.id[..8]);
             }
+            if c.root_id()? != f.root {
+                bail!(
+                    "this device has folder {} from before it was recovered on another one, which started a new \
+                     member list. Run `worm folder remove --purge {}` here (your files stay), then pair again",
+                    &c.id[..8],
+                    tilde(&c.path)
+                );
+            }
+            // Pairing again brings back what was lost here, or never arrived.
+            let keys = if blind {
+                Vec::new()
+            } else {
+                let have = keystore::folders_with_keys()?.contains(&f.id.to_hex());
+                let mut all = if have { keystore::load_folder_keys(&f.id)? } else { Vec::new() };
+                all.extend(f.keys.iter().cloned());
+                FolderKeys::new(f.id, &all)?.export()
+            };
+            plans.push((f, m, None, keys));
             continue;
         }
         let path = if blind {
@@ -535,13 +583,14 @@ fn accept_grant(
             }
             path
         };
-        plans.push((f, m, path));
+        plans.push((f, m, Some(path), f.keys.clone()));
     }
-    for (f, m, path) in plans {
+    for (f, m, path, keys) in plans {
         if !blind {
-            keystore::save_folder_keys(&f.id, &f.keys)?;
+            keystore::save_folder_keys(&f.id, &keys)?;
         }
         put_roster(&f.id, &m.all().cloned().collect::<Vec<_>>(), &m.all_removals().cloned().collect::<Vec<_>>())?;
+        let Some(path) = path else { continue };
         cfg.folders.push(FolderConfig {
             id: f.id.to_hex(),
             root: f.root.to_string(),
@@ -679,7 +728,14 @@ pub fn recover(kit: &Path) -> Result<()> {
         let (root, keys, note) = if m.is_trusted(&me.id()) {
             (f.root, f.keys.clone(), "")
         } else {
-            let g = sign_member(&me, f.id, &me.identity(), &cfg.device.name, Role::Trusted, now_ns());
+            let g = sign_member(
+                &me,
+                ListId { folder: f.id, root: me.root_id() },
+                &me.identity(),
+                &cfg.device.name,
+                Role::Trusted,
+                now_ns(),
+            );
             m = Membership::new(f.id, me.root_id());
             m.add([g]);
             let old: Vec<_> = f.keys.iter().map(|(e, k)| (*e, FolderKey::from_bytes(*k.bytes()))).collect();

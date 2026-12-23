@@ -355,7 +355,7 @@ mod tests {
     use std::sync::Arc;
 
     use wormdrive_core::wire::Role;
-    use wormdrive_core::{FileKind, FolderId, Record, ShortId, VersionVector};
+    use wormdrive_core::{FileKind, FolderId, ListId, Record, ShortId, VersionVector};
     use wormdrive_crypto::{DeviceKey, FolderKey, FolderKeys, grant_key, sign_member, sign_removal};
 
     use crate::blind::BlindLog;
@@ -368,6 +368,10 @@ mod tests {
         Arc::new(FolderKeys::new(FOLDER, &[(0, [5; 32].into())]).unwrap())
     }
 
+    fn list_id() -> ListId {
+        ListId { folder: FOLDER, root: dev(1).root_id() }
+    }
+
     fn dev(n: u8) -> DeviceKey {
         DeviceKey::from_secret(&[n; 32])
     }
@@ -376,7 +380,7 @@ mod tests {
     fn members() -> Vec<MemberEntry> {
         let root = dev(1);
         (1..=9)
-            .map(|n| sign_member(&root, FOLDER, &dev(n).identity(), &format!("d{n}"), Role::Trusted, n as i64))
+            .map(|n| sign_member(&root, list_id(), &dev(n).identity(), &format!("d{n}"), Role::Trusted, n as i64))
             .collect()
     }
 
@@ -481,7 +485,7 @@ mod tests {
     fn entries_a_device_doesnt_know() {
         let mut idx = Index::open_in_memory().unwrap();
         let mut list = members();
-        list.push(sign_member(&dev(1), FOLDER, &dev(50).identity(), "nas", Role::Blind, 60));
+        list.push(sign_member(&dev(1), list_id(), &dev(50).identity(), "nas", Role::Blind, 60));
         let mut b = Folder::new(BlindLog::open(&idx, FOLDER, dev(1).root_id(), dev(50).id()).unwrap());
         let one = dev(1).id();
         b.connected(one);
@@ -495,7 +499,7 @@ mod tests {
         assert_eq!(unknown(&b, &[(11, 1), (22, 1)]), 1);
         assert_eq!(unknown(&b, &[(11, 5), (22, 2), (33, 9)]), 0);
         // Of a removed device's, only what its removal kept counts: nobody gets the rest.
-        let gone = sign_removal(&dev(1), FOLDER, dev(2).id(), vec![(ShortId(22), 1)], 70);
+        let gone = sign_removal(&dev(1), list_id(), dev(2).id(), vec![(ShortId(22), 1)], 70);
         b.on_msg(&mut idx, one, FolderMsg::Removals(vec![gone])).unwrap();
         assert_eq!(unknown(&b, &[(11, 1), (22, 1)]), 0);
         assert!(unknown(&b, &[(11, 1)]) > 0);
@@ -573,7 +577,7 @@ mod tests {
     #[test]
     fn a_removal_that_was_not_stored_is_taken_again() {
         let (mut f, mut idx) = folder(1, 1);
-        let r = sign_removal(&dev(1), FOLDER, dev(3).id(), vec![], 50);
+        let r = sign_removal(&dev(1), list_id(), dev(3).id(), vec![], 50);
         idx.fail_commits(1);
         assert!(f.add_removals(&mut idx, vec![r.clone()], None).is_err());
         assert_eq!(f.add_removals(&mut idx, vec![r], None).unwrap().1.len(), 1);
@@ -688,7 +692,7 @@ mod tests {
     fn entries_wait_for_membership() {
         let (mut a, mut b) = pair();
         let newcomer = DeviceKey::from_secret(&[30; 32]);
-        let add = sign_member(&dev(2), FOLDER, &newcomer.identity(), "new", Role::Trusted, 100);
+        let add = sign_member(&dev(2), list_id(), &newcomer.identity(), "new", Role::Trusted, 100);
         // b knows the newcomer and has its entry; a doesn't yet.
         b.0.add_members(&mut b.1, vec![add.clone()], None).unwrap();
         let e = keys().seal_record(&newcomer, ShortId(60), 1, &rec(ShortId(60), 1));
@@ -719,12 +723,12 @@ mod tests {
         let (_, new, _) =
             f2.on_msg(&mut idx2, three, entries(vec![entry(3, ShortId(30), 1), entry(3, ShortId(30), 2)])).unwrap();
         assert_eq!(new.len(), 2);
-        let removal = sign_removal(&dev(1), FOLDER, three, vec![(ShortId(30), 2)], 50);
+        let removal = sign_removal(&dev(1), list_id(), three, vec![(ShortId(30), 2)], 50);
         let k1: FolderKey = [42u8; 32].into();
         let grants: Vec<_> = [dev(1), dev(2)]
             .iter()
             .map(|d| d.identity())
-            .map(|to| grant_key(&dev(1), FOLDER, 1, &without(&k1, &[3]), &to, 50).unwrap())
+            .map(|to| grant_key(&dev(1), list_id(), 1, &without(&k1, &[3]), &to, 50).unwrap())
             .collect();
         let new_keys = keys().with_key(1, k1.clone());
         // An entry under the new key before the key: waits.
@@ -756,7 +760,7 @@ mod tests {
     fn a_missing_grant_is_made_up_for() {
         let (mut a, mut b) = pair();
         let k1: FolderKey = [42u8; 32].into();
-        let mine = grant_key(&dev(1), FOLDER, 1, &k1, &dev(1).identity(), 50).unwrap();
+        let mine = grant_key(&dev(1), list_id(), 1, &k1, &dev(1).identity(), 50).unwrap();
         a.0.add_grants(&mut a.1, vec![mine], None).unwrap();
         let all = a.0.replica.missing_grants();
         let key = (1, k1.fingerprint());
@@ -768,6 +772,20 @@ mod tests {
         assert!(b.0.replica.keys().has_key(1, &k1));
     }
 
+    /// A key granted for the list this folder had before it was recovered elsewhere: devices
+    /// that are lost may have it.
+    #[test]
+    fn grants_for_another_list_dont_count() {
+        let mut a = folder(2, 2);
+        let k: FolderKey = [42u8; 32].into();
+        let old = ListId { root: dev(9).root_id(), ..list_id() };
+        for (list, taken) in [(old, false), (list_id(), true)] {
+            let g = grant_key(&dev(1), list, 1, &k, &dev(2).identity(), 50).unwrap();
+            a.0.add_grants(&mut a.1, vec![g], None).unwrap();
+            assert_eq!(a.0.replica.keys().has_key(1, &k), taken);
+        }
+    }
+
     /// `f` gets a message from device 4.
     fn hear(f: &mut (Folder, Index), m: FolderMsg) -> Received {
         f.0.connected(dev(4).id());
@@ -776,7 +794,7 @@ mod tests {
 
     fn grants(by: u8, epoch: u32, k: &FolderKey, without: &[u8], to: &[u8]) -> Vec<KeyGrant> {
         let k = self::without(k, without);
-        to.iter().map(|t| grant_key(&dev(by), FOLDER, epoch, &k, &dev(*t).identity(), 50).unwrap()).collect()
+        to.iter().map(|t| grant_key(&dev(by), list_id(), epoch, &k, &dev(*t).identity(), 50).unwrap()).collect()
     }
 
     /// `k`, made to shut out these.
@@ -787,7 +805,7 @@ mod tests {
     }
 
     fn removal(by: u8, of: u8) -> Removal {
-        sign_removal(&dev(by), FOLDER, dev(of).id(), vec![], 50)
+        sign_removal(&dev(by), list_id(), dev(of).id(), vec![], 50)
     }
 
     /// 1 removes 3 while 2 removes 4, so each of the new keys went to a removed device.
@@ -958,7 +976,7 @@ mod tests {
         let done = done.collect();
         f.0.replica.commit(&mut f.1, done).unwrap();
         assert!(f.0.replica.author_local(&mut f.1, false).unwrap().is_empty());
-        let r = sign_removal(&dev(1), FOLDER, dev(3).id(), vec![(ShortId(30), 1)], 50);
+        let r = sign_removal(&dev(1), list_id(), dev(3).id(), vec![(ShortId(30), 1)], 50);
         hear(&mut f, FolderMsg::Removals(vec![r]));
         f.0.replica.compact(&mut f.1, (ShortId(0), 0), 99, i64::MAX).unwrap();
         assert!(f.1.log_dropped(0, 99).unwrap().is_empty(), "the others only have the first `f2`");
@@ -967,6 +985,27 @@ mod tests {
         let paths: Vec<_> = ours.iter().map(|e| f.0.replica.keys().open_record(e).unwrap().path).collect();
         assert_eq!(paths, ["f2", "f3"]);
         assert!(f.0.replica.author_local(&mut f.1, false).unwrap().is_empty(), "once");
+    }
+
+    /// A removal that didn't arrive (it couldn't be stored) is noticed while connected, not
+    /// only at the next connection.
+    #[test]
+    fn the_periodic_check_finds_a_missed_removal() {
+        let (mut a, mut b) = (folder(1, 1), folder(2, 2));
+        a.0.connected(dev(2).id());
+        b.0.connected(dev(1).id());
+        a.0.add_removals(&mut a.1, vec![removal(1, 3)], None).unwrap();
+        let mut to_b: Vec<FolderMsg> = b.0.compare().into_iter().map(|(_, m)| m).collect();
+        for _ in 0..3 {
+            let mut to_a = Vec::new();
+            for m in to_b.drain(..) {
+                to_a.extend(a.0.on_msg(&mut a.1, dev(2).id(), m).unwrap().0);
+            }
+            for (_, m) in to_a {
+                to_b.extend(b.0.on_msg(&mut b.1, dev(1).id(), m).unwrap().0.into_iter().map(|(_, m)| m));
+            }
+        }
+        assert!(!b.0.replica.members().is_trusted(&dev(3).id()));
     }
 
     /// A repository waits for the rest of a batch, unless a removal cut it off there. And
@@ -988,9 +1027,38 @@ mod tests {
             matches!(f.0.replica.plan_git(&mut f.1, dir, None).unwrap(), crate::GitPlan::Wait(_))
         };
         assert!(waits(&mut f, "a/.git") && waits(&mut f, "b/.git"));
-        let r = sign_removal(&dev(1), FOLDER, dev(3).id(), vec![(ShortId(30), 1)], 50);
+        let r = sign_removal(&dev(1), list_id(), dev(3).id(), vec![(ShortId(30), 1)], 50);
         hear(&mut f, FolderMsg::Removals(vec![r]));
         assert!(!waits(&mut f, "a/.git") && !waits(&mut f, "b/.git"));
+    }
+
+    /// Entries of a removed device that came past a gap no one will ever fill don't hold a
+    /// repository, or an older version of the same file.
+    #[test]
+    fn whats_past_a_removed_devices_gap_is_forgotten() {
+        let mut f = folder(2, 2);
+        let log = ShortId(30);
+        let env = |seq: u64, path: &str, batch: Option<u64>| {
+            let mut r = rec(log, seq);
+            (r.path, r.batch) = (path.into(), batch);
+            r.batch_end = batch.map(|_| [(log, seq)].into_iter().collect());
+            keys().seal_record(&dev(3), log, seq, &r)
+        };
+        let sent = vec![env(1, "x", None), env(4, "x", None), env(5, "a/.git/x", Some(7))];
+        assert_eq!(hear(&mut f, entries(sent)).new, 3);
+        // The first is put aside for the later one.
+        f.0.replica.plan(&mut f.1, &HashSet::new(), 10).unwrap();
+        assert_eq!(f.1.pending_for("x").unwrap(), [(log, 4)]);
+        assert!(matches!(f.0.replica.plan_git(&mut f.1, "a/.git", None).unwrap(), crate::GitPlan::Wait(_)));
+        let r = sign_removal(&dev(1), list_id(), dev(3).id(), vec![(log, 1)], 50);
+        hear(&mut f, FolderMsg::Removals(vec![r]));
+        assert_eq!(f.1.pending_for("x").unwrap(), [(log, 1)]);
+        assert!(matches!(f.0.replica.plan_git(&mut f.1, "a/.git", None).unwrap(), crate::GitPlan::Nothing));
+        assert!(!f.1.log_has(log, 4).unwrap() && !f.1.log_has(log, 5).unwrap());
+        // A removal that keeps more: they're taken again.
+        let r = sign_removal(&dev(2), list_id(), dev(3).id(), vec![(log, 5)], 60);
+        hear(&mut f, FolderMsg::Removals(vec![r]));
+        assert_eq!(hear(&mut f, entries(vec![env(4, "x", None)])).new, 1);
     }
 
     /// Superseded entries lose their payload once everyone has what replaced them, a
@@ -1013,7 +1081,7 @@ mod tests {
         // A blind peer has them whole.
         let mut bidx = Index::open_in_memory().unwrap();
         let mut list = members();
-        list.push(sign_member(&dev(1), FOLDER, &dev(50).identity(), "nas", Role::Blind, 60));
+        list.push(sign_member(&dev(1), list_id(), &dev(50).identity(), "nas", Role::Blind, 60));
         let mut blind = Folder::new(BlindLog::open(&bidx, FOLDER, dev(1).root_id(), dev(50).id()).unwrap());
         blind.connected(dev(1).id());
         blind.on_msg(&mut bidx, dev(1).id(), FolderMsg::Members(list.clone())).unwrap();
@@ -1050,14 +1118,14 @@ mod tests {
         let mut bidx = Index::open_in_memory().unwrap();
         let blind_dev = DeviceKey::from_secret(&[50; 32]);
         let mut list = members();
-        list.push(sign_member(&dev(1), FOLDER, &blind_dev.identity(), "nas", Role::Blind, 60));
+        list.push(sign_member(&dev(1), list_id(), &blind_dev.identity(), "nas", Role::Blind, 60));
         let log = BlindLog::open(&bidx, FOLDER, dev(1).root_id(), blind_dev.id()).unwrap();
         let mut blind = Folder::new(log);
         let (one, two) = (dev(1).id(), dev(2).id());
         blind.connected(one);
         blind.on_msg(&mut bidx, one, FolderMsg::Members(list)).unwrap();
         assert_eq!(blind.replica.members().role(&blind_dev.id()), Some(Role::Blind));
-        let grant = grant_key(&dev(1), FOLDER, 1, &[1; 32].into(), &dev(2).identity(), 1).unwrap();
+        let grant = grant_key(&dev(1), list_id(), 1, &[1; 32].into(), &dev(2).identity(), 1).unwrap();
         blind.on_msg(&mut bidx, one, FolderMsg::Keys(vec![grant])).unwrap();
         let (_, new, st) =
             blind.on_msg(&mut bidx, one, entries(vec![entry(1, ShortId(11), 1), entry(1, ShortId(11), 2)])).unwrap();

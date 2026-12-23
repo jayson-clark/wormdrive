@@ -45,15 +45,22 @@ fn one_seed() {
     let big_files = std::env::var("WD_SIM_BIG").is_ok();
     let resets = std::env::var("WD_SIM_RESETS").is_ok();
     let git = std::env::var("WD_SIM_GIT").is_ok();
+    let like_git = std::env::var("WD_SIM_LIKE_GIT").is_ok();
     let failures = std::env::var("WD_SIM_FAILURES").is_ok();
     let removals = std::env::var("WD_SIM_REMOVALS").is_ok();
-    let mut sim = Sim::new(seed, SimConfig { devices, steps, big_files, resets, git, failures, removals });
+    let mut sim = Sim::new(seed, SimConfig { devices, steps, big_files, resets, git, like_git, failures, removals });
     let res = sim.run();
     if let Ok(path) = std::env::var("WD_SIM_PATH") {
         println!("{}", sim.explain(&path));
     }
+    if std::env::var_os("WD_SIM_TRACE").is_some() {
+        println!("{}", sim.trace());
+    }
     if let Err(e) = res {
         panic!("seed {seed} failed: {e}");
+    }
+    if let Some(m) = sim.stats.mixed.first().filter(|_| like_git) {
+        panic!("seed {seed} failed: {m}{}", sim.describe());
     }
 }
 
@@ -78,6 +85,74 @@ fn repositories_converge() {
         forgotten += s.forgotten;
     }
     assert!(dropped > 0 && forgotten > 0, "compaction did nothing: {dropped} entries, {forgotten} objects");
+}
+
+/// `HEAD`, the index and a merge or rebase going on end up as one device had them
+/// (docs/internals/git.md, "One checkout"). Not always: see its limitations.
+#[test]
+fn checkouts_arent_mixed() {
+    for (devices, steps, one_in) in [(2, 300, 60), (2, 900, 40), (3, 500, 12)] {
+        let (mut all, mut mixed) = (0, 0);
+        for seed in 0..seeds(120) {
+            let cfg = SimConfig { devices, steps, git: true, like_git: true, ..SimConfig::default() };
+            let s = run(9_000_000 + seed, cfg);
+            all += s.checkouts;
+            mixed += s.mixed.len() as u64;
+        }
+        assert!(mixed * one_in <= all, "{devices} devices, {steps} steps: {mixed} of {all}");
+    }
+}
+
+/// Repositories that end up mixed without one of the rules for a checkout.
+#[test]
+fn checkout_regressions() {
+    let cases: &[(u64, usize, usize)] = &[
+        // A winner that's published again isn't a newer change (`settle_repeats`).
+        (9000171, 2, 300),
+        (9000242, 2, 900),
+        (9000069, 3, 500),
+        // What's left of a deleted repository has no `HEAD` to go back to.
+        (9000103, 3, 500),
+        (9000107, 4, 900),
+        // A change that both sides have doesn't decide which side wins.
+        (9000000, 2, 900),
+        (9000189, 4, 900),
+    ];
+    for &(seed, devices, steps) in cases {
+        let s = run(seed, SimConfig { devices, steps, git: true, like_git: true, ..SimConfig::default() });
+        assert!(s.mixed.is_empty(), "seed {seed}: {:?}", s.mixed);
+    }
+}
+
+/// Devices that kept undoing each other's decisions about a repository, found by the fuzzer.
+#[test]
+fn git_regressions() {
+    // (seed, devices, steps, removals, resets, failures)
+    let cases: &[(u64, usize, usize, bool, bool, bool)] = &[
+        // An entry past the gap in a removed device's log held a repository.
+        (6451322465292470024, 5, 944, true, false, false),
+        // One kept a deletion that the other took for older than an edit.
+        (1747836846355159919, 4, 1553, true, false, true),
+        // What was left of a deleted repository won, and it has no `HEAD`.
+        (17364273945383654164, 5, 796, true, true, true),
+        (15672331533522738465, 3, 1427, false, true, true),
+        // A version that another one was made after competed for the newest.
+        (2194166315366094983, 5, 1577, false, true, true),
+        // A directory that had to stay for what's in it was to be deleted.
+        (16827808301126763557, 5, 1394, true, false, true),
+        // The winner, published again, looked like the change it won over.
+        (15923910668619255357, 4, 1220, false, true, false),
+        // A directory that one kept for what's in it went to the others as the old change.
+        (18264337842417924545, 3, 908, false, false, false),
+        (8353874490104349858, 4, 1060, false, false, false),
+        (88415883878833386, 4, 1096, false, false, true),
+    ];
+    for &(seed, devices, steps, removals, resets, failures) in cases {
+        let cfg = SimConfig { devices, steps, removals, resets, failures, git: true, ..SimConfig::default() };
+        // On their own, not because one of them gives in (`Replica::goes_in_circles`).
+        let circles = run(seed, cfg).circles;
+        assert_eq!(circles, 0, "seed {seed}");
+    }
 }
 
 /// Transactions that don't commit (a full disk): nothing is lost, and the periodic

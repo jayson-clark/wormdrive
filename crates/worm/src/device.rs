@@ -142,24 +142,24 @@ fn plan<'a>(
     if !m.is_trusted(&me.id()) {
         bail!("this device isn't a trusted member of {}", tilde(&f.path));
     }
-    let id = f.folder_id()?;
+    let list = m.list();
     let idx = open_index(f)?;
     // Its log up to what we hold stays valid; anything later is refused.
     let at = now_ns();
-    let mut removals = vec![sign_removal(me, id, target.device, log_kept(&idx, &target.device)?, at)];
+    let mut removals = vec![sign_removal(me, list, target.device, log_kept(&idx, &target.device)?, at)];
     let mut after = m.clone();
     after.add_removals(removals.clone());
     let mut entries = Vec::new();
     if !after.is_trusted(&me.id()) {
         // It was the root: we take its place.
         let mine = m.get(&me.id()).expect("trusted");
-        let e = sign_member(me, id, &me.identity(), &mine.name, Role::Trusted, at);
+        let e = sign_member(me, list, &me.identity(), &mine.name, Role::Trusted, at);
         after.add([e.clone()]);
         entries.push(e);
         // It had itself taken the place of the first root.
         let root = m.root().device;
         if !after.is_trusted(&me.id()) && m.removed(&root).is_some() {
-            let r = sign_removal(me, id, root, log_kept(&idx, &root)?, at);
+            let r = sign_removal(me, list, root, log_kept(&idx, &root)?, at);
             after.add_removals([r.clone()]);
             removals.push(r);
         }
@@ -189,12 +189,12 @@ fn plan<'a>(
         };
         decided.push((e.device, keep));
         if keep {
-            let e = sign_member(me, id, &e.identity(), &e.name, e.role, at);
+            let e = sign_member(me, list, &e.identity(), &e.name, e.role, at);
             after.add([e.clone()]);
             entries.push(e);
         } else {
             // What it wrote so far stays valid too.
-            let r = sign_removal(me, id, e.device, log_kept(&idx, &e.device)?, at);
+            let r = sign_removal(me, list, e.device, log_kept(&idx, &e.device)?, at);
             after.add_removals([r.clone()]);
             removals.push(r);
             dropped.push(e.clone());

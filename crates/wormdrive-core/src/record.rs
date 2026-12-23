@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use serde::{Deserialize, Serialize};
 use wormdrive_chunk::{ChunkId, ContentHash};
 
-use crate::{DeviceId, DeviceKeys, FileKind, FolderId, Identity, ShortId, VersionVector};
+use crate::{DeviceId, DeviceKeys, FileKind, FolderId, Identity, ListId, ShortId, VersionVector};
 
 /// One change to one path: its new content and metadata, or its deletion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,7 +144,7 @@ impl Envelope {
 /// entry is its creator adding itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberEntry {
-    pub folder: FolderId,
+    pub list: ListId,
     pub device: DeviceId,
     /// The device's post-quantum keys: how everyone in the folder learns them.
     pub keys: DeviceKeys,
@@ -279,7 +279,7 @@ mod tests {
 /// replica, up to that seq) is still accepted, since it may keep the old keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Removal {
-    pub folder: FolderId,
+    pub list: ListId,
     pub device: DeviceId,
     pub by: DeviceId,
     pub at_ns: i64,
@@ -302,7 +302,7 @@ impl Removal {
 /// ML-KEM-1024 to its KEM key, then XChaCha20-Poly1305. Signed by `by`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyGrant {
-    pub folder: FolderId,
+    pub list: ListId,
     pub epoch: u32,
     pub to: DeviceId,
     pub by: DeviceId,

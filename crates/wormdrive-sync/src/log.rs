@@ -190,7 +190,23 @@ impl SyncLog {
         let mut members = self.members.clone();
         let changed = members.add_removals(removals);
         if !changed.is_empty() {
-            idx.write(|w| changed.iter().try_for_each(|r| w.removal_put(r)))?;
+            // What came past a gap in a log that ends before it: the gap is never filled, and a
+            // repository would wait for that. (If a removal that keeps more turns up, it's asked
+            // for again.)
+            let mut cut: Vec<(ShortId, u64)> = Vec::new();
+            for (log, head) in idx.log_heads()? {
+                let held = self.frontier.get(&log).copied().unwrap_or(0);
+                let device = self.device_of(log).filter(|_| head > held);
+                if device.is_some_and(|d| !members.accepts_entry(&d, log, held + 1)) {
+                    cut.push((log, held));
+                }
+            }
+            let older = if cut.is_empty() { Vec::new() } else { replaced_by(idx, &cut)? };
+            idx.write(|w| {
+                changed.iter().try_for_each(|r| w.removal_put(r))?;
+                cut.iter().try_for_each(|(log, held)| w.log_cut(*log, *held))?;
+                older.iter().try_for_each(|(path, (log, seq))| w.pending_add(path, *log, *seq))
+            })?;
         }
         self.members = members;
         Ok(changed)
@@ -202,7 +218,7 @@ impl SyncLog {
     pub(crate) fn fresh_grants(&self, grants: Vec<KeyGrant>) -> Vec<KeyGrant> {
         let mut fresh: Vec<KeyGrant> = Vec::new();
         for g in grants {
-            if g.folder == self.folder
+            if g.list == self.members.list()
                 && g.epoch > 0
                 && !self.grants.iter().chain(&fresh).any(|k| k.signature == g.signature)
                 && self.members.role(&g.to) == Some(Role::Trusted)
@@ -331,4 +347,28 @@ impl SyncLog {
         }
         Ok(out)
     }
+}
+
+/// Entries whose files also wait for one that's about to be cut (`cut`: logs, and the last
+/// entry each keeps). They may have been put aside for that one, so they're looked at again.
+fn replaced_by(idx: &Index, cut: &[(ShortId, u64)]) -> Result<Vec<(String, LogKey)>, Error> {
+    let goes = |(log, seq): LogKey| cut.iter().any(|(l, last)| *l == log && seq > *last);
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    for path in idx.pending_paths(None, i64::MAX as usize)? {
+        if idx.pending_for(&path)?.into_iter().any(goes) {
+            paths.insert(path);
+        }
+    }
+    let mut older = Vec::new();
+    let mut at = (ShortId(0), 0);
+    while !paths.is_empty() {
+        let page = idx.log_page(at, 500)?;
+        let Some((last, _)) = page.last() else { break };
+        at = (last.replica, last.seq);
+        for (env, record) in page {
+            let key = (env.replica, env.seq);
+            older.extend(record.filter(|r| paths.contains(&r.path) && !goes(key)).map(|r| (r.path, key)));
+        }
+    }
+    Ok(older)
 }

@@ -669,7 +669,16 @@ mod tests {
     ) -> (Net, std::sync::mpsc::Receiver<NetEvent>) {
         let (a, b) = (DeviceKey::from_secret(&[1; 32]), DeviceKey::from_secret(&[2; 32]));
         let access = Arc::new(Access::new(DeviceKey::from_secret(&secret).id()));
-        let members = [&a, &b].map(|d| wormdrive_crypto::sign_member(&a, FOLDER, &d.identity(), "d", Role::Trusted, 1));
+        let members = [&a, &b].map(|d| {
+            wormdrive_crypto::sign_member(
+                &a,
+                wormdrive_core::ListId { folder: FOLDER, root: a.root_id() },
+                &d.identity(),
+                "d",
+                Role::Trusted,
+                1,
+            )
+        });
         access.set_folder(FOLDER, &members);
         let cfg = NetConfig {
             secret: secret.into(),
@@ -737,7 +746,14 @@ mod tests {
 
         assert!(wait_connected(&a, &b.id()).await, "it comes back");
         let root = DeviceKey::from_secret(&[1; 32]);
-        let only = wormdrive_crypto::sign_member(&root, FOLDER, &root.identity(), "a", Role::Trusted, 1);
+        let only = wormdrive_crypto::sign_member(
+            &root,
+            wormdrive_core::ListId { folder: FOLDER, root: root.root_id() },
+            &root.identity(),
+            "a",
+            Role::Trusted,
+            1,
+        );
         a.inner.access.set_folder(FOLDER, [&only]);
         assert!(!a.send(&b.id(), FOLDER, FolderMsg::More));
         let conn = a.inner.peers.lock().unwrap().get(&b.id()).unwrap().conn.clone();
